@@ -734,3 +734,120 @@ fn render_cubemap_renders_each_face_basis() {
     assert_eq!((out.width, out.height), (4, 4));
     assert_eq!(renderer.device_errors(), 0);
 }
+
+#[test]
+fn texture_output_passes_honor_authored_viewport_boxes() {
+    // Upstream test_pass_viewport_render.mjs: a base pass fills the target and
+    // an inset pass with an authored viewport box (clear: false) writes only
+    // inside it; omitted and zero origins resolve to (0, 0), not (1, 1), and
+    // the resolved box takes precedence over the target texture's full size.
+    let blue = r#"struct Params { color: vec4<f32>, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @fragment fn main() -> @location(0) vec4<f32> { return params.color; }"#;
+    let red = r#"struct Params { gain: f32, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(params.gain, 0.0, 0.0, 1.0); }"#;
+    let cases = [
+        (r#"{"x": 0, "y": 0, "width": 32, "height": 32}"#, 0usize, 0usize, 32usize, 32usize),
+        (r#"{"width": 20, "height": 16}"#, 0, 0, 20, 16),
+        (r#"{"x": 8, "y": 12, "width": 24, "height": 20}"#, 8, 12, 24, 20),
+    ];
+    for (viewport, x, y, w, h) in cases {
+        let passes = serde_json::json!([
+            {"id":"base","program":"blue","uniforms":{"color":[0.0,0.0,1.0,1.0]},"inputs":{},"outputs":{"color":"target"}},
+            {"id":"inset","program":"red","clear":false,"viewport":serde_json::from_str::<serde_json::Value>(viewport).unwrap(),"uniforms":{"gain":1},"inputs":{},"outputs":{"color":"target"}}
+        ]);
+        let programs =
+            serde_json::json!({"blue":{"wgsl":blue},"red":{"wgsl":red}});
+        let g = graph(
+            &passes.to_string(),
+            &programs.to_string(),
+            r#"{"target":{"width":64,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}}"#,
+        );
+        let device = device();
+        let mut renderer = Renderer::new(&device, g, 64, 64, RendererOptions::default()).unwrap();
+        renderer.render(0.25).unwrap();
+        let pixels = renderer
+            .pipeline_mut()
+            .backend
+            .read_pixels("target")
+            .unwrap()
+            .data;
+        assert_eq!(
+            renderer.device_errors(),
+            0,
+            "{:?}",
+            renderer.pipeline().backend.device_error_log
+        );
+        let mut expected = vec![0u8; 64 * 64 * 4];
+        for row in 0..64usize {
+            for col in 0..64usize {
+                let inside = col >= x && col < x + w && row >= y && row < y + h;
+                let px = if inside { [255u8, 0, 0, 255] } else { [0, 0, 255, 255] };
+                expected[(row * 64 + col) * 4..(row * 64 + col) * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        assert_eq!(pixels, expected, "viewport {viewport}");
+    }
+}
+
+#[test]
+fn mrt_texture_output_passes_honor_authored_viewport_boxes() {
+    // Upstream test_pass_viewport_render.mjs case 4: an MRT texture-output pass
+    // honors the authored viewport box on both attachments.
+    let fill = r#"struct Params { color: vec4<f32>, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @fragment fn main() -> @location(0) vec4<f32> { return params.color; }"#;
+    let mrt = r#"struct Params { gain: f32, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        struct Out { @location(0) a: vec4<f32>, @location(1) b: vec4<f32>, }
+        @fragment fn main() -> Out {
+            return Out(vec4<f32>(params.gain, 0.0, 0.0, 1.0), vec4<f32>(0.0, params.gain, 0.0, 1.0));
+        }"#;
+    let passes = serde_json::json!([
+        {"id":"fillA","program":"blue","uniforms":{"color":[0.0,0.0,1.0,1.0]},"inputs":{},"outputs":{"color":"first"}},
+        {"id":"fillB","program":"cyan","uniforms":{"color":[0.0,1.0,1.0,1.0]},"inputs":{},"outputs":{"color":"second"}},
+        {"id":"mrtInset","program":"mrt","drawBuffers":2,"clear":false,"viewport":{"x":4,"y":6,"width":16,"height":12},"uniforms":{"gain":1},"inputs":{},"outputs":{"a":"first","b":"second"}}
+    ]);
+    let programs = serde_json::json!({"blue":{"wgsl":fill},"cyan":{"wgsl":fill},"mrt":{"wgsl":mrt}});
+    let textures = serde_json::json!({
+        "first":{"width":64,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "second":{"width":64,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}
+    });
+    let g = graph(&passes.to_string(), &programs.to_string(), &textures.to_string());
+    let device = device();
+    let mut renderer = Renderer::new(&device, g, 64, 64, RendererOptions::default()).unwrap();
+    renderer.render(0.25).unwrap();
+    assert_eq!(
+        renderer.device_errors(),
+        0,
+        "{:?}",
+        renderer.pipeline().backend.device_error_log
+    );
+    let first = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("first")
+        .unwrap()
+        .data;
+    let second = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("second")
+        .unwrap()
+        .data;
+    for (data, inside, outside) in [
+        (first, [255u8, 0, 0, 255], [0, 0, 255, 255]),
+        (second, [0, 255, 0, 255], [0, 255, 255, 255]),
+    ] {
+        let mut expected = vec![0u8; 64 * 64 * 4];
+        for row in 0..64usize {
+            for col in 0..64usize {
+                let in_box = col >= 4 && col < 20 && row >= 6 && row < 18;
+                let px = if in_box { inside } else { outside };
+                expected[(row * 64 + col) * 4..(row * 64 + col) * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        assert_eq!(data, expected);
+    }
+}

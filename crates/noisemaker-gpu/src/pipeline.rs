@@ -1214,12 +1214,17 @@ impl Pipeline {
                 .and_then(|t| t.get(&format!("global_{name}")))
                 .cloned();
             if let Some(spec) = &tex_spec {
-                surface_width =
-                    self.resolve_dimension(spec.get_or_undefined("width"), self.width, &defaults)?;
+                surface_width = self.resolve_dimension(
+                    spec.get_or_undefined("width"),
+                    self.width,
+                    &defaults,
+                    1.0,
+                )?;
                 surface_height = self.resolve_dimension(
                     spec.get_or_undefined("height"),
                     self.height,
                     &defaults,
+                    1.0,
                 )?;
                 let format = spec.get_or_undefined("format");
                 if format.is_truthy() {
@@ -1330,10 +1335,18 @@ impl Pipeline {
             {
                 continue;
             }
-            let width =
-                self.resolve_dimension(spec.get_or_undefined("width"), self.width, uniforms)?;
-            let height =
-                self.resolve_dimension(spec.get_or_undefined("height"), self.height, uniforms)?;
+            let width = self.resolve_dimension(
+                spec.get_or_undefined("width"),
+                self.width,
+                uniforms,
+                1.0,
+            )?;
+            let height = self.resolve_dimension(
+                spec.get_or_undefined("height"),
+                self.height,
+                uniforms,
+                1.0,
+            )?;
             if is_global {
                 let Some(name) = parse_global_name(&Value::from(tex_id.as_str())) else {
                     continue;
@@ -1391,8 +1404,12 @@ impl Pipeline {
                     if !is_3d {
                         continue;
                     }
-                    let depth =
-                        self.resolve_dimension(spec.get_or_undefined("depth"), width, uniforms)?;
+                    let depth = self.resolve_dimension(
+                        spec.get_or_undefined("depth"),
+                        width,
+                        uniforms,
+                        1.0,
+                    )?;
                     if existing.depth == Some(depth) {
                         continue;
                     }
@@ -1401,8 +1418,12 @@ impl Pipeline {
                 new_spec.insert("width", Value::Number(width));
                 new_spec.insert("height", Value::Number(height));
                 if is_3d {
-                    let depth =
-                        self.resolve_dimension(spec.get_or_undefined("depth"), width, uniforms)?;
+                    let depth = self.resolve_dimension(
+                        spec.get_or_undefined("depth"),
+                        width,
+                        uniforms,
+                        1.0,
+                    )?;
                     new_spec.insert("depth", Value::Number(depth));
                     self.backend.destroy_texture(tex_id);
                     self.backend.create_texture_3d(tex_id, &new_spec)?;
@@ -1847,18 +1868,20 @@ impl Pipeline {
             || reference.starts_with(&format!("{name}_chain_"))
     }
 
-    /// `resolveDimension(spec, screenSize, uniforms)`: numbers, `'screen'`-like
-    /// keywords, percentages, `{param, paramDefault, multiply, power, default}`,
-    /// `{screenDivide, default}` and `{scale, clamp}`; anything else falls back to
-    /// the screen size with an `ERR_DIMENSION_FALLBACK` diagnostic.
+    /// `resolveDimension(spec, screenSize, uniforms, { min = 1 })`: numbers,
+    /// `'screen'`-like keywords, percentages, `{param, paramDefault, multiply,
+    /// power, default}`, `{screenDivide, default}` and `{scale, clamp}`; anything
+    /// else falls back to the screen size with an `ERR_DIMENSION_FALLBACK`
+    /// diagnostic.
     pub fn resolve_dimension(
         &mut self,
         spec: &Value,
         screen: f64,
         uniforms: &Object,
+        min: f64,
     ) -> Result<f64, RenderError> {
         if let Value::Number(n) = spec {
-            return Ok(math_max(1.0, n.floor()));
+            return Ok(math_max(min, n.floor()));
         }
         if matches!(
             spec.as_str(),
@@ -1870,7 +1893,7 @@ impl Pipeline {
             && s.ends_with('%')
         {
             let percent = parse_float(s);
-            return Ok(math_max(1.0, (screen * percent / 100.0).floor()));
+            return Ok(math_max(min, (screen * percent / 100.0).floor()));
         }
         if spec.is_null() {
             return Err(RenderError::type_error(
@@ -1925,7 +1948,7 @@ impl Pipeline {
                         }
                     }
                 }
-                return Ok(math_max(1.0, to_number(&value).floor()));
+                return Ok(math_max(min, to_number(&value).floor()));
             }
             let screen_divide = spec.get("screenDivide");
             if !screen_divide.is_undefined() {
@@ -1944,7 +1967,7 @@ impl Pipeline {
                         spec.get("default").clone()
                     };
                 }
-                return Ok(math_max(1.0, math_round(screen / to_number(&divisor))));
+                return Ok(math_max(min, math_round(screen / to_number(&divisor))));
             }
             let scale = spec.get("scale");
             if !scale.is_undefined() {
@@ -1958,7 +1981,7 @@ impl Pipeline {
                         computed = math_min(to_number(clamp.get("max")), computed);
                     }
                 }
-                return Ok(math_max(1.0, computed));
+                return Ok(math_max(min, computed));
             }
         }
         if !spec.is_nullish() {
@@ -2415,8 +2438,13 @@ impl Pipeline {
                     v.clone()
                 }
             };
-            let x = self.resolve_dimension(&or_zero(spec.get("x")), self.width, &uniforms)?;
-            let y = self.resolve_dimension(&or_zero(spec.get("y")), self.height, &uniforms)?;
+            // Omitted and null origins coalesce to 0 (upstream `spec.x ?? 0`)
+            // and resolve with a floor of 0 rather than 1, preserving the
+            // bottom-of-presented-image y: 0 convention.
+            let x =
+                self.resolve_dimension(&or_zero(spec.get("x")), self.width, &uniforms, 0.0)?;
+            let y =
+                self.resolve_dimension(&or_zero(spec.get("y")), self.height, &uniforms, 0.0)?;
             let width_spec = if spec.get("w").is_nullish() {
                 spec.get("width")
             } else {
@@ -2430,12 +2458,12 @@ impl Pipeline {
             let w = if width_spec.is_undefined() {
                 self.width
             } else {
-                self.resolve_dimension(width_spec, self.width, &uniforms)?
+                self.resolve_dimension(width_spec, self.width, &uniforms, 1.0)?
             };
             let h = if height_spec.is_undefined() {
                 self.height
             } else {
-                self.resolve_dimension(height_spec, self.height, &uniforms)?
+                self.resolve_dimension(height_spec, self.height, &uniforms, 1.0)?
             };
             let mut box_ = Object::new();
             box_.insert("x", Value::Number(x));

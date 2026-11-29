@@ -1335,12 +1335,8 @@ impl Pipeline {
             {
                 continue;
             }
-            let width = self.resolve_dimension(
-                spec.get_or_undefined("width"),
-                self.width,
-                uniforms,
-                1.0,
-            )?;
+            let width =
+                self.resolve_dimension(spec.get_or_undefined("width"), self.width, uniforms, 1.0)?;
             let height = self.resolve_dimension(
                 spec.get_or_undefined("height"),
                 self.height,
@@ -2441,10 +2437,8 @@ impl Pipeline {
             // Omitted and null origins coalesce to 0 (upstream `spec.x ?? 0`)
             // and resolve with a floor of 0 rather than 1, preserving the
             // bottom-of-presented-image y: 0 convention.
-            let x =
-                self.resolve_dimension(&or_zero(spec.get("x")), self.width, &uniforms, 0.0)?;
-            let y =
-                self.resolve_dimension(&or_zero(spec.get("y")), self.height, &uniforms, 0.0)?;
+            let x = self.resolve_dimension(&or_zero(spec.get("x")), self.width, &uniforms, 0.0)?;
+            let y = self.resolve_dimension(&or_zero(spec.get("y")), self.height, &uniforms, 0.0)?;
             let width_spec = if spec.get("w").is_nullish() {
                 spec.get("width")
             } else {

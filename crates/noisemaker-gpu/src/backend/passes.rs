@@ -678,14 +678,7 @@ impl WebGpuBackend {
         // Set viewport (honoring authored pass viewport when declared, else
         // first output texture).
         if let Some(vp) = Self::resolve_viewport(pass, &viewport_tex) {
-            render_pass.set_viewport(
-                vp.x as f32,
-                vp.y as f32,
-                vp.w as f32,
-                vp.h as f32,
-                0.0,
-                1.0,
-            );
+            render_pass.set_viewport(vp.x as f32, vp.y as f32, vp.w as f32, vp.h as f32, 0.0, 1.0);
         }
         render_pass.set_pipeline(&pipeline);
         if let Some(data) = &immediates {

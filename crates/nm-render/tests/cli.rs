@@ -254,3 +254,115 @@ fn render_rejects_values_that_cannot_give_the_image() {
         assert!(written.is_empty(), "{options:?} wrote {written:?}");
     }
 }
+
+#[test]
+fn render_rejects_invalid_timed_options_without_writing_files() {
+    let cases: [(&[&str], &str); 10] = [
+        (&["--sample-frames", "0"], "--sample-frames"),
+        (&["--sample-frames", "1,0,2"], "--sample-frames"),
+        (
+            &["--run-frames", "0", "--sample-every-frames", "1"],
+            "--run-frames",
+        ),
+        (&["--run-frames", "5"], "empty sample schedule"),
+        (
+            &["--run-frames", "5", "--sample-every-frames", "10"],
+            "empty sample schedule",
+        ),
+        (
+            &["--run-seconds", "0", "--sample-every", "1"],
+            "--run-seconds",
+        ),
+        (
+            &["--run-seconds=-1", "--sample-every", "1"],
+            "--run-seconds",
+        ),
+        (
+            &["--run-seconds", "NaN", "--sample-every", "1"],
+            "--run-seconds",
+        ),
+        (
+            &["--run-seconds", "inf", "--sample-every", "1"],
+            "--run-seconds",
+        ),
+        (
+            &["--run-seconds=-inf", "--sample-every", "1"],
+            "--run-seconds",
+        ),
+    ];
+    for (options, message) in cases {
+        let scratch = Scratch::new();
+        std::fs::write(
+            scratch.0.join("ok.dsl"),
+            "search synth\nnoise(seed: 1).write(o0)\nrender(o0)\n",
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))
+            .current_dir(&scratch.0)
+            .args([
+                "render", "--dsl", "ok.dsl", "--out", "out.png", "--size", "16",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{options:?}: {stderr}");
+        assert!(stderr.contains(message), "{options:?}: {stderr}");
+        let written: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".png"))
+            .collect();
+        assert!(written.is_empty(), "{options:?} wrote {written:?}");
+    }
+}
+
+#[test]
+fn render_accepts_valid_timed_options_and_writes_expected_images() {
+    let cases: [(&[&str], &[&str]); 4] = [
+        (
+            &["--run-seconds", "1", "--sample-every", "1"],
+            &["out.t1.png"],
+        ),
+        (
+            &["--run-frames", "4", "--sample-every-frames", "2"],
+            &["out.f2.png", "out.f4.png"],
+        ),
+        (&["--sample-frames", "1,2"], &["out.f1.png", "out.f2.png"]),
+        (
+            &["--run-frames", "5", "--sample-frames", "1,2"],
+            &["out.f1.png", "out.f2.png"],
+        ),
+    ];
+    for (options, expected_files) in cases {
+        let scratch = Scratch::new();
+        std::fs::write(
+            scratch.0.join("ok.dsl"),
+            "search synth\nnoise(seed: 1).write(o0)\nrender(o0)\n",
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))
+            .current_dir(&scratch.0)
+            .args([
+                "render", "--dsl", "ok.dsl", "--out", "out.png", "--size", "16",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        succeeded(&out);
+        let mut written: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".png"))
+            .collect();
+        written.sort();
+        let mut expected: Vec<String> = expected_files.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        assert_eq!(written, expected, "{options:?}");
+        for name in &written {
+            let image = noisemaker_gpu::png_io::read_png_rgba8(&scratch.0.join(name)).unwrap();
+            assert_eq!((image.width, image.height), (16, 16), "{name}");
+            assert_eq!(image.data.len(), 16 * 16 * 4, "{name}");
+        }
+    }
+}

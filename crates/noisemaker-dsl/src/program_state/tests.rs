@@ -309,3 +309,93 @@ fn missing_pipeline_members_throw_like_the_reference() {
     // The state was rebuilt before the pipeline write failed.
     assert_eq!(state.step_count(), 4);
 }
+
+#[test]
+fn boxed_program_host_forwards_current_dsl_value_and_setter() {
+    let dsl = "search synth\nnoise(seed: 1).write(o0)\nrender(o0)";
+    let mut host = host_for(dsl, MockMethods::ALL);
+    host.current_dsl = Value::Number(42.0);
+
+    // Sized Box<MockHost> forwards both current_dsl_value and set_current_dsl_value.
+    let mut sized_box = Box::new(host.clone());
+    assert_eq!(sized_box.current_dsl_value(), Value::Number(42.0));
+    sized_box.set_current_dsl_value(Value::Bool(true));
+    assert_eq!(sized_box.current_dsl_value(), Value::Bool(true));
+
+    // Unsized Box<dyn ProgramHost> (default ProgramState host) preserves non-string values.
+    let boxed: Box<dyn ProgramHost> = Box::new(host);
+    assert_eq!(boxed.current_dsl_value(), Value::Number(42.0));
+
+    let mut state: ProgramState = ProgramState::with_renderer(registry(), boxed);
+    assert_eq!(
+        state.renderer().unwrap().current_dsl_value(),
+        Value::Number(42.0)
+    );
+    assert_eq!(state.serialize().unwrap().get("dsl"), &Value::Number(42.0));
+
+    state
+        .renderer_mut()
+        .unwrap()
+        .set_current_dsl_value(Value::Bool(true));
+    assert_eq!(
+        state.renderer().unwrap().current_dsl_value(),
+        Value::Bool(true)
+    );
+    assert_eq!(state.serialize().unwrap().get("dsl"), &Value::Bool(true));
+
+    state
+        .renderer_mut()
+        .unwrap()
+        .set_current_dsl_value(Value::Null);
+    assert_eq!(state.renderer().unwrap().current_dsl_value(), Value::Null);
+    assert_eq!(state.serialize().unwrap().get("dsl"), &Value::from(""));
+}
+
+#[test]
+fn boxed_program_host_deserialize_matches_unboxed_on_structural_change() {
+    let one_step = "search synth\nnoise(seed: 1).write(o0)\nrender(o0)";
+    let two_steps = "search synth, filter\nnoise(seed: 1).invert().write(o0)\nrender(o0)";
+
+    let mut snapshot_source =
+        ProgramState::with_renderer(registry(), host_for(one_step, MockMethods::ALL));
+    snapshot_source.from_dsl(one_step).unwrap();
+    let snapshot = snapshot_source.serialize().unwrap();
+
+    let mut unboxed =
+        ProgramState::with_renderer(registry(), host_for(two_steps, MockMethods::ALL));
+    unboxed.from_dsl(two_steps).unwrap();
+    let unboxed_events = events(&unboxed, &["recompileNeeded"]);
+    unboxed.deserialize(&snapshot).unwrap();
+
+    let boxed_host: Box<dyn ProgramHost> = Box::new(host_for(two_steps, MockMethods::ALL));
+    let mut boxed: ProgramState = ProgramState::with_renderer(registry(), boxed_host);
+    boxed.from_dsl(two_steps).unwrap();
+    let boxed_recompile: Rc<RefCell<usize>> = Rc::default();
+    {
+        let counter = boxed_recompile.clone();
+        boxed.on(
+            "recompileNeeded",
+            listener(move |_, _| {
+                *counter.borrow_mut() += 1;
+                Ok(())
+            }),
+        );
+    }
+    boxed.deserialize(&snapshot).unwrap();
+
+    assert_eq!(
+        boxed.renderer().unwrap().current_dsl_value(),
+        unboxed.renderer().unwrap().current_dsl_value()
+    );
+    assert_eq!(
+        boxed.renderer().unwrap().current_dsl_value(),
+        Value::from(one_step)
+    );
+    assert_eq!(boxed.to_dsl(), unboxed.to_dsl());
+    assert_eq!(
+        boxed.serialize().unwrap().get("dsl"),
+        unboxed.serialize().unwrap().get("dsl")
+    );
+    assert_eq!(*boxed_recompile.borrow(), unboxed_events.borrow().len());
+    assert_eq!(*boxed_recompile.borrow(), 1);
+}

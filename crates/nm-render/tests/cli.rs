@@ -254,3 +254,77 @@ fn render_rejects_values_that_cannot_give_the_image() {
         assert!(written.is_empty(), "{options:?} wrote {written:?}");
     }
 }
+
+#[test]
+fn animate_rejects_invalid_dimensions_before_creating_output() {
+    for (options, message) in [
+        (&["--size", "0"][..], "--size must be 1 to "),
+        (&["--size", "70000"][..], "--size must be 1 to "),
+        (
+            &["--width", "16", "--height", "0"][..],
+            "--height must be 1 to ",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))
+            .current_dir(&scratch.0)
+            .args([
+                "animate",
+                "--dsl",
+                "mesh.dsl",
+                "--out-dir",
+                "frames",
+                "--frames",
+                "1",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{options:?}: {stderr}");
+        assert!(stderr.contains(message), "{options:?}: {stderr}");
+        assert!(
+            stderr.contains("pixels on this GPU"),
+            "{options:?}: {stderr}"
+        );
+        assert!(
+            !scratch.0.join("frames").exists(),
+            "{options:?} created the output directory"
+        );
+    }
+}
+
+#[test]
+fn animate_accepts_square_and_rectangular_dimensions() {
+    for (options, width, height) in [
+        (&["--size", "16"][..], 16, 16),
+        (&["--width", "16", "--height", "8"][..], 16, 8),
+    ] {
+        let scratch = Scratch::new();
+        let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))
+            .current_dir(&scratch.0)
+            .args([
+                "animate",
+                "--dsl",
+                "mesh.dsl",
+                "--out-dir",
+                "frames",
+                "--frames",
+                "2",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        succeeded(&out);
+        let frames = scratch.0.join("frames");
+        assert_eq!(std::fs::read_dir(&frames).unwrap().count(), 2);
+        for index in 0..2 {
+            let image = noisemaker_gpu::png_io::read_png_rgba8(
+                &frames.join(format!("frame_{index:05}.png")),
+            )
+            .unwrap();
+            assert_eq!((image.width, image.height), (width, height));
+            assert_eq!(image.data.len(), (width * height * 4) as usize);
+        }
+    }
+}

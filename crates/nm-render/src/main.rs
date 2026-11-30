@@ -648,6 +648,12 @@ fn animate(args: AnimateArgs) -> Result<(), Failure> {
         portable: args.portable,
     };
     let device = device()?;
+    check_render_size(
+        args.size,
+        args.width,
+        args.height,
+        device.device.limits().max_texture_dimension_2d,
+    )?;
     let started = std::time::Instant::now();
     let report = match run_animation(&device, &spec, &context) {
         Ok(report) => report,

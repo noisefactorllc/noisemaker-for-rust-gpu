@@ -2,7 +2,10 @@
 //! reference behaviors end to end (uniform packing, mip regeneration order,
 //! persistent textures, compute output buffers, readback conversion).
 
-use noisemaker_gpu::{GpuDevice, Graph, Renderer, RendererOptions, Value};
+use noisemaker_gpu::{
+    GpuDevice, Graph, Pipeline, PipelineOptions, Renderer, RendererOptions, Value,
+};
+use std::rc::Rc;
 
 fn device() -> GpuDevice {
     GpuDevice::create(&Default::default()).expect("a GPU adapter")
@@ -870,4 +873,47 @@ fn mrt_texture_output_passes_honor_authored_viewport_boxes() {
         }
         assert_eq!(data, expected);
     }
+}
+
+/// `compilePrograms()` holds the accepted programs while candidates compile,
+/// and a later failure gives them back (`restorePrograms()`): the replaced
+/// program of the same id stays live, and the failed candidate never lands.
+#[test]
+fn a_failed_compile_programs_restores_the_accepted_programs() {
+    let good = r#"struct Params { color: vec4<f32>, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @fragment fn main() -> @location(0) vec4<f32> { return params.color; }"#;
+    let bad = r#"not wgsl @fragment fn main()"#;
+    let textures =
+        r#"{"o0":{"width":8,"height":8,"format":"rgba8unorm","usage":["render","copySrc"]}}"#;
+    let pass = |program: &str| {
+        format!(
+            r#"{{"id":"{program}Pass","program":"{program}","inputs":{{}},"outputs":{{"color":"o0"}}}}"#
+        )
+    };
+    let g = graph(
+        &format!("[{}]", pass("good")),
+        &format!(r#"{{"good":{{"wgsl":{}}}}}"#, wgsl(good)),
+        textures,
+    );
+    let mut pipeline = Pipeline::new(g, device().backend(), PipelineOptions::default());
+    pipeline
+        .init(8.0, 8.0)
+        .expect("the accepted program compiles");
+    let accepted = Rc::as_ptr(pipeline.backend.programs.get("good").unwrap());
+    pipeline.swap_graph(graph(
+        &format!("[{},{}]", pass("good"), pass("bad")),
+        &format!(
+            r#"{{"good":{{"wgsl":{}}},"bad":{{"wgsl":{}}}}}"#,
+            wgsl(good),
+            wgsl(bad)
+        ),
+        textures,
+    ));
+    assert!(pipeline.compile_programs().is_err());
+    assert_eq!(
+        Rc::as_ptr(pipeline.backend.programs.get("good").unwrap()),
+        accepted
+    );
+    assert!(!pipeline.backend.programs.contains_key("bad"));
 }

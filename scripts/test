@@ -60,9 +60,26 @@ function run (cmd, args, opts = {}) {
   }
 }
 
+// ---- focused mode inputs -------------------------------------------------------------
+// The supervisor passes this candidate's changed paths, one per line. The
+// focused gates that read the reference checkout are exactly the catalog
+// gates and the reference program-state test; every other focused run skips
+// the reference checkout entirely.
+const changedFiles = (process.env.NM_CHANGED_FILES || '')
+  .split('\n').map(s => s.trim().replace(ROOT + '/', '')).filter(Boolean)
+const catalogTouched = changedFiles.some(p =>
+  p.startsWith('crates/noisemaker-effects/catalog/') || p === 'parity/reference.json')
+const referenceStateTouched = changedFiles.some(p =>
+  p === 'tools/reference-program-state.mjs' ||
+  p === 'parity/test_reference_program_state.mjs' ||
+  p === 'parity/stable-contracts.json')
+
 // ---- reference checkout at the pin -------------------------------------------------
 let referenceRoot = process.env.NM_REFERENCE_ROOT
-if (!referenceRoot) {
+if (!referenceRoot && changedFiles.length > 0 && !catalogTouched && !referenceStateTouched) {
+  console.log('focused run: no gate reads the reference checkout')
+}
+if (!referenceRoot && (changedFiles.length === 0 || catalogTouched || referenceStateTouched)) {
   const named = process.env.NM_TEST_REFERENCE
   referenceRoot = named || join(tmpdir(), `noisemaker-reference-${PIN.slice(0, 12)}`)
   if (!existsSync(join(referenceRoot, 'shaders', 'src'))) {
@@ -82,8 +99,9 @@ if (!referenceRoot) {
     run('git', ['-C', referenceRoot, 'checkout', '--quiet', PIN])
   }
 }
-console.log(`reference checkout: ${referenceRoot}`)
-const env = { ...process.env, NM_REFERENCE_ROOT: referenceRoot }
+console.log(referenceRoot ? `reference checkout: ${referenceRoot}` : 'reference checkout: skipped')
+const env = { ...process.env }
+if (referenceRoot) env.NM_REFERENCE_ROOT = referenceRoot
 
 // ---- Rust toolchain ----------------------------------------------------------------
 function findCargo () {
@@ -123,16 +141,24 @@ if (!writableCargoHome(configuredCargoHome)) {
   console.log(`cargo home ${configuredCargoHome} is not writable; using ${fallback}`)
   env.CARGO_HOME = fallback
 }
+// A cargo home inside the workspace survives across check invocations on this
+// checkout, and its registry source paths match the target directory a
+// previous run built. A home outside the workspace (a fresh container's
+// default, or a prewarmed image) holds different source paths, so cargo would
+// rebuild the whole dependency graph before the first test; prefer the
+// workspace home whenever it is populated and writable.
+const sharedCargoHome = join(ROOT, '.cargo-home')
+if (existsSync(join(sharedCargoHome, 'registry', 'cache')) &&
+    writableCargoHome(sharedCargoHome)) {
+  console.log(`using the workspace cargo home ${sharedCargoHome}`)
+  env.CARGO_HOME = sharedCargoHome
+}
 
 // ---- focused mode (NM_CHANGED_FILES) ------------------------------------------------
-// The supervisor passes this candidate's changed paths, one per line. Run only
-// the tests that exercise those paths so a focused run stays inside its time
-// budget; with the variable unset the full suite below runs exactly as before.
-const changedFiles = (process.env.NM_CHANGED_FILES || '')
-  .split('\n').map(s => s.trim().replace(ROOT + '/', '')).filter(Boolean)
+// Run only the tests that exercise the changed paths so a focused run stays
+// inside its time budget; with the variable unset the full suite below runs
+// exactly as before.
 if (changedFiles.length > 0) {
-  const catalogTouched = changedFiles.some(p =>
-    p.startsWith('crates/noisemaker-effects/catalog/') || p === 'parity/reference.json')
   const crates = new Set()
   for (const p of changedFiles) {
     const m = p.match(/^crates\/([^/]+)\//)

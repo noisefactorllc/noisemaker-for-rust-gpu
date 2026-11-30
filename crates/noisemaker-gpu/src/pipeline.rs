@@ -471,8 +471,13 @@ impl Pipeline {
     }
 
     /// `compilePrograms()`: compile each distinct program of the graph's passes.
+    /// A later pass can still fail, so `accepted` holds the backend's programs
+    /// while candidates compile, and a failure gives them back
+    /// (`restorePrograms()`): the replaced programs stay live until the
+    /// candidate commits.
     pub fn compile_programs(&mut self) -> Result<(), RenderError> {
         self.is_compiling = true;
+        let accepted = self.backend.programs.clone();
         let result = (|| {
             let mut compiled: Vec<Value> = Vec::new();
             for i in 0..self.graph.passes.len() {
@@ -495,6 +500,11 @@ impl Pipeline {
             }
             Ok(())
         })();
+        if result.is_err() {
+            // `restorePrograms(accepted)`: drop every program compiled since
+            // the compile began, and put the accepted programs back.
+            self.backend.programs = accepted;
+        }
         self.is_compiling = false;
         result
     }

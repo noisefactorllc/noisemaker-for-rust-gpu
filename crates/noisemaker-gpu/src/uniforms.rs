@@ -252,7 +252,12 @@ pub fn pack_uniforms_with_byte_layout(
                 _ => {}
             }
         } else if let Value::Array(items) = &value {
-            let limit = (items.len() as f64).min(to_number(&entry.components));
+            let components = to_number(&entry.components);
+            let limit = if components.is_nan() {
+                f64::NAN
+            } else {
+                (items.len() as f64).min(components)
+            };
             let mut i = 0usize;
             while (i as f64) < limit {
                 store(&mut view, offset + (i * 4) as f64, &items[i])?;
@@ -641,6 +646,160 @@ mod tests {
         assert_eq!(bytes.len(), 16);
         assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), 3);
         assert_eq!((f32_at(&bytes, 8), f32_at(&bytes, 12)), (1.0, 2.0));
+    }
+
+    #[test]
+    fn byte_layout_nan_components_leave_neighboring_uniforms_unchanged() {
+        let uniforms = obj(r#"{"u":[1,2,3],"next":99}"#);
+        let expected_next = 99.0f32.to_le_bytes();
+        let expected = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            expected_next[0],
+            expected_next[1],
+            expected_next[2],
+            expected_next[3],
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        for components in [
+            Value::Undefined,
+            Value::from("bad"),
+            Value::Number(f64::NAN),
+        ] {
+            let next_then_u = ByteLayout {
+                entries: vec![
+                    crate::wgsl::ByteEntry {
+                        name: "next".into(),
+                        offset: 8.0,
+                        size: 4.0,
+                        ty: "float".into(),
+                        components: 1u32.into(),
+                    },
+                    crate::wgsl::ByteEntry {
+                        name: "u".into(),
+                        offset: 0.0,
+                        size: 8.0,
+                        ty: "float".into(),
+                        components: components.clone(),
+                    },
+                ],
+                struct_size: Some(16.0),
+            };
+            assert_eq!(
+                pack_uniforms_with_byte_layout(&uniforms, &next_then_u).unwrap(),
+                expected,
+                "next-then-u with components={components:?}"
+            );
+
+            let u_then_next = ByteLayout {
+                entries: vec![
+                    crate::wgsl::ByteEntry {
+                        name: "u".into(),
+                        offset: 0.0,
+                        size: 8.0,
+                        ty: "float".into(),
+                        components: components.clone(),
+                    },
+                    crate::wgsl::ByteEntry {
+                        name: "next".into(),
+                        offset: 8.0,
+                        size: 4.0,
+                        ty: "float".into(),
+                        components: 1u32.into(),
+                    },
+                ],
+                struct_size: Some(16.0),
+            };
+            assert_eq!(
+                pack_uniforms_with_byte_layout(&uniforms, &u_then_next).unwrap(),
+                expected,
+                "u-then-next with components={components:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_layout_nan_components_skip_out_of_bounds_writes() {
+        let uniforms = obj(r#"{"u":[1,2,3]}"#);
+        for components in [
+            Value::Undefined,
+            Value::from("bad"),
+            Value::Number(f64::NAN),
+        ] {
+            let layout = ByteLayout {
+                entries: vec![crate::wgsl::ByteEntry {
+                    name: "u".into(),
+                    offset: 8.0,
+                    size: 8.0,
+                    ty: "float".into(),
+                    components: components.clone(),
+                }],
+                struct_size: Some(16.0),
+            };
+            assert_eq!(
+                pack_uniforms_with_byte_layout(&uniforms, &layout).unwrap(),
+                vec![0u8; 16],
+                "oob offset=8 with components={components:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_layout_array_components_edge_controls() {
+        let uniforms = obj(r#"{"u":[1,2,3]}"#);
+        let run = |components: Value| {
+            let layout = ByteLayout {
+                entries: vec![crate::wgsl::ByteEntry {
+                    name: "u".into(),
+                    offset: 0.0,
+                    size: 16.0,
+                    ty: "float".into(),
+                    components,
+                }],
+                struct_size: Some(16.0),
+            };
+            pack_uniforms_with_byte_layout(&uniforms, &layout).unwrap()
+        };
+
+        let two = run(Value::from("2"));
+        assert_eq!(
+            (
+                f32_at(&two, 0),
+                f32_at(&two, 4),
+                f32_at(&two, 8),
+                f32_at(&two, 12)
+            ),
+            (1.0, 2.0, 0.0, 0.0)
+        );
+
+        let pos_inf = run(Value::Number(f64::INFINITY));
+        assert_eq!(
+            (
+                f32_at(&pos_inf, 0),
+                f32_at(&pos_inf, 4),
+                f32_at(&pos_inf, 8),
+                f32_at(&pos_inf, 12)
+            ),
+            (1.0, 2.0, 3.0, 0.0)
+        );
+
+        for zero_limit in [
+            Value::Number(0.0),
+            Value::Number(-1.0),
+            Value::Number(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(run(zero_limit), vec![0u8; 16]);
+        }
     }
 
     #[test]

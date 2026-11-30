@@ -495,6 +495,14 @@ fn check_render_options(args: &RenderArgs) -> Result<(), Failure> {
     if args.frames == 0 {
         return Err(Failure::Usage("--frames must be at least 1, got 0".into()));
     }
+    if let Some(seconds) = args.run_seconds
+        && !(seconds > 0.0 && seconds.is_finite())
+    {
+        return Err(Failure::Usage(format!(
+            "--run-seconds must be a positive number of seconds, got {}",
+            number_to_string(seconds)
+        )));
+    }
     if let Some(seconds) = args.sample_every
         && !(seconds > 0.0 && seconds.is_finite())
     {
@@ -503,10 +511,35 @@ fn check_render_options(args: &RenderArgs) -> Result<(), Failure> {
             number_to_string(seconds)
         )));
     }
+    if args.run_frames == Some(0) {
+        return Err(Failure::Usage(
+            "--run-frames must be at least 1, got 0".into(),
+        ));
+    }
     if args.sample_every_frames == Some(0) {
         return Err(Failure::Usage(
             "--sample-every-frames must be at least 1, got 0".into(),
         ));
+    }
+    if args.sample_frames.contains(&0) {
+        return Err(Failure::Usage(
+            "--sample-frames entries must be at least 1, got 0".into(),
+        ));
+    }
+    let timed =
+        args.run_seconds.is_some() || args.run_frames.is_some() || !args.sample_frames.is_empty();
+    if timed {
+        let has_samples = args.run_seconds.is_some()
+            || !args.sample_frames.is_empty()
+            || matches!(
+                (args.run_frames, args.sample_every_frames),
+                (Some(total), Some(step)) if step <= total
+            );
+        if !has_samples {
+            return Err(Failure::Usage(
+                "timed render options produce an empty sample schedule (pass --sample-every-frames <= --run-frames or --sample-frames)".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1253,5 +1286,134 @@ fn main() -> ExitCode {
             eprintln!("nm-render: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_render_args() -> RenderArgs {
+        RenderArgs {
+            graph: None,
+            dsl: Some(PathBuf::from("ok.dsl")),
+            out: PathBuf::from("out.png"),
+            size: 16,
+            width: None,
+            height: None,
+            time: 0.25,
+            frames: 1,
+            params: Vec::new(),
+            orientation: OrientationArg::Presented,
+            host_textures: Vec::new(),
+            obj: None,
+            media: None,
+            graph_out: None,
+            portable: None,
+            run_seconds: None,
+            sample_every: None,
+            run_frames: None,
+            sample_every_frames: None,
+            sample_frames: Vec::new(),
+            dump_textures: Vec::new(),
+            dump_passes: false,
+        }
+    }
+
+    #[test]
+    fn check_render_options_rejects_invalid_timed_options() {
+        let mut cases: Vec<(&str, RenderArgs, &str)> = Vec::new();
+
+        for (label, seconds) in [
+            ("run_seconds=0", 0.0),
+            ("run_seconds=-0", -0.0),
+            ("run_seconds=-1", -1.0),
+            ("run_seconds=NaN", f64::NAN),
+            ("run_seconds=+inf", f64::INFINITY),
+            ("run_seconds=-inf", f64::NEG_INFINITY),
+        ] {
+            let mut args = base_render_args();
+            args.run_seconds = Some(seconds);
+            args.sample_every = Some(1.0);
+            cases.push((label, args, "--run-seconds"));
+        }
+
+        let mut run_frames_zero = base_render_args();
+        run_frames_zero.run_frames = Some(0);
+        run_frames_zero.sample_every_frames = Some(1);
+        cases.push(("run_frames=0", run_frames_zero, "--run-frames"));
+
+        let mut sample_frames_zero = base_render_args();
+        sample_frames_zero.sample_frames = vec![0];
+        cases.push(("sample_frames=[0]", sample_frames_zero, "--sample-frames"));
+
+        let mut sample_frames_mixed_zero = base_render_args();
+        sample_frames_mixed_zero.sample_frames = vec![1, 0, 2];
+        cases.push((
+            "sample_frames=[1,0,2]",
+            sample_frames_mixed_zero,
+            "--sample-frames",
+        ));
+
+        let mut run_frames_no_sampling = base_render_args();
+        run_frames_no_sampling.run_frames = Some(5);
+        cases.push((
+            "run_frames=5 without sampling",
+            run_frames_no_sampling,
+            "empty sample schedule",
+        ));
+
+        let mut run_frames_step_too_large = base_render_args();
+        run_frames_step_too_large.run_frames = Some(5);
+        run_frames_step_too_large.sample_every_frames = Some(10);
+        cases.push((
+            "run_frames=5 sample_every_frames=10",
+            run_frames_step_too_large,
+            "empty sample schedule",
+        ));
+
+        for (label, args, expected) in cases {
+            match check_render_options(&args) {
+                Err(Failure::Usage(msg)) => {
+                    assert!(
+                        msg.contains(expected),
+                        "{label}: expected {expected:?} in {msg:?}"
+                    );
+                }
+                Ok(()) => panic!("{label}: expected Failure::Usage, got Ok(())"),
+                Err(Failure::Failed) => {
+                    panic!("{label}: expected Failure::Usage, got Failure::Failed")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_render_options_accepts_valid_untimed_and_timed_controls() {
+        assert!(check_render_options(&base_render_args()).is_ok());
+
+        let mut by_seconds = base_render_args();
+        by_seconds.run_seconds = Some(1.0);
+        by_seconds.sample_every = Some(1.0);
+        assert!(check_render_options(&by_seconds).is_ok());
+
+        let mut by_frames = base_render_args();
+        by_frames.run_frames = Some(4);
+        by_frames.sample_every_frames = Some(2);
+        assert!(check_render_options(&by_frames).is_ok());
+
+        let mut by_exact_boundary = base_render_args();
+        by_exact_boundary.run_frames = Some(5);
+        by_exact_boundary.sample_every_frames = Some(5);
+        assert!(check_render_options(&by_exact_boundary).is_ok());
+
+        let mut by_list = base_render_args();
+        by_list.sample_frames = vec![1, 2];
+        assert!(check_render_options(&by_list).is_ok());
+
+        let mut run_frames_with_list = base_render_args();
+        run_frames_with_list.run_frames = Some(5);
+        run_frames_with_list.sample_frames = vec![1, 2];
+        assert!(check_render_options(&run_frames_with_list).is_ok());
     }
 }

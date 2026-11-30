@@ -122,6 +122,12 @@ impl<H: ProgramHost + ?Sized> ProgramHost for Box<H> {
     fn current_dsl(&self) -> String {
         (**self).current_dsl()
     }
+    fn current_dsl_value(&self) -> Value {
+        (**self).current_dsl_value()
+    }
+    fn set_current_dsl_value(&mut self, value: Value) {
+        (**self).set_current_dsl_value(value)
+    }
     fn enums(&self) -> Rc<Value> {
         (**self).enums()
     }

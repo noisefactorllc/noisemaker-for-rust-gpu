@@ -18,7 +18,7 @@ On Metal the port compiles WGSL the way Chromium does: with Tint, the WGSL compi
 
 - Rust 1.88 or newer. The workspace declares `rust-version = "1.88"`; `rust-toolchain.toml` selects the stable channel with rustfmt and clippy.
 - A GPU adapter that wgpu can open.
-- macOS with Metal is the qualified platform: the parity results below were measured on an Apple M4 under macOS 26.6.2. On other platforms wgpu uses its other backends and naga. That path is not parity-qualified: the workspace compiles for x86_64 Linux (`cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu`), and no render on it has been compared with the reference.
+- macOS with Metal is the qualified platform: the parity results below were measured on an Apple M4 under macOS 26.5. On other platforms wgpu uses its other backends and naga. That path is not parity-qualified: the workspace compiles for x86_64 Linux (`cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu`), and no render on it has been compared with the reference.
 - On macOS, for the Tint build: git, curl, tar and a C++17 compiler (the Xcode Command Line Tools provide them). CMake 3.22 or newer is used when it is on `PATH`; otherwise the build downloads CMake 3.23.3 (see [The first build](#the-first-build)).
 - For the parity gates only: Node.js, Python 3 (numpy and Pillow; `scripts/parity-summary` creates a virtual environment with them when they are missing) and a checkout of the reference engine.
 

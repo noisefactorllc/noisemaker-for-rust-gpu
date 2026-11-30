@@ -519,34 +519,34 @@ fn define_line(key: &str, value: &Value) -> String {
 }
 
 /// `computeWgslTypeSize`: `(size, align)`, `(0, 4)` for unrecognized types.
-pub fn compute_wgsl_type_size(type_expr: &str) -> (u64, u64) {
+pub fn compute_wgsl_type_size(type_expr: &str) -> (f64, f64) {
     let array_re = JsRegex::new(r"^array\s*<\s*(.+?)\s*,\s*(\d+)\s*>$", "");
     if let Some(caps) = array_re.exec(type_expr) {
         let elem_type = group(&caps, 1).unwrap();
-        let count = parse_int(group(&caps, 2).unwrap(), 10) as u64;
+        let count = parse_int(group(&caps, 2).unwrap(), 10);
         let (elem_size, elem_align) = compute_wgsl_type_size(elem_type);
-        let stride = elem_size.max(16);
-        return (stride * count, elem_align.max(16));
+        let stride = elem_size.max(16.0);
+        return (stride * count, elem_align.max(16.0));
     }
     let t: String = type_expr
         .chars()
         .filter(|c| !is_js_whitespace(*c))
         .collect();
     match t.as_str() {
-        "f32" | "i32" | "u32" | "bool" => (4, 4),
-        "f16" => (2, 2),
-        "vec2<f32>" | "vec2f" | "vec2<i32>" | "vec2i" | "vec2<u32>" | "vec2u" => (8, 8),
-        "vec3<f32>" | "vec3f" | "vec3<i32>" | "vec3i" | "vec3<u32>" | "vec3u" => (12, 16),
-        "vec4<f32>" | "vec4f" | "vec4<i32>" | "vec4i" | "vec4<u32>" | "vec4u" => (16, 16),
-        "mat3x3<f32>" | "mat3x3f" => (48, 16),
-        "mat4x4<f32>" | "mat4x4f" => (64, 16),
-        _ => (0, 4),
+        "f32" | "i32" | "u32" | "bool" => (4.0, 4.0),
+        "f16" => (2.0, 2.0),
+        "vec2<f32>" | "vec2f" | "vec2<i32>" | "vec2i" | "vec2<u32>" | "vec2u" => (8.0, 8.0),
+        "vec3<f32>" | "vec3f" | "vec3<i32>" | "vec3i" | "vec3<u32>" | "vec3u" => (12.0, 16.0),
+        "vec4<f32>" | "vec4f" | "vec4<i32>" | "vec4i" | "vec4<u32>" | "vec4u" => (16.0, 16.0),
+        "mat3x3<f32>" | "mat3x3f" => (48.0, 16.0),
+        "mat4x4<f32>" | "mat4x4f" => (64.0, 16.0),
+        _ => (0.0, 4.0),
     }
 }
 
 /// `computeWgslStructSize`: std140-style size of a struct body, rounded to the
 /// largest member alignment. Unknown member types are skipped.
-pub fn compute_wgsl_struct_size(body: &str) -> u64 {
+pub fn compute_wgsl_struct_size(body: &str) -> f64 {
     let cleaned = JsRegex::new(r"//[^\n]*", "g").replace_all(body, "");
     let chars: Vec<char> = cleaned.chars().collect();
     let mut fields: Vec<String> = Vec::new();
@@ -572,24 +572,24 @@ pub fn compute_wgsl_struct_size(body: &str) -> u64 {
         fields.push(tail.to_owned());
     }
 
-    let mut offset = 0u64;
-    let mut max_align = 4u64;
+    let mut offset = 0.0f64;
+    let mut max_align = 4.0f64;
     for field in &fields {
         let Some(colon) = field.find(':') else {
             continue;
         };
         let type_expr = trim(&field[colon + 1..]);
         let (size, align) = compute_wgsl_type_size(type_expr);
-        if size == 0 {
+        if size == 0.0 {
             continue;
         }
-        offset = offset.div_ceil(align) * align;
+        offset = (offset / align).ceil() * align;
         offset += size;
         if align > max_align {
             max_align = align;
         }
     }
-    offset.div_ceil(max_align) * max_align
+    (offset / max_align).ceil() * max_align
 }
 
 fn strip_backend_wgsl_comments(source: &str) -> String {
@@ -660,9 +660,9 @@ pub fn count_fragment_outputs(source: &str, entry_point: &str) -> usize {
 
 /// `parseDeclaredUniformBufferSize`: the largest struct size among the structs
 /// bound as `var<uniform>`, 0 when none is found.
-pub fn parse_declared_uniform_buffer_size(source: &str) -> u64 {
+pub fn parse_declared_uniform_buffer_size(source: &str) -> f64 {
     let binding_re = JsRegex::new(r"var<uniform>\s+\w+\s*:\s*(\w+)\s*;", "g");
-    let mut largest = 0u64;
+    let mut largest = 0.0f64;
     for caps in binding_re.exec_all(source) {
         let struct_name = group(&caps, 1).unwrap();
         let Some(body) = extract_wgsl_struct_body(source, struct_name) else {
@@ -1091,20 +1091,71 @@ mod tests {
 
     #[test]
     fn struct_sizes() {
-        assert_eq!(compute_wgsl_struct_size("a: f32, b: vec3<f32>, c: f32"), 32);
+        assert_eq!(
+            compute_wgsl_struct_size("a: f32, b: vec3<f32>, c: f32"),
+            32.0
+        );
         assert_eq!(
             compute_wgsl_struct_size("data: array<vec4<f32>, 2>, // two slots\n"),
-            32
+            32.0
         );
         let src = "struct Uniforms { data: array<vec4<f32>, 3>, };\n\
                    @group(0) @binding(0) var<uniform> uniforms: Uniforms;";
-        assert_eq!(parse_declared_uniform_buffer_size(src), 48);
+        assert_eq!(parse_declared_uniform_buffer_size(src), 48.0);
     }
 
     #[test]
     fn uniform_struct_braces_in_comments_do_not_truncate_layout() {
         let source = "struct Uniforms { first: vec4<f32>, // }\n /* } { */ second: vec4<f32>, }; @group(0) @binding(0) var<uniform> u: Uniforms;";
-        assert_eq!(parse_declared_uniform_buffer_size(source), 32);
+        assert_eq!(parse_declared_uniform_buffer_size(source), 32.0);
+    }
+
+    fn assert_array_sizes_match_reference(type_expr: &str, expected: f64) {
+        let body = format!("data: {type_expr},");
+        let source = format!(
+            "struct Uniforms {{ {body} }}; @group(0) @binding(0) var<uniform> u: Uniforms;"
+        );
+        let results = [
+            (
+                "type",
+                std::panic::catch_unwind(|| compute_wgsl_type_size(type_expr).0),
+            ),
+            (
+                "struct",
+                std::panic::catch_unwind(|| compute_wgsl_struct_size(&body)),
+            ),
+            (
+                "declared buffer",
+                std::panic::catch_unwind(|| parse_declared_uniform_buffer_size(&source)),
+            ),
+        ]
+        .map(|(name, result)| (name, result.map_err(|_| "panicked")));
+        println!("{type_expr}: {results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|(_, result)| matches!(result, Ok(size) if *size == expected)),
+            "{type_expr}: expected {expected}, got {results:?}",
+        );
+    }
+
+    #[test]
+    fn large_array_sizes_vector_count_matches_reference() {
+        assert_array_sizes_match_reference(
+            "array<vec4<f32>, 1152921504606846976>",
+            18446744073709551616.0,
+        );
+    }
+
+    #[test]
+    fn large_array_sizes_scalar_count_matches_reference() {
+        assert_array_sizes_match_reference("array<f32, 99999999999999999999>", 1.6e21);
+    }
+
+    #[test]
+    fn large_array_sizes_preserve_valid_array_results() {
+        assert_array_sizes_match_reference("array<vec4<f32>, 2>", 32.0);
+        assert_array_sizes_match_reference("array<f32, 3>", 48.0);
     }
 
     #[test]

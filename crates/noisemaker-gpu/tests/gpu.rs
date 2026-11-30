@@ -61,6 +61,59 @@ fn slot_layout_uniforms_reach_the_shader() {
 }
 
 #[test]
+fn oversized_declared_uniform_buffer_is_rejected_before_device_allocation() {
+    let source = r#"
+        struct Uniforms { data: vec4<f32> };
+        @group(0) @binding(0) var<uniform> uniforms: Uniforms;
+        @fragment fn main() -> @location(0) vec4<f32> { return uniforms.data; }
+    "#;
+    let g = graph(
+        r#"[{"id":"p","program":"prog","inputs":{},"outputs":{"color":"global_o0"},
+             "uniforms":{"color":[0.25,0.5,0.75,1.0]}}]"#,
+        &format!(
+            r#"{{"prog":{{"wgsl":{},"uniformLayout":{{"color":{{"slot":0,"components":"xyzw"}}}}}}}}"#,
+            wgsl(source)
+        ),
+        "{}",
+    );
+    let device = device();
+    let mut renderer = Renderer::new(&device, g, 4, 4, RendererOptions::default()).unwrap();
+    for declared in [9_007_199_254_740_992.0, 18446744073709551616.0, 1.6e21] {
+        std::rc::Rc::get_mut(
+            renderer
+                .pipeline_mut()
+                .backend
+                .programs
+                .get_mut("prog")
+                .unwrap(),
+        )
+        .unwrap()
+        .declared_uniform_buffer_size = declared;
+        assert!(matches!(
+            renderer.render(0.0),
+            Err(noisemaker_gpu::RenderError::Js(message)) if message.starts_with("TypeError:")
+        ));
+        assert_eq!(renderer.device_errors(), 0);
+    }
+    std::rc::Rc::get_mut(
+        renderer
+            .pipeline_mut()
+            .backend
+            .programs
+            .get_mut("prog")
+            .unwrap(),
+    )
+    .unwrap()
+    .declared_uniform_buffer_size = 16.0;
+    renderer.render(0.0).unwrap();
+    assert_eq!(
+        renderer.read_output().unwrap().data,
+        [64, 128, 191, 255].repeat(16)
+    );
+    assert_eq!(renderer.device_errors(), 0);
+}
+
+#[test]
 fn frame_delta_preserves_zero_and_loop_seams() {
     let source = r#"
         @group(0) @binding(0) var<uniform> deltaTime: f32;

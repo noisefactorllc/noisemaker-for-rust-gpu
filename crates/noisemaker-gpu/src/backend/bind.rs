@@ -44,6 +44,53 @@ pub fn strip_chain_scope(id: &str) -> String {
     JsRegex::new(r"_chain_\d+$", "").replace_first(id, "")
 }
 
+fn uniform_buffer_size(packed_bytes: usize, declared: f64) -> Result<u64, RenderError> {
+    let size = (packed_bytes as f64).max(declared).max(16.0).trunc();
+    // WebGPU's GPUSize64 uses WebIDL's [EnforceRange] unsigned long long.
+    if !(0.0..=9_007_199_254_740_991.0).contains(&size) {
+        return Err(RenderError::type_error(
+            "Uniform buffer size is outside the GPUSize64 range",
+        ));
+    }
+    Ok(size as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uniform_buffer_size;
+
+    #[test]
+    fn uniform_buffer_size_preserves_valid_packed_and_declared_sizes() {
+        for (packed, declared, expected) in [
+            (0, 0.0, 16),
+            (32, 0.0, 32),
+            (16, 48.0, 48),
+            (64, 48.0, 64),
+            (16, f64::NAN, 16),
+            (16, f64::NEG_INFINITY, 16),
+            (16, 48.5, 48),
+            (16, 9_007_199_254_740_991.0, 9_007_199_254_740_991),
+        ] {
+            assert_eq!(uniform_buffer_size(packed, declared).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn uniform_buffer_size_rejects_oversized_declarations() {
+        for declared in [
+            9_007_199_254_740_992.0,
+            18446744073709551616.0,
+            1.6e21,
+            f64::INFINITY,
+        ] {
+            assert!(
+                matches!(uniform_buffer_size(16, declared), Err(crate::error::RenderError::Js(message)) if message.starts_with("TypeError:")),
+                "invalid declared size {declared} reached allocation sizing"
+            );
+        }
+    }
+}
+
 impl WebGpuBackend {
     /// `this.textures.get(texId) || this.textures.get(unscopedTexId)`.
     fn texture_or_unscoped(&self, tex_id: &Value) -> Option<Rc<TextureRecord>> {
@@ -448,8 +495,10 @@ impl WebGpuBackend {
             Some(layout) => pack_uniforms_with_layout(&self.merged_uniforms, layout)?,
             None => self.pack_scratch.pack_uniforms(&self.merged_uniforms)?,
         };
-        let declared = program.map(|p| p.declared_uniform_buffer_size).unwrap_or(0);
-        let size = (data.len() as u64).max(declared).max(16);
+        let declared = program
+            .map(|p| p.declared_uniform_buffer_size)
+            .unwrap_or(0.0);
+        let size = uniform_buffer_size(data.len(), declared)?;
         let buffer = self.pooled_uniform_buffer(size);
         if !data.is_empty() {
             self.queue.write_buffer(&buffer, 0, &data);

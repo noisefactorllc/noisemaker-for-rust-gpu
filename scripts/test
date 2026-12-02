@@ -79,30 +79,16 @@ for (const p of changedFiles) {
   if (m) crates.add(m[1])
 }
 if (catalogTouched) {
-  // The catalog gates cover the catalog crates' contracts; their release
-  // tests run with the catalog gates' shard below.
   crates.add('noisemaker-effects')
   crates.add('noisemaker-dsl')
 }
 
-// ---- focused sharding (.nm-test-shards) ----------------------------------------------
-// When the changed paths' tests exceed one invocation's time budget, the
-// repository root holds .nm-test-shards with the shard count (2 to 8) and the
-// supervisor runs each shard (NM_SHARD_INDEX of NM_SHARD_COUNT) as its own
-// invocation; the shards together run every focused step. With the variables
-// unset, nothing is sharded and the focused run below behaves exactly as
-// before.
 const shardCount = Number(process.env.NM_SHARD_COUNT)
 const shardIndex = Number(process.env.NM_SHARD_INDEX)
 const sharded = existsSync(join(ROOT, '.nm-test-shards')) &&
   Number.isInteger(shardCount) && shardCount >= 2 && shardCount <= 8 &&
   Number.isInteger(shardIndex) && shardIndex >= 0 && shardIndex < shardCount
 
-// ---- focused steps -------------------------------------------------------------------
-// The focused checks, in a fixed order; a shard runs its round-robin slice,
-// so the shards together run every step in this order. Each step names
-// whether it reads the reference checkout, so a shard skips the checkout
-// clone when none of its steps needs it.
 const packageFor = { 'noisemaker-gpu': 'noisemaker-for-rust-gpu' }
 const focusedSteps = [
   {
@@ -110,8 +96,8 @@ const focusedSteps = [
     needsReference: catalogTouched,
     run () {
       if (!catalogTouched) return
-      // The catalog freshness gate and the export-kit list are the direct
-      // tests of the catalog data and the parity pin.
+      // The catalog freshness gate and the export-kit list are the direct tests
+      // of the catalog data and the parity pin.
       run('node', ['parity/check_effects.mjs'], { env })
       run('node', ['tools/generate-kit-compat.mjs', '--check'], { env })
     }
@@ -127,8 +113,6 @@ const focusedSteps = [
         run(cargo, ['test', '--release', ...tested.flatMap(name => ['-p', name])], { env })
       }
       if (catalogTouched) {
-        // The deeper parity gates run the noisemaker-dsl bins; build them
-        // here, where the release profile is already warm.
         run(cargo, ['build', '--release', '--bins', '-p', 'noisemaker-dsl'], { env })
       }
     }
@@ -138,11 +122,10 @@ const focusedSteps = [
     needsReference: false,
     run () {
       if (!crates.has('noisemaker-gpu')) return
-      // The gpu crate's unit tests (its --lib target) are the tests of its
-      // src paths; its integration tests are GPU-gated and stay outside this
-      // entrypoint, like in full mode. The dev profile keeps a cold run
-      // inside the focused time budget (release compiles the wgpu stack
-      // slower).
+      // The gpu crate's unit tests (its --lib target) are the tests of its src
+      // paths; its integration tests are GPU-gated and stay outside this
+      // entrypoint, like in full mode. The dev profile keeps a cold run inside
+      // the focused time budget (release compiles the wgpu stack slower).
       run(cargo, ['test', '-p', packageFor['noisemaker-gpu'], '--lib'], { env })
     }
   },
@@ -151,9 +134,9 @@ const focusedSteps = [
     needsReference: catalogTouched,
     run () {
       if (!catalogTouched) return
-      // The deeper parity gates need the release binaries. Build them only
-      // when a previous run left them in place, so a cold focused run stays
-      // bounded; exact-source CI still runs the full suite.
+      // The deeper parity gates need the release binaries. Build them only when a
+      // previous run left them in place, so a cold focused run stays bounded;
+      // exact-source CI still runs the full suite.
       const hasBin = name => existsSync(join(ROOT, 'target', 'release', name))
       if (hasBin('nm-render')) {
         // Fixture programs that exercise the changed effects' contracts.
@@ -199,12 +182,93 @@ const focusedRun = sharded
   : focusedSteps
 const focusedNeedsReference = focusedRun.some(s => s.needsReference)
 
+const fullSteps = [
+  {
+    name: 'catalog gates',
+    run () {
+      run('node', ['parity/check_effects.mjs'], { env })
+      run('node', ['tools/generate-kit-compat.mjs', '--check'], { env })
+      run('node', ['tools/generate-coverage.mjs', '--check'], { env })
+    }
+  },
+  {
+    name: 'release crate tests',
+    run () {
+      // The noisemaker-tint test compares the linked Tint with Chromium's MSL; Tint
+      // is built on Apple targets only.
+      const testedCrates = ['noisemaker-effects', 'noisemaker-dsl', 'noisemaker-input',
+        ...(process.platform === 'darwin' ? ['noisemaker-tint'] : [])]
+      run(cargo, ['test', '--release', ...testedCrates.flatMap(name => ['-p', name])], { env })
+    }
+  },
+  {
+    name: 'host tests',
+    run () {
+      // noisemaker-host's OBJ and worm differentials compare with NM_REFERENCE_ROOT and
+      // print their summaries, or why they skipped, on stderr.
+      run(cargo, ['test', '--release', '-p', 'noisemaker-host', '--', '--nocapture'], { env })
+    }
+  },
+  {
+    name: 'release bins',
+    run () {
+      run(cargo, ['build', '--release', '-p', 'nm-render', '-p', 'noisemaker-dsl', '-p', 'noisemaker-input', '--bins'], { env })
+    }
+  },
+  {
+    name: 'frontend gate',
+    run () {
+      const programs = ['programs', 'corpus', 'coverage', 'timed', 'curated'].flatMap(dir =>
+        readdirSync(join(ROOT, 'parity', dir)).filter(f => f.endsWith('.dsl')).sort().map(f => join(ROOT, 'parity', dir, f)))
+      run('node', ['parity/check_frontend.mjs', '--programs', ...programs], {
+        env: { ...env, NM_RENDER: join(ROOT, 'target', 'release', 'nm-render') }
+      })
+    }
+  },
+  {
+    name: 'dsl tools and program state',
+    run () {
+      run('node', ['parity/check_dsl_tools.mjs', '--rust-frontend'], {
+        env: { ...env, NM_DSL: join(ROOT, 'target', 'release', 'nm-dsl') }
+      })
+      run('node', ['parity/test_reference_program_state.mjs'], { env })
+      run('node', ['parity/check_program_state.mjs'], {
+        env: { ...env, NM_PROGRAM_STATE: join(ROOT, 'target', 'release', 'nm-program-state') }
+      })
+    }
+  },
+  {
+    name: 'api and portable gates',
+    run () {
+      for (const gate of ['check_api', 'check_portable']) {
+        run('node', [`parity/${gate}.mjs`], {
+          env: { ...env, NM_API: join(ROOT, 'target', 'release', 'nm-api') }
+        })
+      }
+    }
+  },
+  {
+    name: 'external input gates',
+    run () {
+      for (const gate of ['check_midi_state', 'check_audio_state', 'check_automation']) {
+        run('node', [`parity/${gate}.mjs`], {
+          env: { ...env, NM_INPUT_DUMP: join(ROOT, 'target', 'release', 'nm-input-dump') }
+        })
+      }
+    }
+  }
+]
+const fullRun = sharded
+  ? fullSteps.filter((_, i) => i % shardCount === shardIndex)
+  : fullSteps
+const needsReference = changedFiles.length > 0 ? focusedNeedsReference : true
+
 // ---- reference checkout at the pin -------------------------------------------------
 let referenceRoot = process.env.NM_REFERENCE_ROOT
-if (!referenceRoot && changedFiles.length > 0 && !focusedNeedsReference) {
+if (!referenceRoot && changedFiles.length > 0 && !needsReference) {
   console.log('focused run: no gate reads the reference checkout')
 }
-if (!referenceRoot && (changedFiles.length === 0 || focusedNeedsReference)) {
+if (!referenceRoot && (changedFiles.length === 0 || needsReference)) {
   const named = process.env.NM_TEST_REFERENCE
   referenceRoot = named || join(tmpdir(), `noisemaker-reference-${PIN.slice(0, 12)}`)
   if (!existsSync(join(referenceRoot, 'shaders', 'src'))) {
@@ -282,9 +346,7 @@ if (existsSync(join(sharedCargoHome, 'registry', 'cache')) &&
 // ---- focused mode (NM_CHANGED_FILES) ------------------------------------------------
 // Run only the tests that exercise the changed paths so a focused run stays
 // inside its time budget; with the variable unset the full suite below runs
-// exactly as before. When .nm-test-shards declares a shard count and the
-// supervisor sets NM_SHARD_INDEX/NM_SHARD_COUNT, this invocation runs only
-// its round-robin slice of the focused steps.
+// exactly as before.
 if (changedFiles.length > 0) {
   if (sharded) {
     console.log(`focused shard ${shardIndex}/${shardCount}: ${focusedRun.map(s => s.name).join(', ')}`)
@@ -295,38 +357,8 @@ if (changedFiles.length > 0) {
 }
 
 // ---- gates ---------------------------------------------------------------------------
-run('node', ['parity/check_effects.mjs'], { env })
-run('node', ['tools/generate-kit-compat.mjs', '--check'], { env })
-run('node', ['tools/generate-coverage.mjs', '--check'], { env })
-// The noisemaker-tint test compares the linked Tint with Chromium's MSL; Tint
-// is built on Apple targets only.
-const testedCrates = ['noisemaker-effects', 'noisemaker-dsl', 'noisemaker-input',
-  ...(process.platform === 'darwin' ? ['noisemaker-tint'] : [])]
-run(cargo, ['test', '--release', ...testedCrates.flatMap(name => ['-p', name])], { env })
-// noisemaker-host's OBJ and worm differentials compare with NM_REFERENCE_ROOT and
-// print their summaries, or why they skipped, on stderr.
-run(cargo, ['test', '--release', '-p', 'noisemaker-host', '--', '--nocapture'], { env })
-run(cargo, ['build', '--release', '-p', 'nm-render', '-p', 'noisemaker-dsl', '-p', 'noisemaker-input', '--bins'], { env })
-const programs = ['programs', 'corpus', 'coverage', 'timed', 'curated'].flatMap(dir =>
-  readdirSync(join(ROOT, 'parity', dir)).filter(f => f.endsWith('.dsl')).sort().map(f => join(ROOT, 'parity', dir, f)))
-run('node', ['parity/check_frontend.mjs', '--programs', ...programs], {
-  env: { ...env, NM_RENDER: join(ROOT, 'target', 'release', 'nm-render') }
-})
-run('node', ['parity/check_dsl_tools.mjs', '--rust-frontend'], {
-  env: { ...env, NM_DSL: join(ROOT, 'target', 'release', 'nm-dsl') }
-})
-run('node', ['parity/test_reference_program_state.mjs'], { env })
-run('node', ['parity/check_program_state.mjs'], {
-  env: { ...env, NM_PROGRAM_STATE: join(ROOT, 'target', 'release', 'nm-program-state') }
-})
-for (const gate of ['check_api', 'check_portable']) {
-  run('node', [`parity/${gate}.mjs`], {
-    env: { ...env, NM_API: join(ROOT, 'target', 'release', 'nm-api') }
-  })
+if (sharded) {
+  console.log(`full shard ${shardIndex}/${shardCount}: ${fullRun.map(s => s.name).join(', ')}`)
 }
-for (const gate of ['check_midi_state', 'check_audio_state', 'check_automation']) {
-  run('node', [`parity/${gate}.mjs`], {
-    env: { ...env, NM_INPUT_DUMP: join(ROOT, 'target', 'release', 'nm-input-dump') }
-  })
-}
+for (const step of fullRun) step.run()
 console.log('scripts/test: all checks passed')

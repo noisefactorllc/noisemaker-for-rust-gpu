@@ -2743,9 +2743,6 @@ impl Pipeline {
 mod tests {
     use super::*;
 
-    /// `effectDef.globals` of the asyncInit params probe
-    /// (`test_async_init_params.js`): `grain` is a param whose uniform name
-    /// (`probeGrain`) differs from the param name.
     fn probe_hooks() -> EffectHooks {
         let globals = Value::from_json(
             r#"{
@@ -2778,9 +2775,6 @@ mod tests {
         params.get_or_undefined(name).clone()
     }
 
-    /// The initial-compile case: every compiled DSL argument reaches
-    /// `asyncInit` params, and a value compiled under a distinct uniform name
-    /// arrives under its param name.
     #[test]
     fn compiled_params_deliver_dsl_arguments() {
         let global_uniforms = Object::new();
@@ -2791,10 +2785,6 @@ mod tests {
         assert_eq!(param(&params, "grain"), Value::Number(0.75));
     }
 
-    /// A node's compiled argument wins over a host global of the same param
-    /// name, a param the program does not set falls back to its compiled
-    /// globals default, and host globals outside the effect's globals stay
-    /// visible in params.
     #[test]
     fn node_values_win_over_globals_and_defaults_fill_the_rest() {
         let global_uniforms = Value::from_json(r#"{"seed":7,"zoom":2}"#)
@@ -2810,7 +2800,6 @@ mod tests {
         assert_eq!(param(&params, "zoom"), Value::Number(2.0));
     }
 
-    /// A pass without compiled uniforms falls back to every globals default.
     #[test]
     fn a_pass_without_uniforms_uses_the_globals_defaults() {
         let global_uniforms = Object::new();
@@ -2821,9 +2810,6 @@ mod tests {
         assert_eq!(param(&params, "grain"), Value::Number(0.25));
     }
 
-    /// An unknown effect's params are the global uniforms copy
-    /// (`getEffect()` returning nothing skips the node before this runs, so
-    /// only the identity behavior matters).
     #[test]
     fn an_unknown_effect_passes_the_global_uniforms_through() {
         let global_uniforms = Value::from_json(r#"{"seed":3}"#)

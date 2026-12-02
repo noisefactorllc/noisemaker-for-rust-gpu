@@ -920,14 +920,6 @@ fn a_failed_compile_programs_restores_the_accepted_programs() {
     assert!(!pipeline.backend.programs.contains_key("bad"));
 }
 
-// ---------------------------------------------------------------------------
-// GAP-116: initAsyncEffects delivers each node's compiled pass uniforms to
-// asyncInit params (`test_async_init_params.js`). The probe mirrors the
-// reference test's effect: an asyncInit that records every context's params,
-// with a `grain` param whose uniform name (`probeGrain`) differs from the
-// param name.
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Default)]
 struct RecordingAsyncInit {
     recorded: Arc<Mutex<Vec<Object>>>,
@@ -961,8 +953,6 @@ fn probe_registry(recorded: Arc<Mutex<Vec<Object>>>) -> EffectRegistry {
             ..Default::default()
         },
     );
-    // A probe without asyncInit: initAsyncEffects must skip it (the base
-    // class's no-op check upstream).
     registry.register("synth.asyncParamsPlain", EffectHooks::default());
     registry
 }
@@ -996,9 +986,6 @@ fn init_async_effects_delivers_compiled_pass_uniforms_to_async_init_params() {
     let device = device();
     let recorded: Arc<Mutex<Vec<Object>>> = Arc::default();
 
-    // Initial compile: every compiled DSL argument reaches asyncInit params,
-    // and a value compiled under a distinct uniform name arrives under its
-    // param name.
     let mut pipeline = Pipeline::new(
         graph(
             &probe_pass(
@@ -1029,8 +1016,6 @@ fn init_async_effects_delivers_compiled_pass_uniforms_to_async_init_params() {
         assert_param(params, "grain", Value::Number(0.75));
     }
 
-    // The hot recompile path (restartAsyncEffects) delivers the node's new
-    // compiled arguments.
     pipeline.graph.passes[0].insert(
         "uniforms",
         Value::from_json(r#"{"density":1,"seed":1}"#).unwrap(),
@@ -1045,10 +1030,6 @@ fn init_async_effects_delivers_compiled_pass_uniforms_to_async_init_params() {
         assert_param(params, "grain", Value::Number(0.25));
     }
 
-    // A node's compiled argument wins over a host global of the same param
-    // name, a param the program does not set falls back to its compiled
-    // globals default, and host globals outside the effect's globals stay
-    // visible in params.
     let recorded: Arc<Mutex<Vec<Object>>> = Arc::default();
     let mut pipeline = Pipeline::new(
         graph(

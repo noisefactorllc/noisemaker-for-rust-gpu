@@ -27,7 +27,8 @@ use crate::diagnostics::{DiagnosticCollector, codes};
 use crate::error::RenderError;
 use crate::graph::{Graph, pass};
 use crate::hooks::{
-    AsyncInitContext, AsyncInitEffect, EffectLifecycle, EffectRegistry, TextureImage, UpdateContext,
+    AsyncInitContext, AsyncInitEffect, EffectHooks, EffectLifecycle, EffectRegistry, TextureImage,
+    UpdateContext,
 };
 use crate::jsre::JsRegex;
 use crate::jsv::{strict_equals, to_js_string, to_number};
@@ -601,8 +602,9 @@ impl Pipeline {
 
     /// `initAsyncEffects()`: cancel every running asyncInit and pending
     /// regeneration, clear the parameter cache, and start the asyncInit of
-    /// each node whose effect has one, with `params` = a copy of the global
-    /// uniforms.
+    /// each node whose effect has one, with `params` = the node's compiled
+    /// uniforms (mapped to param names) over the host's global uniforms, with
+    /// the effect's globals defaults as the last fallback.
     pub fn init_async_effects(&mut self) -> Result<(), RenderError> {
         // Full reset before re-rendering: cancel in-flight traces (including
         // nodes no longer present in the current graph), drop pending debounced
@@ -632,20 +634,48 @@ impl Pipeline {
                 continue;
             }
             let key = to_js_string(key);
-            if self
-                .effects
-                .get(&key)
-                .and_then(|e| e.async_init.as_ref())
-                .is_none()
-            {
+            let effect = self.effects.get(&key);
+            if effect.and_then(|e| e.async_init.as_ref()).is_none() {
                 continue;
             }
-            starts.push((node, key));
+            let params = Self::compiled_async_params(&self.global_uniforms, effect, p);
+            starts.push((node, key, params));
         }
-        for (node, key) in starts {
-            let params = self.global_uniforms.clone();
+        for (node, key, params) in starts {
             self.start_async_init(&node, &key, params);
         }
+    }
+
+    /// `_compiledAsyncParams(pass, effectDef)`: compiled per-node params for
+    /// one asyncInit node. pass.uniforms holds the node's DSL arguments and
+    /// globals defaults at compile time, keyed by uniform name; map them to
+    /// param names over the host's globalUniforms, with the effect's globals
+    /// defaults as the last fallback. Node-compiled values win over globals:
+    /// setUniform() keeps both in sync for uniforms the host sets, and a
+    /// node's own DSL arguments must not be clobbered by an unrelated global.
+    fn compiled_async_params(
+        global_uniforms: &Object,
+        effect: Option<&EffectHooks>,
+        pass: &Object,
+    ) -> Object {
+        let mut params = global_uniforms.clone();
+        let Some(effect) = effect else {
+            return params;
+        };
+        for (param_name, spec) in effect.globals.iter() {
+            let uniform = match spec.get("uniform") {
+                v if v.is_truthy() => to_js_string(v),
+                _ => param_name.clone(),
+            };
+            let value = match pass::uniforms(pass).map(|u| u.get_or_undefined(&uniform)) {
+                Some(v) if !v.is_nullish() => v,
+                _ => spec.get("default"),
+            };
+            if !matches!(value, Value::Undefined) {
+                params.insert(param_name.clone(), value.clone());
+            }
+        }
+        params
     }
 
     /// `_regenAsyncForUniform(uniformName)`: run `checkAsyncRegen` for every
@@ -2706,5 +2736,103 @@ impl Pipeline {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `effectDef.globals` of the asyncInit params probe
+    /// (`test_async_init_params.js`): `grain` is a param whose uniform name
+    /// (`probeGrain`) differs from the param name.
+    fn probe_hooks() -> EffectHooks {
+        let globals = Value::from_json(
+            r#"{
+                "density": {"type": "float", "default": 0.5, "uniform": "density"},
+                "seed": {"type": "int", "default": 1, "uniform": "seed"},
+                "grain": {"type": "float", "default": 0.25, "uniform": "probeGrain"}
+            }"#,
+        )
+        .unwrap();
+        EffectHooks {
+            globals: globals.as_object().unwrap().clone(),
+            ..Default::default()
+        }
+    }
+
+    fn pass_with_uniforms(uniforms: Option<&str>) -> Object {
+        let uniforms = match uniforms {
+            Some(json) => format!(r#""uniforms":{json}"#),
+            None => String::new(),
+        };
+        let pass = Value::from_json(&format!(
+            r#"{{"id":"p","effectKey":"synth.asyncParamsProbe","nodeId":"p1"{comma}{uniforms}}}"#,
+            comma = if uniforms.is_empty() { "" } else { "," }
+        ))
+        .unwrap();
+        pass.as_object().unwrap().clone()
+    }
+
+    fn param(params: &Object, name: &str) -> Value {
+        params.get_or_undefined(name).clone()
+    }
+
+    /// The initial-compile case: every compiled DSL argument reaches
+    /// `asyncInit` params, and a value compiled under a distinct uniform name
+    /// arrives under its param name.
+    #[test]
+    fn compiled_params_deliver_dsl_arguments() {
+        let global_uniforms = Object::new();
+        let pass = pass_with_uniforms(Some(r#"{"density":1,"seed":42,"probeGrain":0.75}"#));
+        let params = Pipeline::compiled_async_params(&global_uniforms, Some(&probe_hooks()), &pass);
+        assert_eq!(param(&params, "density"), Value::Number(1.0));
+        assert_eq!(param(&params, "seed"), Value::Number(42.0));
+        assert_eq!(param(&params, "grain"), Value::Number(0.75));
+    }
+
+    /// A node's compiled argument wins over a host global of the same param
+    /// name, a param the program does not set falls back to its compiled
+    /// globals default, and host globals outside the effect's globals stay
+    /// visible in params.
+    #[test]
+    fn node_values_win_over_globals_and_defaults_fill_the_rest() {
+        let global_uniforms = Value::from_json(r#"{"seed":7,"zoom":2}"#)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let pass = pass_with_uniforms(Some(r#"{"seed":42}"#));
+        let params = Pipeline::compiled_async_params(&global_uniforms, Some(&probe_hooks()), &pass);
+        assert_eq!(param(&params, "seed"), Value::Number(42.0));
+        assert_eq!(param(&params, "density"), Value::Number(0.5));
+        assert_eq!(param(&params, "grain"), Value::Number(0.25));
+        assert_eq!(param(&params, "zoom"), Value::Number(2.0));
+    }
+
+    /// A pass without compiled uniforms falls back to every globals default.
+    #[test]
+    fn a_pass_without_uniforms_uses_the_globals_defaults() {
+        let global_uniforms = Object::new();
+        let pass = pass_with_uniforms(None);
+        let params = Pipeline::compiled_async_params(&global_uniforms, Some(&probe_hooks()), &pass);
+        assert_eq!(param(&params, "density"), Value::Number(0.5));
+        assert_eq!(param(&params, "seed"), Value::Number(1.0));
+        assert_eq!(param(&params, "grain"), Value::Number(0.25));
+    }
+
+    /// An unknown effect's params are the global uniforms copy
+    /// (`getEffect()` returning nothing skips the node before this runs, so
+    /// only the identity behavior matters).
+    #[test]
+    fn an_unknown_effect_passes_the_global_uniforms_through() {
+        let global_uniforms = Value::from_json(r#"{"seed":3}"#)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let pass = pass_with_uniforms(Some(r#"{"seed":42}"#));
+        let params = Pipeline::compiled_async_params(&global_uniforms, None, &pass);
+        assert_eq!(params, global_uniforms);
     }
 }

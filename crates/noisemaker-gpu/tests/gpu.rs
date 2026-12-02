@@ -2,10 +2,12 @@
 //! reference behaviors end to end (uniform packing, mip regeneration order,
 //! persistent textures, compute output buffers, readback conversion).
 
+use noisemaker_gpu::hooks::{AsyncInitContext, AsyncInitEffect, EffectHooks, EffectRegistry};
 use noisemaker_gpu::{
-    GpuDevice, Graph, Pipeline, PipelineOptions, Renderer, RendererOptions, Value,
+    GpuDevice, Graph, Object, Pipeline, PipelineOptions, Renderer, RendererOptions, Value,
 };
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 fn device() -> GpuDevice {
     GpuDevice::create(&Default::default()).expect("a GPU adapter")
@@ -916,4 +918,186 @@ fn a_failed_compile_programs_restores_the_accepted_programs() {
         accepted
     );
     assert!(!pipeline.backend.programs.contains_key("bad"));
+}
+
+// ---------------------------------------------------------------------------
+// GAP-116: initAsyncEffects delivers each node's compiled pass uniforms to
+// asyncInit params (`test_async_init_params.js`). The probe mirrors the
+// reference test's effect: an asyncInit that records every context's params,
+// with a `grain` param whose uniform name (`probeGrain`) differs from the
+// param name.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct RecordingAsyncInit {
+    recorded: Arc<Mutex<Vec<Object>>>,
+}
+
+impl AsyncInitEffect for RecordingAsyncInit {
+    fn async_init(&self, context: &mut dyn AsyncInitContext) -> Result<(), String> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(context.params().clone());
+        Ok(())
+    }
+}
+
+fn probe_registry(recorded: Arc<Mutex<Vec<Object>>>) -> EffectRegistry {
+    let mut registry = EffectRegistry::new();
+    let globals = Value::from_json(
+        r#"{
+            "density": {"type": "float", "default": 0.5, "uniform": "density"},
+            "seed": {"type": "int", "default": 1, "uniform": "seed"},
+            "grain": {"type": "float", "default": 0.25, "uniform": "probeGrain"}
+        }"#,
+    )
+    .unwrap();
+    registry.register(
+        "synth.asyncParamsProbe",
+        EffectHooks {
+            async_init: Some(Arc::new(RecordingAsyncInit { recorded })),
+            globals: globals.as_object().unwrap().clone(),
+            ..Default::default()
+        },
+    );
+    // A probe without asyncInit: initAsyncEffects must skip it (the base
+    // class's no-op check upstream).
+    registry.register("synth.asyncParamsPlain", EffectHooks::default());
+    registry
+}
+
+fn probe_pass(uniforms: &str, effect_key: &str) -> String {
+    serde_json::json!([{
+        "id": "p",
+        "effectKey": effect_key,
+        "nodeId": "p1",
+        "program": "base",
+        "uniforms": serde_json::from_str::<serde_json::Value>(uniforms).unwrap(),
+        "outputs": {"color": "target"}
+    }])
+    .to_string()
+}
+
+fn probe_programs(shader: &str) -> String {
+    serde_json::json!({"base": {"wgsl": shader}}).to_string()
+}
+
+const PROBE_TEXTURES: &str = r#"{"target":{"width":4,"height":4,"format":"rgba16f"}}"#;
+const PROBE_SHADER: &str =
+    "@fragment\nfn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }";
+
+fn assert_param(params: &Object, name: &str, expected: Value) {
+    assert_eq!(params.get_or_undefined(name), &expected, "{name}");
+}
+
+#[test]
+fn init_async_effects_delivers_compiled_pass_uniforms_to_async_init_params() {
+    let device = device();
+    let recorded: Arc<Mutex<Vec<Object>>> = Arc::default();
+
+    // Initial compile: every compiled DSL argument reaches asyncInit params,
+    // and a value compiled under a distinct uniform name arrives under its
+    // param name.
+    let mut pipeline = Pipeline::new(
+        graph(
+            &probe_pass(
+                r#"{"density":1,"seed":42,"probeGrain":0.75}"#,
+                "synth.asyncParamsProbe",
+            ),
+            &probe_programs(PROBE_SHADER),
+            PROBE_TEXTURES,
+        ),
+        device.backend(),
+        PipelineOptions {
+            effects: probe_registry(recorded.clone()),
+            ..Default::default()
+        },
+    );
+    pipeline.init(64.0, 64.0).unwrap();
+    pipeline.wait_async_effects().unwrap();
+    {
+        let recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            recorded.len(),
+            1,
+            "asyncInit must run once on initial compile"
+        );
+        let params = &recorded[0];
+        assert_param(params, "density", Value::Number(1.0));
+        assert_param(params, "seed", Value::Number(42.0));
+        assert_param(params, "grain", Value::Number(0.75));
+    }
+
+    // The hot recompile path (restartAsyncEffects) delivers the node's new
+    // compiled arguments.
+    pipeline.graph.passes[0].insert(
+        "uniforms",
+        Value::from_json(r#"{"density":1,"seed":1}"#).unwrap(),
+    );
+    pipeline.init_async_effects().unwrap();
+    pipeline.wait_async_effects().unwrap();
+    {
+        let recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recorded.len() >= 2, "initAsyncEffects must run again");
+        let params = recorded.last().unwrap();
+        assert_param(params, "seed", Value::Number(1.0));
+        assert_param(params, "grain", Value::Number(0.25));
+    }
+
+    // A node's compiled argument wins over a host global of the same param
+    // name, a param the program does not set falls back to its compiled
+    // globals default, and host globals outside the effect's globals stay
+    // visible in params.
+    let recorded: Arc<Mutex<Vec<Object>>> = Arc::default();
+    let mut pipeline = Pipeline::new(
+        graph(
+            &probe_pass(r#"{"seed":42}"#, "synth.asyncParamsProbe"),
+            &probe_programs(PROBE_SHADER),
+            PROBE_TEXTURES,
+        ),
+        device.backend(),
+        PipelineOptions {
+            effects: probe_registry(recorded.clone()),
+            ..Default::default()
+        },
+    );
+    pipeline.global_uniforms.insert("seed", Value::Number(7.0));
+    pipeline.global_uniforms.insert("zoom", Value::Number(2.0));
+    pipeline.init(64.0, 64.0).unwrap();
+    pipeline.wait_async_effects().unwrap();
+    let recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(recorded.len(), 1, "asyncInit must run once");
+    let params = &recorded[0];
+    assert_param(params, "seed", Value::Number(42.0));
+    assert_param(params, "density", Value::Number(0.5));
+    assert_param(params, "grain", Value::Number(0.25));
+    assert_param(params, "zoom", Value::Number(2.0));
+}
+
+#[test]
+fn init_async_effects_skips_effects_without_async_init() {
+    let device = device();
+    let recorded: Arc<Mutex<Vec<Object>>> = Arc::default();
+    let mut pipeline = Pipeline::new(
+        graph(
+            &probe_pass(r#"{"seed":42}"#, "synth.asyncParamsPlain"),
+            &probe_programs(PROBE_SHADER),
+            PROBE_TEXTURES,
+        ),
+        device.backend(),
+        PipelineOptions {
+            effects: probe_registry(recorded.clone()),
+            ..Default::default()
+        },
+    );
+    pipeline.init(64.0, 64.0).unwrap();
+    pipeline.wait_async_effects().unwrap();
+    assert!(
+        recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "a program without the async effect must not call asyncInit"
+    );
 }

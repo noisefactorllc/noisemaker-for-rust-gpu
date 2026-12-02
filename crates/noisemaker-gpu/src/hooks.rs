@@ -90,7 +90,8 @@ pub trait AsyncInitContext {
     /// `context.height`.
     fn height(&self) -> f64;
     /// `context.params`: a copy of the step values (a debounced regeneration) or
-    /// of the global uniforms (`initAsyncEffects`).
+    /// of the node's compiled uniforms over the global uniforms
+    /// (`initAsyncEffects`).
     fn params(&self) -> &Object;
     /// `context.isCancelled()`.
     fn is_cancelled(&self) -> bool;

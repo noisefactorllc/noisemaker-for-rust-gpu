@@ -96,8 +96,8 @@ const focusedSteps = [
     needsReference: catalogTouched,
     run () {
       if (!catalogTouched) return
-      // The catalog freshness gate and the export-kit list are the direct tests
-      // of the catalog data and the parity pin.
+    // The catalog freshness gate and the export-kit list are the direct tests
+    // of the catalog data and the parity pin.
       run('node', ['parity/check_effects.mjs'], { env })
       run('node', ['tools/generate-kit-compat.mjs', '--check'], { env })
     }
@@ -122,10 +122,10 @@ const focusedSteps = [
     needsReference: false,
     run () {
       if (!crates.has('noisemaker-gpu')) return
-      // The gpu crate's unit tests (its --lib target) are the tests of its src
-      // paths; its integration tests are GPU-gated and stay outside this
-      // entrypoint, like in full mode. The dev profile keeps a cold run inside
-      // the focused time budget (release compiles the wgpu stack slower).
+    // The gpu crate's unit tests (its --lib target) are the tests of its src
+    // paths; its integration tests are GPU-gated and stay outside this
+    // entrypoint, like in full mode. The dev profile keeps a cold run inside
+    // the focused time budget (release compiles the wgpu stack slower).
       run(cargo, ['test', '-p', packageFor['noisemaker-gpu'], '--lib'], { env })
     }
   },
@@ -134,12 +134,12 @@ const focusedSteps = [
     needsReference: catalogTouched,
     run () {
       if (!catalogTouched) return
-      // The deeper parity gates need the release binaries. Build them only when a
-      // previous run left them in place, so a cold focused run stays bounded;
-      // exact-source CI still runs the full suite.
+  // The deeper parity gates need the release binaries. Build them only when a
+  // previous run left them in place, so a cold focused run stays bounded;
+  // exact-source CI still runs the full suite.
       const hasBin = name => existsSync(join(ROOT, 'target', 'release', name))
       if (hasBin('nm-render')) {
-        // Fixture programs that exercise the changed effects' contracts.
+      // Fixture programs that exercise the changed effects' contracts.
         const effects = new Set()
         for (const p of changedFiles) {
           const m = p.match(/^crates\/noisemaker-effects\/catalog\/(?:[^/]+\/)*([^/]+)\/(?:definition\.json|wgsl\/)/)
@@ -194,8 +194,8 @@ const fullSteps = [
   {
     name: 'release crate tests',
     run () {
-      // The noisemaker-tint test compares the linked Tint with Chromium's MSL; Tint
-      // is built on Apple targets only.
+// The noisemaker-tint test compares the linked Tint with Chromium's MSL; Tint
+// is built on Apple targets only.
       const testedCrates = ['noisemaker-effects', 'noisemaker-dsl', 'noisemaker-input',
         ...(process.platform === 'darwin' ? ['noisemaker-tint'] : [])]
       run(cargo, ['test', '--release', ...testedCrates.flatMap(name => ['-p', name])], { env })
@@ -204,8 +204,8 @@ const fullSteps = [
   {
     name: 'host tests',
     run () {
-      // noisemaker-host's OBJ and worm differentials compare with NM_REFERENCE_ROOT and
-      // print their summaries, or why they skipped, on stderr.
+// noisemaker-host's OBJ and worm differentials compare with NM_REFERENCE_ROOT and
+// print their summaries, or why they skipped, on stderr.
       run(cargo, ['test', '--release', '-p', 'noisemaker-host', '--', '--nocapture'], { env })
     }
   },

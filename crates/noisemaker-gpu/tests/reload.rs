@@ -209,11 +209,6 @@ fn invalid_resource_reload_preserves_last_good_render_and_recovers() {
     }
 }
 
-/// The hot-reload path (`CanvasRenderer::compile` → `recompile_graph()`)
-/// reclaims what the new graph drops: program ids stay exactly the ones the
-/// graph renders with, dropped graph textures and per-graph surfaces (and
-/// their read/write textures) are destroyed, counts stay bounded across
-/// repeated swaps, and a refused swap keeps every GPU resource.
 #[test]
 fn swap_reclaim_releases_the_dropped_graphs_programs_and_textures() {
     let device =

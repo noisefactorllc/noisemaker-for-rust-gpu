@@ -478,9 +478,10 @@ impl Pipeline {
         }
     }
 
-    /// Release compiled programs no pass of the graph renders with. A
-    /// program's device resources live in the released `Rc`, and the shared
-    /// default vertex module outlives every program.
+    /// Release compiled programs no pass of the graph renders with. Runtime
+    /// programs fixed outside the pass list (`scene_` ids) survive graph swaps
+    /// on a shared backend. A program's device resources live in the released
+    /// `Rc`, and the shared default vertex module outlives every program.
     pub fn prune_unreferenced_programs(&mut self) {
         let referenced: HashSet<String> = self
             .graph
@@ -492,7 +493,7 @@ impl Pipeline {
             .backend
             .programs
             .keys()
-            .filter(|id| !referenced.contains(*id))
+            .filter(|id| !referenced.contains(*id) && !id.starts_with("scene_"))
             .cloned()
             .collect();
         for id in stale {

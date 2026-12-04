@@ -95,19 +95,27 @@ struct PendingRegen {
 
 /// A message from an asyncInit worker.
 enum AsyncMessage {
-    /// `updateTexture(texName, canvas)`.
-    Update(String, TextureImage),
     /// The asyncInit settled (its promise resolved or rejected).
     Done(Result<(), String>),
 }
 
+/// The pending `updateTexture()` uploads of one running asyncInit: texture
+/// name → the latest image. Coalescing keeps at most one pending image per
+/// texture (texId → { canvas }), so a paused or headless host never queues
+/// thousands of unconsumed full-resolution uploads, and the run's
+/// cancellation or settle drops what is left.
+type PendingUploads = IndexMap<String, TextureImage>;
+
 /// One running asyncInit (`_asyncRenders.get(nodeId)`): its cancellation
-/// flag and the channel its worker uploads through.
+/// flag, the channel its worker settles through, and the run's pending
+/// uploads. Each run owns its pending uploads, so a cancelled generation
+/// never drops the next one's uploads.
 struct AsyncRun {
-    /// `cancelled`; the worker holds the lock while it sends, so every message
-    /// in the channel was sent before the run was cancelled.
+    /// `cancelled`; the worker holds the lock while it sends, so the run's
+    /// settle was sent after its last pending upload.
     cancelled: Arc<Mutex<bool>>,
     messages: mpsc::Receiver<AsyncMessage>,
+    pending: Arc<Mutex<PendingUploads>>,
 }
 
 impl AsyncRun {
@@ -121,6 +129,9 @@ impl AsyncRun {
 struct WorkerContext {
     cancelled: Arc<Mutex<bool>>,
     sender: mpsc::Sender<AsyncMessage>,
+    /// The run's pending uploads: one image per texture until the next
+    /// rendered frame or settle flushes it (`_pendingAsyncUploads`).
+    pending: Arc<Mutex<PendingUploads>>,
     width: f64,
     height: f64,
     params: Object,
@@ -128,13 +139,16 @@ struct WorkerContext {
 
 impl AsyncInitContext for WorkerContext {
     fn update_texture(&mut self, tex_name: &str, image: TextureImage) {
-        let cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
-        if *cancelled {
+        if self.is_cancelled() {
             return;
         }
-        let _ = self
-            .sender
-            .send(AsyncMessage::Update(tex_name.to_owned(), image));
+        // Coalesce progressive uploads per texture: a cancelled run drops
+        // its uploads, a running one keeps only the latest image per
+        // texture until the next rendered frame or settle flushes it.
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tex_name.to_owned(), image);
     }
     fn width(&self) -> f64 {
         self.width
@@ -500,9 +514,12 @@ impl Pipeline {
         }
     }
 
-    /// Prepare the new graph's programs and resources before committing a reload.
-    /// Async workers, lifecycle hooks and sinks keep their current state on failure.
-    pub(crate) fn recompile_graph(&mut self, graph: Graph) -> Result<(), RenderError> {
+    /// `swapGraph(pipeline, newGraph)` (`runtime/compiler.js`): prepare the new
+    /// graph's programs and resources before committing a reload. Async
+    /// workers, lifecycle hooks and sinks keep their current state on failure.
+    /// The reference's swap is public; the port's host wrappers
+    /// (`host::recompile`) call this on the compiled graph.
+    pub fn recompile_graph(&mut self, graph: Graph) -> Result<(), RenderError> {
         self.poll_async_effects()?;
         // Snapshot what the current graph owns before anything is rebuilt.
         // After the swap succeeds, resources inside this set that the new graph
@@ -514,6 +531,11 @@ impl Pipeline {
         let previous_mips = self.mip_targets.clone();
         let previous_midi = self.needs_midi_note_grid;
         let previous_volume_warnings = self.warned_volume_clamps.clone();
+        // The accepted graph's derived surface state: `createSurfaces()`
+        // recomputes it for the candidate, and a refused swap hands the
+        // accepted values back with the graph.
+        let previous_feedback = self.feedback_surfaces.clone();
+        let previous_active = self.active_surface_names.clone();
         self.backend.begin_resource_update();
         let validation_scope = self
             .backend
@@ -541,6 +563,8 @@ impl Pipeline {
             self.mip_targets = previous_mips;
             self.needs_midi_note_grid = previous_midi;
             self.warned_volume_clamps = previous_volume_warnings;
+            self.feedback_surfaces = previous_feedback;
+            self.active_surface_names = previous_active;
             return Err(error);
         }
         self.viewport_cache.clear();
@@ -989,10 +1013,12 @@ impl Pipeline {
         }
         self.async_param_cache.insert(node_id.to_owned(), drawn);
         let cancelled = Arc::new(Mutex::new(false));
+        let pending: Arc<Mutex<PendingUploads>> = Arc::default();
         let (sender, messages) = mpsc::channel();
         let mut context = WorkerContext {
             cancelled: cancelled.clone(),
             sender,
+            pending: pending.clone(),
             width: self.width,
             height: self.height,
             params,
@@ -1012,6 +1038,7 @@ impl Pipeline {
             AsyncRun {
                 cancelled,
                 messages,
+                pending,
             },
         );
     }
@@ -1044,6 +1071,19 @@ impl Pipeline {
         let mut uploads: IndexMap<String, TextureImage> = IndexMap::new();
         let mut settled = Vec::new();
         for (node, run) in &self.async_renders {
+            // Flush the run's pending uploads: one image per texture per
+            // poll (a rendered frame or a settle), like the reference's
+            // once-per-frame `_flushPendingAsyncUploads()`.
+            for (tex_name, image) in run
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+            {
+                let id = format!("{node}_{tex_name}");
+                uploads.shift_remove(&id);
+                uploads.insert(id, image);
+            }
             loop {
                 let message = if block {
                     match run.messages.recv() {
@@ -1064,14 +1104,19 @@ impl Pipeline {
                     }
                 };
                 match message {
-                    AsyncMessage::Update(tex_name, image) => {
-                        // Only the latest image of a texture reaches the GPU
-                        // before the next frame reads it.
-                        let id = format!("{node}_{tex_name}");
-                        uploads.shift_remove(&id);
-                        uploads.insert(id, image);
-                    }
                     AsyncMessage::Done(result) => {
+                        // The worker inserts its last pending uploads before
+                        // sending the settle; flush them once on completion.
+                        for (tex_name, image) in run
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .drain(..)
+                        {
+                            let id = format!("{node}_{tex_name}");
+                            uploads.shift_remove(&id);
+                            uploads.insert(id, image);
+                        }
                         if let Err(e) = result {
                             eprintln!("[Pipeline] asyncInit error for {node}: {e}");
                         }
@@ -2944,5 +2989,62 @@ mod tests {
         let pass = pass_with_uniforms(Some(r#"{"seed":42}"#));
         let params = Pipeline::compiled_async_params(&global_uniforms, None, &pass);
         assert_eq!(params, global_uniforms);
+    }
+
+    #[test]
+    fn update_texture_coalesces_pending_uploads_per_texture() {
+        let (sender, _messages) = mpsc::channel();
+        let cancelled = Arc::new(Mutex::new(false));
+        let pending: Arc<Mutex<PendingUploads>> = Arc::default();
+        let mut context = WorkerContext {
+            cancelled: cancelled.clone(),
+            sender,
+            pending: pending.clone(),
+            width: 8.0,
+            height: 8.0,
+            params: Object::new(),
+        };
+        for step in 0..4u8 {
+            context.update_texture(
+                "overlay",
+                TextureImage {
+                    width: 2,
+                    height: 2,
+                    data: vec![step; 16],
+                    flip_y: false,
+                },
+            );
+        }
+        context.update_texture(
+            "mask",
+            TextureImage {
+                width: 2,
+                height: 2,
+                data: vec![9u8; 16],
+                flip_y: false,
+            },
+        );
+        {
+            let pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(pending.len(), 2, "one pending image per texture");
+            assert_eq!(pending["overlay"].data[0], 3, "the latest image wins");
+            assert_eq!(pending["mask"].data[0], 9);
+        }
+        // A cancelled run drops its uploads: nothing newer reaches the map.
+        *cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        context.update_texture(
+            "overlay",
+            TextureImage {
+                width: 2,
+                height: 2,
+                data: vec![7u8; 16],
+                flip_y: false,
+            },
+        );
+        let pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            pending["overlay"].data[0], 3,
+            "a cancelled run drops its uploads"
+        );
     }
 }

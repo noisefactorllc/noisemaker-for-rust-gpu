@@ -1082,3 +1082,206 @@ fn init_async_effects_skips_effects_without_async_init() {
         "a program without the async effect must not call asyncInit"
     );
 }
+
+/// An asyncInit that uploads a few images per texture, the last of which is
+/// the one that must survive coalescing (`updateTexture()` per texture).
+struct UploadingAsyncInit {
+    per_texture: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl AsyncInitEffect for UploadingAsyncInit {
+    fn async_init(&self, context: &mut dyn AsyncInitContext) -> Result<(), String> {
+        for (tex_name, steps) in &self.per_texture {
+            for value in steps {
+                if context.is_cancelled() {
+                    return Ok(());
+                }
+                context.update_texture(
+                    tex_name,
+                    noisemaker_gpu::hooks::TextureImage {
+                        width: 4,
+                        height: 4,
+                        data: vec![*value; 64],
+                        flip_y: false,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn async_overlay_uploads_coalesce_to_the_latest_image_per_texture() {
+    let device = device();
+    let mut registry = EffectRegistry::new();
+    registry.register(
+        "synth.asyncUpload",
+        EffectHooks {
+            async_init: Some(Arc::new(UploadingAsyncInit {
+                per_texture: vec![("overlay", vec![1, 2, 3]), ("second", vec![7, 8])],
+            })),
+            ..Default::default()
+        },
+    );
+    // The overlay textures the graph declares are real textures with copy
+    // usage, so the uploads can be read back.
+    // The overlay textures are node-scoped graph textures with copy usage,
+    // so the uploads can be read back.
+    let textures = r#"{"target":{"width":4,"height":4,"format":"rgba16f"},
+        "p1_overlay":{"width":4,"height":4,"format":"rgba8unorm","usage":["copySrc","copyDst"]},
+        "p1_second":{"width":4,"height":4,"format":"rgba8unorm","usage":["copySrc","copyDst"]}}"#;
+    let mut pipeline = Pipeline::new(
+        graph(
+            &probe_pass(r#"{"seed":42}"#, "synth.asyncUpload"),
+            &probe_programs(PROBE_SHADER),
+            textures,
+        ),
+        device.backend(),
+        PipelineOptions {
+            effects: registry,
+            ..Default::default()
+        },
+    );
+    pipeline.init(64.0, 64.0).unwrap();
+    // One settle flushes each texture once, with the latest image only.
+    pipeline.wait_async_effects().unwrap();
+    let pixels_of = |p: &mut Pipeline, id: &str| p.backend.read_pixels(id).unwrap().data;
+    assert_eq!(pixels_of(&mut pipeline, "p1_overlay"), vec![3u8; 64]);
+    assert_eq!(pixels_of(&mut pipeline, "p1_second"), vec![8u8; 64]);
+    // The next frame's poll uploads nothing new: every upload is consumed.
+    pipeline.render(0.25).unwrap();
+    assert_eq!(pixels_of(&mut pipeline, "p1_overlay"), vec![3u8; 64]);
+}
+
+/// `swapGraph()` keeps the accepted graph's texture records alive while the
+/// candidate rebuilds: a refusal mid-rebuild — after the candidate already
+/// reshaped an accepted surface — hands the accepted records (handles, sizes
+/// and contents) back, and reclaims only what the candidate allocated
+/// (`test_webgl2_resource_lifecycle.js`).
+#[test]
+fn a_swap_refused_mid_rebuild_restores_the_accepted_records() {
+    let constant_wgsl = |r: f64, g: f64, b: f64| {
+        format!(
+            "@fragment fn main() -> @location(0) vec4<f32> {{ return vec4<f32>({r}, {g}, {b}, 1.0); }}"
+        )
+    };
+    let spec = |w: u32| format!(r#"{{"width":{w},"height":8,"format":"rgba8unorm"}}"#);
+    let graph_a = graph(
+        r#"[
+            {"id":"a0","program":"prog_a","inputs":{"src":"global_gA"},"outputs":{"color":"texA"}},
+            {"id":"a1","program":"prog_b","inputs":{"src":"texA"},"outputs":{"color":"o0"}}
+        ]"#,
+        &format!(
+            r#"{{"prog_a":{{"wgsl":{}}},"prog_b":{{"wgsl":{}}}}}"#,
+            wgsl(&constant_wgsl(1.0, 0.0, 0.0)),
+            wgsl(&constant_wgsl(0.0, 0.0, 1.0)),
+        ),
+        &format!(r#"{{"texA":{tex},"global_gA":{tex}}}"#, tex = spec(8)),
+    );
+    // The candidate re-reads the accepted gA surface at a larger size, so a
+    // refusal at the compile step catches the case where createSurfaces()
+    // already reshaped an accepted surface before the candidate threw.
+    let graph_b = graph(
+        r#"[
+            {"id":"b0","program":"prog_c","inputs":{"src":"global_gB"},"outputs":{"color":"texB"}},
+            {"id":"b1","program":"prog_b","inputs":{"src":"texB"},"outputs":{"color":"o0"}},
+            {"id":"b2","program":"prog_a","inputs":{"src":"global_gA"},"outputs":{"color":"o1"}}
+        ]"#,
+        &format!(
+            r#"{{"prog_c":{{"wgsl":{}}},"prog_b":{{"wgsl":{}}},"prog_a":{{"wgsl":{}}}}}"#,
+            wgsl("this is invalid WGSL"),
+            wgsl(&constant_wgsl(0.0, 0.0, 1.0)),
+            wgsl(&constant_wgsl(1.0, 0.0, 0.0)),
+        ),
+        &format!(
+            r#"{{"texB":{small},"global_gB":{small},"global_gA":{large}}}"#,
+            small = spec(8),
+            large = spec(16)
+        ),
+    );
+
+    let device = device();
+    let mut pipeline = Pipeline::new(graph_a, device.backend(), PipelineOptions::default());
+    pipeline
+        .init(8.0, 8.0)
+        .expect("the accepted graph compiles");
+    let accepted_tex_a = pipeline.backend.textures["texA"].clone();
+    let accepted_read = pipeline.backend.textures["global_gA_read"].clone();
+    let accepted_write = pipeline.backend.textures["global_gA_write"].clone();
+    let pattern: Vec<u8> = [90, 30, 60, 255]
+        .into_iter()
+        .collect::<Vec<u8>>()
+        .repeat(64);
+    pipeline
+        .backend
+        .update_texture_from_rgba8("global_gA_read", 8, 8, &pattern, false)
+        .unwrap();
+    let accepted_programs: Vec<(String, usize)> = pipeline
+        .backend
+        .programs
+        .iter()
+        .map(|(id, program)| (id.clone(), Rc::as_ptr(program) as usize))
+        .collect();
+
+    assert!(
+        pipeline.recompile_graph(graph_b).is_err(),
+        "the swap must refuse: the candidate's program cannot compile"
+    );
+    assert_eq!(
+        pipeline.backend.textures["texA"].width, 8.0,
+        "the accepted texA record must be handed back"
+    );
+    assert!(Rc::ptr_eq(
+        &accepted_tex_a,
+        &pipeline.backend.textures["texA"]
+    ));
+    assert!(Rc::ptr_eq(
+        &accepted_read,
+        &pipeline.backend.textures["global_gA_read"]
+    ));
+    assert!(Rc::ptr_eq(
+        &accepted_write,
+        &pipeline.backend.textures["global_gA_write"]
+    ));
+    assert_eq!(
+        pipeline.backend.textures["global_gA_read"].width, 8.0,
+        "the accepted surface must be back at its accepted size"
+    );
+    assert_eq!(
+        pipeline.backend.read_pixels("global_gA_read").unwrap().data,
+        pattern,
+        "the accepted surface contents must survive the refusal"
+    );
+    assert!(
+        !pipeline.backend.textures.contains_key("texB")
+            && !pipeline.backend.textures.contains_key("global_gB_read")
+            && !pipeline.backend.textures.contains_key("global_gB_write"),
+        "textures the refused candidate allocated must be reclaimed"
+    );
+    assert!(
+        !pipeline.backend.programs.contains_key("prog_c"),
+        "a program no accepted pass renders with must be released after a refusal"
+    );
+    let programs_after: Vec<(String, usize)> = pipeline
+        .backend
+        .programs
+        .iter()
+        .map(|(id, program)| (id.clone(), Rc::as_ptr(program) as usize))
+        .collect();
+    let sorted = |mut v: Vec<(String, usize)>| {
+        v.sort();
+        v
+    };
+    assert_eq!(
+        sorted(programs_after),
+        sorted(accepted_programs),
+        "accepted programs must survive the refusal"
+    );
+    assert!(
+        pipeline.surfaces.contains_key("gA") && !pipeline.surfaces.contains_key("gB"),
+        "the accepted surface entry must survive and the candidate's dropped"
+    );
+    pipeline.render(0.25).unwrap();
+    assert_eq!(pipeline.backend.device_errors(), 0);
+}

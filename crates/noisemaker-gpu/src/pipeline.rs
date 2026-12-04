@@ -119,9 +119,15 @@ struct AsyncRun {
 }
 
 impl AsyncRun {
-    /// The cancel function of `_asyncRenders`.
+    /// The cancel function of `_asyncRenders`: it cancels the run and drops
+    /// its pending uploads (`_clearPendingAsyncUploads(nodeId, generation)`),
+    /// so a cancelled worker holds no unconsumed images.
     fn cancel(&self) {
         *self.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -3045,6 +3051,32 @@ mod tests {
         assert_eq!(
             pending["overlay"].data[0], 3,
             "a cancelled run drops its uploads"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_run_drops_its_pending_uploads() {
+        let (_sender, messages) = mpsc::channel();
+        let pending: Arc<Mutex<PendingUploads>> = Arc::default();
+        pending.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "overlay".to_owned(),
+            TextureImage {
+                width: 2,
+                height: 2,
+                data: vec![1; 16],
+                flip_y: false,
+            },
+        );
+        let run = AsyncRun {
+            cancelled: Arc::new(Mutex::new(false)),
+            messages,
+            pending: pending.clone(),
+        };
+        assert_eq!(pending.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        run.cancel();
+        assert!(
+            pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the cancel function drops the run's pending uploads"
         );
     }
 }

@@ -202,6 +202,10 @@ pub struct Pipeline {
     /// persist across frames like state surfaces instead of swapping. (A
     /// surface first written and then read is frame-local scratch, not here.)
     feedback_surfaces: HashSet<String>,
+    /// `_activeSurfaceNames`: the surface names the current graph declares;
+    /// `prune_replaced_resources()` drops every other dynamic surface after a
+    /// graph swap.
+    active_surface_names: Option<HashSet<String>>,
     /// The texture id presented by the last frame.
     pub last_presented: Option<String>,
     /// A diagnostic probe of the next frames: see [`PassProbe`].
@@ -325,6 +329,7 @@ impl Pipeline {
             needs_midi_note_grid: false,
             viewport_cache: HashMap::new(),
             feedback_surfaces: HashSet::new(),
+            active_surface_names: None,
             last_presented: None,
             pass_probe: None,
         }
@@ -389,10 +394,121 @@ impl Pipeline {
         self.viewport_cache.clear();
     }
 
+    /// Backend texture ids the current graph layout owns: graph texture ids
+    /// and the surface textures of every entry in `surfaces`. Pooling members
+    /// alias ids that are themselves graph texture ids, so alias targets need
+    /// no separate collection.
+    pub fn collect_graph_texture_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        if let Some(textures) = &self.graph.textures {
+            ids.extend(textures.keys().cloned());
+        }
+        for surface in self.surfaces.values() {
+            for tex_id in [
+                &surface.read,
+                &surface.write,
+                &surface.positions,
+                &surface.normals,
+                &surface.uvs,
+            ] {
+                if let Some(tex_id) = tex_id {
+                    ids.insert(tex_id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Reclaim GPU resources the previous graph owned and the current one does
+    /// not. Called by `recompile_graph()` after every allocation step of a
+    /// successful swap, so a refused swap never destroys anything.
+    ///
+    /// Only ids in `previous_texture_ids` are candidates, and a texture whose
+    /// backend record is shared with a live id (pooled-alias leftovers from the
+    /// previous plan) drops its map entry instead of the shared storage.
+    /// Runtime-managed textures — the MIDI grid, media uploads — are absent
+    /// from both sets and are never touched.
+    pub fn prune_replaced_resources(&mut self, previous_texture_ids: &HashSet<String>) {
+        // Dynamic surfaces the swapped-out graph declared. The base surfaces
+        // (`o0..7`, `geo0..7`, `vol0..7`) are declared by every graph and mesh
+        // surfaces are pipeline fixtures, so only per-graph globals go stale.
+        // Their textures die through the id diff below.
+        if let Some(active) = &self.active_surface_names {
+            let stale: Vec<String> = self
+                .surfaces
+                .keys()
+                .filter(|name| {
+                    !active.contains(*name)
+                        && !(name.len() == 5
+                            && name.starts_with("mesh")
+                            && name.as_bytes()[4].is_ascii_digit()
+                            && name.as_bytes()[4] <= b'7')
+                })
+                .cloned()
+                .collect();
+            for name in stale {
+                self.surfaces.shift_remove(&name);
+            }
+        }
+
+        if previous_texture_ids.is_empty() {
+            return;
+        }
+        let active = self.collect_graph_texture_ids();
+        let mut active_records: HashSet<usize> = HashSet::new();
+        for tex_id in &active {
+            if let Some(record) = self.backend.textures.get(tex_id) {
+                active_records.insert(Rc::as_ptr(record) as usize);
+            }
+        }
+        let mut destroyed_records: HashSet<usize> = HashSet::new();
+        for tex_id in previous_texture_ids {
+            if active.contains(tex_id) || !self.backend.textures.contains_key(tex_id) {
+                continue;
+            }
+            let record = Rc::as_ptr(self.backend.textures.get(tex_id).unwrap()) as usize;
+            if active_records.contains(&record) || destroyed_records.contains(&record) {
+                // A live or already-destroyed shared record: drop only this
+                // id's alias entry.
+                self.backend.textures.shift_remove(tex_id);
+                continue;
+            }
+            destroyed_records.insert(record);
+            self.backend.destroy_texture(tex_id);
+        }
+    }
+
+    /// Release compiled programs no pass of the graph renders with. Runtime
+    /// programs fixed outside the pass list (`scene_` ids) survive graph swaps
+    /// on a shared backend. A program's device resources live in the released
+    /// `Rc`, and the shared default vertex module outlives every program.
+    pub fn prune_unreferenced_programs(&mut self) {
+        let referenced: HashSet<String> = self
+            .graph
+            .passes
+            .iter()
+            .map(|pass| pass::program(pass))
+            .collect();
+        let stale: Vec<String> = self
+            .backend
+            .programs
+            .keys()
+            .filter(|id| !referenced.contains(*id) && !id.starts_with("scene_"))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.backend.programs.remove(&id);
+        }
+    }
+
     /// Prepare the new graph's programs and resources before committing a reload.
     /// Async workers, lifecycle hooks and sinks keep their current state on failure.
     pub(crate) fn recompile_graph(&mut self, graph: Graph) -> Result<(), RenderError> {
         self.poll_async_effects()?;
+        // Snapshot what the current graph owns before anything is rebuilt.
+        // After the swap succeeds, resources inside this set that the new graph
+        // does not also own are destroyed; a refused swap destroys nothing.
+        let previous_texture_ids = self.collect_graph_texture_ids();
         let previous_graph = std::mem::replace(&mut self.graph, graph);
         let previous_surfaces = self.surfaces.clone();
         let previous_aliases = self.texture_aliases.clone();
@@ -431,6 +547,12 @@ impl Pipeline {
         self.viewport_cache.clear();
         self.restart_async_effects();
         self.init_lifecycle_effects();
+        // The swap took: reclaim the swapped-out graph's dynamic surfaces,
+        // graph textures and framebuffers, and release programs no pass
+        // renders with. This runs only after every allocation step succeeded,
+        // so a refused swap keeps the accepted graph's resources intact.
+        self.prune_replaced_resources(&previous_texture_ids);
+        self.prune_unreferenced_programs();
         Ok(())
     }
 
@@ -1233,6 +1355,9 @@ impl Pipeline {
             }
         }
         self.feedback_surfaces = read_before_write.intersection(&written).cloned().collect();
+        // The surface set this graph declares. The swap path prunes every other
+        // dynamic surface — and its textures — once the swap has succeeded.
+        self.active_surface_names = Some(names.keys().cloned().collect());
         self.needs_midi_note_grid = self.graph.passes.iter().any(|p| {
             pass::inputs(p).is_some_and(|inputs| {
                 inputs

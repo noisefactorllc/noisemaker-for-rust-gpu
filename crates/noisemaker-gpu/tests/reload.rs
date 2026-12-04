@@ -209,6 +209,218 @@ fn invalid_resource_reload_preserves_last_good_render_and_recovers() {
     }
 }
 
+/// The hot-reload path (`CanvasRenderer::compile` → `recompile_graph()`)
+/// reclaims what the new graph drops: program ids stay exactly the ones the
+/// graph renders with, dropped graph textures and per-graph surfaces (and
+/// their read/write textures) are destroyed, counts stay bounded across
+/// repeated swaps, and a refused swap keeps every GPU resource.
+#[test]
+fn swap_reclaim_releases_the_dropped_graphs_programs_and_textures() {
+    let device =
+        GpuDevice::create(&Default::default()).expect("GPU required for reload regressions");
+    let definition = |func: &str, format: &str| {
+        r#"{
+        "namespace": "user", "func": "FN", "name": "FN",
+        "globals": {},
+        "passes": [
+            {"name":"scratch", "program":"scratch", "inputs":{}, "outputs":{"color":"_scratch", "state":"global_swapState"}},
+            {"name":"main", "program":"main", "inputs":{"inputTex":"_scratch", "state":"global_swapState"}, "outputs":{"color":"outputTex"}}
+        ],
+        "textures": {"_scratch":{"width":32,"height":16,"format":"TF"}},
+        "shaders":{"scratch":{"wgsl":"@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 1.0, 1.0); }"},
+            "main":{"wgsl":"@group(0) @binding(0) var inputTex: texture_2d<f32>; @fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureLoad(inputTex, vec2<i32>(p.xy) % vec2<i32>(16), 0); }"}}
+    }"#
+        .replace("FN", func)
+        .replace("TF", format)
+    };
+    let mut renderer = renderer(&device);
+    renderer
+        .register_portable_effect(&Value::from_json(&definition("swapFix", "rgba8unorm")).unwrap())
+        .unwrap();
+    renderer
+        .register_portable_effect(
+            &Value::from_json(&definition("badSwap", "invalid-format")).unwrap(),
+        )
+        .unwrap();
+    renderer.compile(RED, &CompileOptions::default()).unwrap();
+    renderer.render(0.25).unwrap();
+    let solid_programs: Vec<String> = {
+        let mut ids: Vec<String> = renderer
+            .pipeline()
+            .unwrap()
+            .backend
+            .programs
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    renderer
+        .compile(
+            "search user\nswapFix().write(o0)\nrender(o0)",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+    {
+        let p = renderer.pipeline().unwrap();
+        assert!(p.backend.textures.contains_key("node_0__scratch"));
+        assert!(p.surfaces.contains_key("swapState_chain_0"));
+        assert!(
+            p.backend
+                .textures
+                .contains_key("global_swapState_chain_0_read")
+        );
+        assert!(
+            p.backend
+                .textures
+                .contains_key("global_swapState_chain_0_write")
+        );
+    }
+    // Every backend texture the first graphs left beside the ids the swap
+    // drops survives it, like the reference's framebuffer survivor loop.
+    let mut survivors: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .textures
+        .keys()
+        .cloned()
+        .collect();
+    survivors.sort();
+
+    // Swap back: the previous graph's programs and graph textures are gone,
+    // the accepted program ids are exactly the ones the graph renders with.
+    renderer.compile(RED, &CompileOptions::default()).unwrap();
+    let mut programs: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .programs
+        .keys()
+        .cloned()
+        .collect();
+    programs.sort();
+    assert_eq!(programs, solid_programs, "dropped programs are released");
+    {
+        let p = renderer.pipeline().unwrap();
+        assert!(!p.backend.textures.contains_key("node_0__scratch"));
+        assert!(!p.surfaces.contains_key("swapState_chain_0"));
+        assert!(
+            !p.backend
+                .textures
+                .contains_key("global_swapState_chain_0_read")
+        );
+        assert!(
+            !p.backend
+                .textures
+                .contains_key("global_swapState_chain_0_write")
+        );
+    }
+    for id in &survivors {
+        if matches!(
+            id.as_str(),
+            "node_0__scratch" | "global_swapState_chain_0_read" | "global_swapState_chain_0_write"
+        ) {
+            continue;
+        }
+        let after = renderer.pipeline().unwrap();
+        assert!(
+            after.backend.textures.contains_key(id),
+            "texture {id} must survive the swap"
+        );
+    }
+
+    // Counts stay bounded across repeated swaps.
+    let programs_steady = renderer.pipeline().unwrap().backend.programs.len();
+    let textures_steady = renderer.pipeline().unwrap().backend.textures.len();
+    for _ in 0..3 {
+        renderer
+            .compile(
+                "search user\nswapFix().write(o0)\nrender(o0)",
+                &CompileOptions::default(),
+            )
+            .unwrap();
+        renderer.compile(RED, &CompileOptions::default()).unwrap();
+    }
+    assert_eq!(
+        renderer.pipeline().unwrap().backend.programs.len(),
+        programs_steady
+    );
+    assert_eq!(
+        renderer.pipeline().unwrap().backend.textures.len(),
+        textures_steady
+    );
+
+    // A refused swap keeps the accepted graph and every GPU resource.
+    let mut programs_before: Vec<(String, usize)> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .programs
+        .iter()
+        .map(|(id, program)| (id.clone(), Rc::as_ptr(program) as usize))
+        .collect();
+    programs_before.sort();
+    let mut textures_before: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .textures
+        .keys()
+        .cloned()
+        .collect();
+    textures_before.sort();
+    let mut surfaces_before: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .surfaces
+        .keys()
+        .cloned()
+        .collect();
+    surfaces_before.sort();
+    renderer
+        .compile(
+            "search user\nbadSwap().write(o0)\nrender(o0)",
+            &CompileOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        renderer.pipeline().unwrap().graph.source.as_str(),
+        Some(RED)
+    );
+    let mut programs_after: Vec<(String, usize)> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .programs
+        .iter()
+        .map(|(id, program)| (id.clone(), Rc::as_ptr(program) as usize))
+        .collect();
+    programs_after.sort();
+    assert_eq!(programs_after, programs_before);
+    let mut textures_after: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .backend
+        .textures
+        .keys()
+        .cloned()
+        .collect();
+    textures_after.sort();
+    assert_eq!(textures_after, textures_before);
+    let mut surfaces_after: Vec<String> = renderer
+        .pipeline()
+        .unwrap()
+        .surfaces
+        .keys()
+        .cloned()
+        .collect();
+    surfaces_after.sort();
+    assert_eq!(surfaces_after, surfaces_before);
+}
+
 #[test]
 fn text_reload_preserves_uploaded_media_dimensions() {
     let device =

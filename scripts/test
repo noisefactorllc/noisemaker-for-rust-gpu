@@ -118,6 +118,18 @@ const focusedSteps = [
     }
   },
   {
+    name: 'gpu crate dev build',
+    needsReference: false,
+    run () {
+      if (!crates.has('noisemaker-gpu')) return
+      // The gpu lib's dev dependency graph (the wgpu stack) can exceed the
+      // focused time budget when a checkout sync invalidates the build cache.
+      // A dedicated build shard compiles it first (--no-run), so the
+      // unit-test shard only runs the built binary and stays in budget.
+      run(cargo, ['test', '-p', packageFor['noisemaker-gpu'], '--lib', '--no-run'], { env })
+    }
+  },
+  {
     name: 'gpu crate unit tests',
     needsReference: false,
     run () {

@@ -614,8 +614,16 @@ impl Pipeline {
     /// `init(width, height)`: initialize the backend, compile every program, size.
     pub fn init(&mut self, width: f64, height: f64) -> Result<(), RenderError> {
         self.backend.init();
-        self.compile_programs()?;
-        self.resize(width, height)
+        match self
+            .compile_programs()
+            .and_then(|()| self.resize(width, height))
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = self.dispose();
+                Err(e)
+            }
+        }
     }
 
     /// `compilePrograms()`: compile each distinct program of the graph's passes.

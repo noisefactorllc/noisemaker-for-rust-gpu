@@ -1285,3 +1285,65 @@ fn a_swap_refused_mid_rebuild_restores_the_accepted_records() {
     pipeline.render(0.25).unwrap();
     assert_eq!(pipeline.backend.device_errors(), 0);
 }
+
+/// `resize()` configures the sinks before it creates surfaces and textures,
+/// so a failed `init()` leaves configured sinks behind that a dropping
+/// caller would never close; `init()` disposes on this path and keeps the
+/// original error.
+#[test]
+fn a_failed_init_closes_the_sinks_it_configured() {
+    use noisemaker_gpu::backend::WebGpuBackend;
+    use noisemaker_gpu::sink::{Sink, SinkDescriptor};
+    use std::cell::Cell;
+
+    struct RecordingSink {
+        closed: Rc<Cell<bool>>,
+    }
+    impl Sink for RecordingSink {
+        fn configure(&mut self, _: &SinkDescriptor) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(
+            &mut self,
+            _: &mut WebGpuBackend,
+            _: &str,
+            _: f64,
+        ) -> Result<Option<bool>, String> {
+            Ok(Some(true))
+        }
+        fn close(&mut self) -> Result<(), String> {
+            self.closed.set(true);
+            Ok(())
+        }
+        fn on_error(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let closed = Rc::new(Cell::new(false));
+    let device = device();
+    let mut pipeline = Pipeline::new(
+        graph(
+            r#"[{"id":"p","program":"base","outputs":{"color":"target"}}]"#,
+            &probe_programs(PROBE_SHADER),
+            // The declared texture has an invalid format, so surface creation
+            // fails after the sinks are configured.
+            r#"{"target":{"width":4,"height":4,"format":"bogus"}}"#,
+        ),
+        device.backend(),
+        PipelineOptions::default(),
+    );
+    pipeline
+        .sink_manager
+        .add(Box::new(RecordingSink {
+            closed: closed.clone(),
+        }))
+        .unwrap();
+    pipeline
+        .init(64.0, 64.0)
+        .expect_err("the invalid texture format fails init");
+    assert!(
+        closed.get(),
+        "the failed init closes the sinks it configured"
+    );
+}

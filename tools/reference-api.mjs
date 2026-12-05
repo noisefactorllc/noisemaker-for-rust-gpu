@@ -643,6 +643,21 @@ function portableScenarios () {
     testDefinition('portableInvalid', { globals: { mode: { type: 'int', choices: 'abc' } } }),
     testDefinition('portableInvalid', { globals: { mode: { type: 'int', choices: { Broken: {} } } } })]
   scenario('test/invalid', [...invalid.map(d => reg(d)), reg(testDefinition('portableInvalid'))])
+  const hookSteps = []
+  for (const [hookIndex, hook] of ['onInit', 'onUpdate', 'onDestroy', 'asyncInit'].entries()) {
+    for (const [valueIndex, value] of ['not-a-function', null, false, true, 0, 1, '', [], {}].entries()) {
+      const func = `portableInvalidHook${hookIndex}Value${valueIndex}`
+      hookSteps.push(reg(testDefinition(func, { [hook]: value })))
+      hookSteps.push(reg(testDefinition(func)))
+    }
+  }
+  scenario('test/hooks-invalid', hookSteps)
+  scenario('test/hooks-function', [reg(testDefinition('portableFunctionHooks', {
+    onInit: () => {},
+    onUpdate: context => context,
+    onDestroy: () => {},
+    asyncInit: async () => {}
+  }))])
   const nameOnly = testDefinition('portableNameOnly')
   delete nameOnly.func
   scenario('test/bare-name', [reg(nameOnly)], [{ op: 'registerEffect', name: 'portableNameOnly', definition: { namespace: 'synth', func: 'portableNameOnly' } }])

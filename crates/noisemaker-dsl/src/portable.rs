@@ -170,6 +170,12 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
     if !starter.is_undefined() && !matches!(starter, Value::Bool(_)) {
         return Err(fail("starter must be boolean"));
     }
+    for field in ["onInit", "onUpdate", "onDestroy", "asyncInit"] {
+        let hook = member(field);
+        if !hook.is_undefined() && !matches!(hook, Value::Function(_)) {
+            return Err(fail(format!("{field} must be a function")));
+        }
+    }
     let passes = match &passes {
         Value::Array(p) if !p.is_empty() => p,
         _ => return Err(fail("passes must be a nonempty array")),
@@ -622,5 +628,76 @@ mod tests {
             );
         }
         assert_eq!(reg.effects.len(), before);
+    }
+
+    #[test]
+    fn rejects_non_function_hooks_without_reserving_the_name() {
+        for (hook_index, hook) in ["onInit", "onUpdate", "onDestroy", "asyncInit"]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            for (value_index, value) in [
+                Value::from("not-a-function"),
+                Value::Null,
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::from(""),
+                Value::Array(Vec::new()),
+                Value::Object(Object::new()),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut reg = Registry::with_catalog();
+                let before_loaded = reg.loaded.len();
+                let func = format!("portableInvalidHook{hook_index}Value{value_index}");
+                let mut def = definition(&func, "{}");
+                def.set(hook, value.clone());
+                let error = reg.register_portable_effect(&def).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("Error: Portable effect: {hook} must be a function")
+                );
+                for name in [
+                    func.as_str(),
+                    &format!("user.{func}"),
+                    &format!("user/{func}"),
+                ] {
+                    assert!(reg.get_effect(name).is_none(), "{name}");
+                }
+                assert!(!reg.is_starter_op(&format!("user.{func}")));
+                assert_eq!(reg.loaded.len(), before_loaded);
+                let accepted = reg
+                    .register_portable_effect(&definition(&func, "{}"))
+                    .unwrap();
+                assert!(Rc::ptr_eq(
+                    reg.get_effect(&format!("user.{func}")).unwrap(),
+                    &accepted
+                ));
+                assert!(reg.loaded.iter().any(|entry| Rc::ptr_eq(entry, &accepted)));
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_function_hooks() {
+        let mut reg = Registry::with_catalog();
+        let mut def = definition("portableFunctionHooks", "{}");
+        for field in ["onInit", "onUpdate", "onDestroy", "asyncInit"] {
+            def.set(field, Value::Function("() => {}".into()));
+        }
+        let entry = reg.register_portable_effect(&def).unwrap();
+        for field in [
+            "_configOnInit",
+            "_configOnUpdate",
+            "_configOnDestroy",
+            "_configAsyncInit",
+        ] {
+            assert_eq!(entry.def.get(field), &Value::Function("() => {}".into()));
+        }
+        assert!(reg.get_effect("user.portableFunctionHooks").is_some());
     }
 }

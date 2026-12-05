@@ -123,11 +123,9 @@ impl AsyncRun {
     /// its pending uploads (`_clearPendingAsyncUploads(nodeId, generation)`),
     /// so a cancelled worker holds no unconsumed images.
     fn cancel(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         *self.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        pending.clear();
     }
 }
 
@@ -145,16 +143,14 @@ struct WorkerContext {
 
 impl AsyncInitContext for WorkerContext {
     fn update_texture(&mut self, tex_name: &str, image: TextureImage) {
-        if self.is_cancelled() {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.cancelled.lock().unwrap_or_else(|e| e.into_inner()) {
             return;
         }
         // Coalesce progressive uploads per texture: a cancelled run drops
         // its uploads, a running one keeps only the latest image per
         // texture until the next rendered frame or settle flushes it.
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tex_name.to_owned(), image);
+        pending.insert(tex_name.to_owned(), image);
     }
     fn width(&self) -> f64 {
         self.width

@@ -96,6 +96,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Missing ',' between subchain arguments",
     },
     DiagnosticInfo {
+        code: "P014",
+        stage: "parser",
+        severity: "error",
+        message: "Invalid shaders directive",
+    },
+    DiagnosticInfo {
         code: "S001",
         stage: "semantic",
         severity: "error",
@@ -148,6 +154,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         stage: "semantic",
         severity: "warning",
         message: "Too many positional arguments",
+    },
+    DiagnosticInfo {
+        code: "S016",
+        stage: "semantic",
+        severity: "error",
+        message: "Invalid integer parameter value",
     },
     DiagnosticInfo {
         code: "R001",

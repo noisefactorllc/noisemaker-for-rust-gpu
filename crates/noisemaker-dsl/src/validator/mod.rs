@@ -3344,6 +3344,9 @@ impl<'r> Validator<'r> {
                 ("_ast", node.clone()),
             ])
         };
+        let is_int_type = def.get("type").as_str() == Some("int");
+        let min_bound = def_min.as_f64();
+        let max_bound = def_max.as_f64();
         let value = if node.truthy() && (ntype.is_str("Number") || ntype.is_str("Boolean")) {
             let value = if ntype.is_str("Boolean") {
                 V::num(if node.get("value")?.truthy() {
@@ -3354,19 +3357,53 @@ impl<'r> Validator<'r> {
             } else {
                 node.get("value")?
             };
-            let clamped = clamp(&value, def_min, def_max);
-            if !clamped.strict_equals(&value) {
-                self.push_diag(
-                    "S002",
-                    node,
-                    Some(format!(
-                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, clamped to {})",
-                        value.to_js_string(),
-                        clamped.to_js_string()
-                    )),
-                )?;
-            }
-            let mut value = clamped;
+            let mut value = if is_int_type && let V::Num(raw) = value {
+                match crate::discrete_int::coerce_discrete_int(raw, min_bound, max_bound) {
+                    Ok(coerced) => {
+                        if coerced.out_of_range {
+                            self.push_diag(
+                                "S002",
+                                node,
+                                Some(format!(
+                                    "Argument out of range for '{shown_def}' in {shown_call}() (got {}, clamped to {})",
+                                    V::num(coerced.rounded).to_js_string(),
+                                    V::num(coerced.value).to_js_string()
+                                )),
+                            )?;
+                        }
+                        V::num(coerced.value)
+                    }
+                    Err(err) => {
+                        let detail = match err {
+                            crate::discrete_int::DiscreteIntError::NonFinite => format!(
+                                "Integer parameter '{shown_def}' in {shown_call}() requires a finite number (got {})",
+                                value.to_js_string()
+                            ),
+                            crate::discrete_int::DiscreteIntError::OutOfPrecision => format!(
+                                "Integer parameter '{shown_def}' in {shown_call}() must round to an exact integer within |value| < {} (got {})",
+                                crate::discrete_int::DISCRETE_INT_LIMIT as u64,
+                                value.to_js_string()
+                            ),
+                        };
+                        self.push_diag("S016", node, Some(detail))?;
+                        return Ok(Some(V::from_value(def_default)));
+                    }
+                }
+            } else {
+                let clamped = clamp(&value, def_min, def_max);
+                if !clamped.strict_equals(&value) {
+                    self.push_diag(
+                        "S002",
+                        node,
+                        Some(format!(
+                            "Argument out of range for '{shown_def}' in {shown_call}() (got {}, clamped to {})",
+                            value.to_js_string(),
+                            clamped.to_js_string()
+                        )),
+                    )?;
+                }
+                clamped
+            };
             // Preserve the variable reference marker for the unparser round trip.
             let var_ref = node.get("_varRef")?;
             if var_ref.truthy() {

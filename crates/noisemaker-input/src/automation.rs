@@ -1166,7 +1166,8 @@ where
     }
     let resolved = evaluate_automation(value, time, Range::Spec(param_spec), external, context);
     Some(if param_spec.get("type").strict_eq_str("int") {
-        math_round(resolved)
+        let rounded = math_round(resolved);
+        if rounded == 0.0 { 0.0 } else { rounded }
     } else {
         resolved
     })

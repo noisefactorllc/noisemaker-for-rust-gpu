@@ -32,6 +32,7 @@ pub mod expander;
 pub mod js;
 pub mod jsmath;
 pub mod lexer;
+pub mod migration;
 pub mod palette;
 pub mod palettes;
 pub mod parser;

@@ -19,7 +19,7 @@ pub fn check_effect_alias(registry: &Registry, op_name: &str) -> Option<String> 
 }
 
 /// `ALIAS_EOL_DATE` of `lang/paramAliases.js`.
-pub const ALIAS_EOL_DATE: &str = "2027-06-01";
+pub const ALIAS_EOL_DATE: &str = crate::migration::ALIAS_EOL_DATE;
 
 /// `resolveParamAliases(opName, kwargs)` on the validator's object values:
 /// migrate every deprecated key the registry maps to its new name (the new

@@ -235,6 +235,23 @@ impl WebGpuBackend {
                 messages: Vec::new(),
             })));
         };
+        let source = if source.contains("#include") {
+            match crate::includes::expand_wgsl_includes(&source, id, None) {
+                Ok((expanded, _)) => expanded,
+                Err(err) => {
+                    return Err(RenderError::Shader(Box::new(ShaderDiagnostic {
+                        code: err.code.into(),
+                        backend: "webgpu".into(),
+                        stage: "include".into(),
+                        program: Some(id.to_owned()),
+                        detail: err.message,
+                        messages: Vec::new(),
+                    })));
+                }
+            }
+        } else {
+            source
+        };
         let defines = spec.get("defines");
         let processed = if defines.is_truthy() {
             inject_defines(&source, defines)

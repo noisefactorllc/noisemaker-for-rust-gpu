@@ -1178,6 +1178,9 @@ struct StepContext<'a> {
     effect_def: &'a Value,
     node_id: &'a str,
     std_enums: &'a Value,
+    inline_bound_inputs: &'a HashMap<String, Value>,
+    inherits_upstream_volume_size: bool,
+    step_color_mode_uniforms: &'a Object,
 }
 
 /// `expand(compilationResult, options)`: expand the logical graph (plans) into a
@@ -1810,12 +1813,75 @@ pub fn expand(
                 }
             }
 
-            // Resolve inputs: step.from refers to a previous temp output (null: generator).
+            // Inline starter input binding: when a starter appears inline
+            // after an upstream step on 2.x, bind the received image/volume/geo
+            // to its first unset input of matching kind in definition order
+            // without overwriting authored arguments.
             let from = member(step, "from")?;
+            let mut inline_bound_inputs: HashMap<String, Value> = HashMap::new();
+            if !legacy_1x && is_inline_starter && !from.is_null() {
+                let prev_node_id = format!("node_{}", js_string(from));
+                let upstream_2d = texture_map
+                    .get(&format!("{prev_node_id}_out"))
+                    .cloned()
+                    .filter(Value::is_truthy)
+                    .or_else(|| lanes.input.is_truthy().then(|| lanes.input.clone()));
+                let upstream_3d = texture_map
+                    .get(&format!("{prev_node_id}_out3d"))
+                    .cloned()
+                    .filter(Value::is_truthy)
+                    .or_else(|| lanes.input3d.is_truthy().then(|| lanes.input3d.clone()));
+                let upstream_geo = texture_map
+                    .get(&format!("{prev_node_id}_outGeo"))
+                    .cloned()
+                    .filter(Value::is_truthy)
+                    .or_else(|| lanes.geo.is_truthy().then(|| lanes.geo.clone()));
+                let authored_set: HashSet<String> = opt_member(step, "authoredInputs")
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut bound_2d = false;
+                let mut bound_3d = false;
+                let mut bound_geo = false;
+                if globals.is_truthy() {
+                    for (global_name, def) in js_entries(globals) {
+                        if !def.is_truthy() || authored_set.contains(&global_name) {
+                            continue;
+                        }
+                        let def_type = opt_member(&def, "type");
+                        if is_str(def_type, "surface") && !bound_2d {
+                            if let Some(ref tex) = upstream_2d {
+                                inline_bound_inputs.insert(global_name, tex.clone());
+                                bound_2d = true;
+                            }
+                        } else if is_str(def_type, "volume") && !bound_3d {
+                            if let Some(ref tex) = upstream_3d {
+                                inline_bound_inputs.insert(global_name, tex.clone());
+                                bound_3d = true;
+                            }
+                        } else if is_str(def_type, "geometry") && !bound_geo {
+                            if let Some(ref tex) = upstream_geo {
+                                inline_bound_inputs.insert(global_name, tex.clone());
+                                bound_geo = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Resolve inputs: step.from refers to a previous temp output (null: generator).
             if !from.is_null() {
                 lanes.input =
                     texture_map_get(&texture_map, &format!("node_{}_out", js_string(from)));
             }
+
+            // Uniforms controlled by a surface's colorModeUniform.
+            let mut color_mode_controlled_uniforms: Vec<Value> = Vec::new();
+            let mut step_color_mode_uniforms = Object::new();
 
             // Process globals BEFORE the passes so downstream effects can use
             // uniforms like volumeSize set by upstream 3D generators; only set
@@ -1825,8 +1891,11 @@ pub fn expand(
                     let uniform = member(&def, "uniform")?;
                     if uniform.is_truthy() && !member(&def, "default")?.is_undefined() {
                         let key = js_string(uniform);
+                        let reset_own_volume_size = key == "volumeSize" && owns_volume_size;
                         // Skip if already set from upstream (preserve pipeline inheritance).
-                        if !pipeline_uniforms.get_or_undefined(&key).is_undefined() {
+                        if !reset_own_volume_size
+                            && !pipeline_uniforms.get_or_undefined(&key).is_undefined()
+                        {
                             continue;
                         }
                         let val =
@@ -1835,38 +1904,45 @@ pub fn expand(
                     }
 
                     // Surface globals with colorModeUniform: colorMode from the default
-                    // when the surface param is not given.
+                    // when the surface param is not given (or 1 when inline-bound).
                     let color_mode_uniform = member(&def, "colorModeUniform")?;
-                    if is_str(member(&def, "type")?, "surface")
-                        && color_mode_uniform.is_truthy()
-                        && (!step_args.is_truthy() || !has_own(step_args, &global_name))
-                    {
-                        // 'none' means colorMode=0, anything else colorMode=1.
-                        let is_none = is_str(member(&def, "default")?, "none");
-                        pipeline_uniforms.insert(
-                            js_string(color_mode_uniform),
-                            Value::Number(if is_none { 0.0 } else { 1.0 }),
-                        );
+                    if is_str(member(&def, "type")?, "surface") && color_mode_uniform.is_truthy() {
+                        if inline_bound_inputs.contains_key(&global_name) {
+                            let cm_key = js_string(color_mode_uniform);
+                            step_color_mode_uniforms.insert(cm_key.clone(), Value::Number(1.0));
+                            pipeline_uniforms.insert(cm_key, Value::Number(1.0));
+                            set_add(
+                                &mut color_mode_controlled_uniforms,
+                                color_mode_uniform.clone(),
+                            );
+                        } else if !step_args.is_truthy() || !has_own(step_args, &global_name) {
+                            // 'none' means colorMode=0, anything else colorMode=1.
+                            let is_none = is_str(member(&def, "default")?, "none");
+                            let active = Value::Number(if is_none { 0.0 } else { 1.0 });
+                            let cm_key = js_string(color_mode_uniform);
+                            step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            pipeline_uniforms.insert(cm_key, active);
+                        }
                     }
                 }
             }
 
-            // Uniforms controlled by a surface's colorModeUniform.
-            let mut color_mode_controlled_uniforms: Vec<Value> = Vec::new();
-
             // FIRST PASS: surface args set their colorModeUniform.
             if step_args.is_truthy() {
                 for (arg_name, arg) in js_entries(step_args) {
-                    if is_texture_arg(&arg) {
+                    let is_surf_str = matches!(&arg, Value::String(_))
+                        && is_str(opt_member(opt_member(globals, &arg_name), "type"), "surface");
+                    if is_texture_arg(&arg) || is_surf_str {
                         let global_def = opt_member(globals, &arg_name);
                         let color_mode_uniform = opt_member(global_def, "colorModeUniform");
                         if color_mode_uniform.is_truthy() {
-                            // colorMode: 0 if the surface is 'none', 1 otherwise.
-                            let is_none = is_str(arg.get("name"), "none");
-                            pipeline_uniforms.insert(
-                                js_string(color_mode_uniform),
-                                Value::Number(if is_none { 0.0 } else { 1.0 }),
-                            );
+                            // colorMode: 0 if the surface is 'none', 1 otherwise (inline-bound inputs are active).
+                            let is_none = !inline_bound_inputs.contains_key(&arg_name)
+                                && (is_str(&arg, "none") || is_str(arg.get("name"), "none"));
+                            let active = Value::Number(if is_none { 0.0 } else { 1.0 });
+                            let cm_key = js_string(color_mode_uniform);
+                            step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            pipeline_uniforms.insert(cm_key, active);
                             set_add(
                                 &mut color_mode_controlled_uniforms,
                                 color_mode_uniform.clone(),
@@ -1879,7 +1955,7 @@ pub fn expand(
             // SECOND PASS: non-surface args.
             if step_args.is_truthy() {
                 for (arg_name, arg) in js_entries(step_args) {
-                    if arg_name == "_id" {
+                    if arg_name == "_id" || arg_name == "_seed" {
                         continue;
                     }
                     let is_object_arg = is_object_type(&arg);
@@ -1890,13 +1966,8 @@ pub fn expand(
                     if set_has(&color_mode_controlled_uniforms, &uniform_name) {
                         continue;
                     }
-                    // A 3D input from upstream dictates volumeSize.
-                    if is_str(&uniform_name, "volumeSize")
-                        && lanes.input3d.is_truthy()
-                        && !pipeline_uniforms
-                            .get_or_undefined("volumeSize")
-                            .is_undefined()
-                    {
+                    // A 3D input from upstream dictates volumeSize unless this step owns its own.
+                    if is_str(&uniform_name, "volumeSize") && inherits_upstream_volume_size {
                         continue;
                     }
                     let resolved_value = if is_object_arg && !arg.get("value").is_undefined() {
@@ -1935,6 +2006,9 @@ pub fn expand(
                 effect_def,
                 node_id: &node_id,
                 std_enums: &std_enums,
+                inline_bound_inputs: &inline_bound_inputs,
+                inherits_upstream_volume_size,
+                step_color_mode_uniforms: &step_color_mode_uniforms,
             };
             // `for (let i = 0; i < effectPasses.length; i++)` indexes the passes
             // (a string indexes UTF-16 code units, unlike the `for...of` above).
@@ -2356,16 +2430,13 @@ fn expand_pass(
     pass.insert("stepIndex", member(step, "temp")?.clone());
 
     // Consumer passes that inherit volumeSize from upstream.
-    if lanes.input3d.is_truthy()
-        && !pipeline_uniforms
-            .get_or_undefined("volumeSize")
-            .is_undefined()
-    {
+    if ctx.inherits_upstream_volume_size {
         pass.insert("inheritsVolumeSize", Value::Bool(true));
     }
 
-    // Start with the pipeline uniforms inherited from upstream effects.
+    // Start with the pipeline uniforms inherited from upstream effects plus per-step colorMode overrides.
     let mut uniforms = pipeline_uniforms.clone();
+    uniforms.assign(ctx.step_color_mode_uniforms);
 
     // Defaults only where not already set from upstream.
     if globals.is_truthy() {
@@ -2457,13 +2528,8 @@ fn expand_pass(
                     continue;
                 }
             }
-            // A 3D input from upstream dictates volumeSize.
-            if is_str(&uniform_name, "volumeSize")
-                && lanes.input3d.is_truthy()
-                && !pipeline_uniforms
-                    .get_or_undefined("volumeSize")
-                    .is_undefined()
-            {
+            // A 3D input from upstream dictates volumeSize unless this step owns its own.
+            if is_str(&uniform_name, "volumeSize") && ctx.inherits_upstream_volume_size {
                 continue;
             }
             let resolved_value = if is_object_arg && !arg.get("value").is_undefined() {
@@ -2761,6 +2827,9 @@ fn map_input(
         return Ok(Some(Value::String(tex_id)));
     }
     let tex_ref_key = js_string(tex_ref);
+    if let Some(bound) = ctx.inline_bound_inputs.get(&tex_ref_key) {
+        return Ok(Some(bound.clone()));
+    }
     if step_args.is_truthy() && has_own(step_args, &tex_ref_key) {
         // A reference to an argument (e.g. blend(tex: ...)).
         let arg = step_args.get(&tex_ref_key);

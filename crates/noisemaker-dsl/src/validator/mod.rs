@@ -612,11 +612,15 @@ pub fn validate_with_hooks(
     registry: &Registry,
     hooks: &ValidatorHooks,
 ) -> Result<Value, JsError> {
+    let is_legacy_1x = crate::shaders_pragma::is_legacy_1x_edition(
+        ast.get("shaders").get("value").as_str(),
+    );
     let ast = V::from_value(ast);
     let mut validator = Validator {
         registry,
         hooks,
         std_enums: registry.std_enums(),
+        is_legacy_1x,
         diagnostics: Vec::new(),
         symbols: HashMap::new(),
         program_search_order: V::Undefined,
@@ -644,6 +648,8 @@ pub struct Validator<'r> {
     registry: &'r Registry,
     hooks: &'r ValidatorHooks,
     std_enums: Object,
+    /// `true` when the program declares a 1.x `shaders` pragma.
+    is_legacy_1x: bool,
     /// `diagnosticsList`.
     diagnostics: Vec<V>,
     /// `symbols` (a Map keyed by variable name).
@@ -2465,14 +2471,19 @@ impl<'r> Validator<'r> {
         }
         // Use the already-resolved isStarter, not getStarterInfo (bare name).
         let starter_has_input = is_starter && !current.is_null();
-        let from_input = if starter_has_input {
+        if starter_has_input && self.is_legacy_1x {
+            self.push_diag("S005", original, None)?;
+        }
+        let from_input = if starter_has_input && self.is_legacy_1x {
             V::Null
         } else {
             current.clone()
         };
-        if starter_has_input {
-            self.push_diag("S005", original, None)?;
-        }
+        let mut authored_inputs: Option<Vec<String>> = if starter_has_input && !self.is_legacy_1x {
+            Some(Vec::new())
+        } else {
+            None
+        };
         let args = V::new_object();
         // Sidecar map remembering the source form of each arg ('array' for a
         // literal `[…]`); absent until something sets a form.
@@ -2547,7 +2558,7 @@ impl<'r> Validator<'r> {
                 i += 1;
                 continue;
             }
-            let node = if from_keyword {
+            let raw_binding_node = if from_keyword {
                 kw_value.clone()
             } else if (pos_cursor as f64) < call_args.get("length")?.to_number() {
                 let node = call_args.get(&pos_cursor.to_string())?;
@@ -2556,7 +2567,16 @@ impl<'r> Validator<'r> {
             } else {
                 V::Undefined
             };
-            let node = self.substitute(&node, &[])?;
+            if let Some(ref mut authored) = authored_inputs
+                && !raw_binding_node.is_undefined()
+                && matches!(
+                    def.get("type").as_str(),
+                    Some("surface" | "volume" | "geometry")
+                )
+            {
+                authored.push(arg_key.clone());
+            }
+            let node = self.substitute(&raw_binding_node, &[])?;
             if from_keyword {
                 seen.insert(arg_key.clone());
             }
@@ -2702,6 +2722,17 @@ impl<'r> Validator<'r> {
         // Sidecar source-form metadata for unparser round-trip.
         if let Some(sources) = arg_sources {
             step.set("argSources", sources)?;
+        }
+        if starter_has_input && !self.is_legacy_1x {
+            step.set("inlineStarter", V::Bool(true))?;
+            if let Some(authored) = authored_inputs
+                && !authored.is_empty()
+            {
+                step.set(
+                    "authoredInputs",
+                    V::array_from(authored.iter().map(|s| V::str(s)).collect()),
+                )?;
+            }
         }
         ctx.chain.push(step);
         Ok(Some(V::num(idx)))

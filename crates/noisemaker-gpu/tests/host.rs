@@ -345,7 +345,7 @@ fn demo_host_controls_write_validated_values() {
     let device = device();
     let r = renderer(&device, 8);
     let mut host = DemoHost::new(r, DemoHostOptions::default());
-    // An int parameter given a fraction is coerced by the control's setValue.
+    // An int parameter given a fraction is rounded by Math.round (2.7 -> 3) during validation.
     host.rebuild_pipeline_from_dsl(
         "search synth\nnoise(seed: 2.7, octaves: 3).write(o0)\nrender(o0)",
         true,
@@ -354,7 +354,7 @@ fn demo_host_controls_write_validated_values() {
     host.settle().unwrap();
     let values = host.effect_parameter_values();
     let step = values.get_or_undefined("step_0");
-    assert_eq!(step.get("seed"), &Value::Number(2.0));
+    assert_eq!(step.get("seed"), &Value::Number(3.0));
     assert_eq!(step.get("octaves"), &Value::Number(3.0));
 }
 

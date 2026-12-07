@@ -211,7 +211,9 @@ fn run_cases(spec: &Value, ref_is_1x: bool) -> Vec<Value> {
                 }
                 record.insert("expanded", val);
             }
-            Err(e) => record.insert("expandedError", plain(&e.to_value())),
+            Err(e) => {
+                record.insert("expandedError", plain(&e.to_value()));
+            }
         };
         let source = case.get("source").as_str().unwrap_or_default();
         match compile_graph_from_validated(
@@ -232,7 +234,9 @@ fn run_cases(spec: &Value, ref_is_1x: bool) -> Vec<Value> {
                 }
                 record.insert("graph", val);
             }
-            Err(e) => record.insert("graphError", plain(&e.to_value())),
+            Err(e) => {
+                record.insert("graphError", plain(&e.to_value()));
+            }
         };
         records.push(Value::Object(record));
     }

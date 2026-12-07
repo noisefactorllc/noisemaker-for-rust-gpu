@@ -80,6 +80,21 @@ pub fn compile_graph_from_validated(
     graph.insert("renderSurface", expansion.render_surface);
     // Per-step external texture bindings (e.g. imageTex_step_0).
     graph.insert("mediaSteps", Value::Array(expansion.media_steps));
+    if let Some(shaders) = compilation_result.get("shaders").as_str() {
+        graph.insert("shaders", Value::String(shaders.to_owned()));
+    }
+    if !expansion.element_keys.is_empty() {
+        graph.insert("elementKeys", Value::Object(expansion.element_keys));
+    }
+    if !expansion.step_state_keys.is_empty() {
+        graph.insert("stepStateKeys", Value::Object(expansion.step_state_keys));
+    }
+    if !expansion.cooperating_bindings.is_empty() {
+        graph.insert(
+            "cooperatingBindings",
+            Value::Array(expansion.cooperating_bindings),
+        );
+    }
     Ok(Value::Object(graph))
 }
 

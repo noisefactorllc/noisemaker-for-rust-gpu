@@ -37,6 +37,7 @@ pub const EFFECT_CONFIG_FIELDS: &[&str] = &[
     "uniformLayout",
     "uniformLayouts",
     "paramAliases",
+    "cooperatingGroups",
     "openCategories",
     "defaultProgram",
 ];

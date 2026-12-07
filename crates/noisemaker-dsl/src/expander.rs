@@ -22,6 +22,7 @@ use crate::js::{
 };
 use crate::palette::expand_palette;
 use crate::registry::Registry;
+use crate::shaders_pragma::is_legacy_1x_edition;
 use crate::value::{Object, Value};
 
 // --- JavaScript semantics ------------------------------------------------------
@@ -448,8 +449,167 @@ fn collect_global_texture_users(
     Ok(users)
 }
 
+/// The key an element with an `_id:` gives its state: `id_<identity>@<op>`.
+/// Each state texture and size parameter of the element takes it in place of
+/// its chain and step position, so a replacement effect under the same id gets
+/// new state.
+pub fn element_state_key(id: &str, op: &str) -> String {
+    format!("id_{id}@{op}")
+}
+
+/// The instance identity of a step with an `_id:` (or `None` when absent or
+/// marked as an S010 duplicate). Inside a part, joins `step.idScope` and
+/// `step.args._id` with `/`.
+pub fn element_identity(step: &Value) -> Option<String> {
+    if step.get("idDuplicate").is_truthy() {
+        return None;
+    }
+    let id = step.get("args").get("_id").as_str()?;
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(scope) = step.get("idScope").as_str()
+        && !scope.is_empty()
+    {
+        return Some(format!("{scope}/{id}"));
+    }
+    Some(id.to_owned())
+}
+
+const GROUP_OWNER_ROLES: &[&str] = &["owner", "writer", "host-filled"];
+
+#[derive(Debug, Clone)]
+struct CooperatingGroupDecl {
+    group: String,
+    role: String,
+    resource_role: String,
+}
+
+#[derive(Debug, Clone)]
+struct ChainCooperatingGroup {
+    #[allow(dead_code)]
+    group: String,
+    scope_id: String,
+    owner_step: Option<Value>,
+    owner_op: Option<Value>,
+    owner_identity: Option<String>,
+    owner_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParticleOwner {
+    owner_step: Value,
+    owner_op: Value,
+    owner_identity: Option<String>,
+    owner_key: Option<String>,
+}
+
+/// Look up a declared cooperating-group resource entry on an effect definition.
+/// Effects share a `global_*` texture on 2.x only when they declare the same
+/// group and resource in `cooperatingGroups`.
+fn find_cooperating_group_resource(
+    effect_def: &Value,
+    tex_name: &str,
+) -> Option<CooperatingGroupDecl> {
+    let groups = effect_def.get("cooperatingGroups").as_array()?;
+    for entry in groups {
+        let resources = entry.get("resources");
+        if resources.is_truthy() && has_own(resources, tex_name) {
+            let group = entry.get("group").as_str()?.to_owned();
+            let role = entry.get("role").as_str().unwrap_or_default().to_owned();
+            let resource_role = resources
+                .get(tex_name)
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            return Some(CooperatingGroupDecl {
+                group,
+                role,
+                resource_role,
+            });
+        }
+    }
+    None
+}
+
+/// Scan a chain to resolve each non-particle cooperating group's scope ID and
+/// owner metadata. When the group's owner/writer/host-filled member carries an
+/// `_id:`, the group keys its shared state under that element's identity key;
+/// otherwise it keeps the chain scope ID.
+fn collect_chain_cooperating_groups(
+    chain: &[Value],
+    chain_scope_id: &str,
+    registry: &Registry,
+) -> Result<HashMap<String, ChainCooperatingGroup>, JsError> {
+    let mut groups: HashMap<String, ChainCooperatingGroup> = HashMap::new();
+    for step in chain {
+        if member(step, "builtin")?.is_truthy()
+            || is_true(opt_member(opt_member(step, "args"), "_skip"))
+            || opt_member(step, "scene").is_truthy()
+        {
+            continue;
+        }
+        let Value::String(op_name) = opt_member(step, "op") else {
+            continue;
+        };
+        let Some(effect) = registry.get_effect(op_name) else {
+            continue;
+        };
+        let Some(declared) = effect.def.get("cooperatingGroups").as_array() else {
+            continue;
+        };
+        let identity = element_identity(step);
+        let state_key = identity.as_deref().map(|id| element_state_key(id, op_name));
+        for entry in declared {
+            let Some(group_name) = entry.get("group").as_str() else {
+                continue;
+            };
+            if group_name == "particles" {
+                continue;
+            }
+            let role = entry.get("role").as_str().unwrap_or_default();
+            let is_owner = GROUP_OWNER_ROLES.contains(&role);
+            let step_temp = opt_member(step, "temp").clone();
+            if let Some(existing) = groups.get_mut(group_name) {
+                if is_owner && existing.owner_step.is_none() {
+                    if let Some(ref k) = state_key {
+                        existing.scope_id = k.clone();
+                    }
+                    existing.owner_step = Some(step_temp);
+                    existing.owner_op = Some(Value::String(op_name.clone()));
+                    existing.owner_identity = identity.clone();
+                    existing.owner_key = state_key.clone();
+                }
+            } else {
+                groups.insert(
+                    group_name.to_owned(),
+                    ChainCooperatingGroup {
+                        group: group_name.to_owned(),
+                        scope_id: if is_owner {
+                            state_key
+                                .clone()
+                                .unwrap_or_else(|| chain_scope_id.to_owned())
+                        } else {
+                            chain_scope_id.to_owned()
+                        },
+                        owner_step: if is_owner { Some(step_temp) } else { None },
+                        owner_op: if is_owner {
+                            Some(Value::String(op_name.clone()))
+                        } else {
+                            None
+                        },
+                        owner_identity: if is_owner { identity.clone() } else { None },
+                        owner_key: if is_owner { state_key.clone() } else { None },
+                    },
+                );
+            }
+        }
+    }
+    Ok(groups)
+}
+
 /// `isPrivateGlobal(texName)`: the texture is owned by this effect and exactly
-/// one effect in the chain references it.
+/// one effect in the chain references it (used only under `shaders 1*`).
 fn is_private_global_tex(
     tex_name: &str,
     owned: &HashSet<String>,
@@ -590,8 +750,12 @@ struct DimScope<'a> {
     particle_pipeline_id: Option<&'a str>,
     scope_suffix: &'a str,
     volume_size_param: &'a str,
+    state_key: Option<&'a str>,
+    legacy_1x: bool,
+    creates_particle_textures: bool,
     should_scope_as_particle: bool,
     is_private_tex: bool,
+    owns_volume_size: bool,
 }
 
 /// `scopeDimSpec(dimSpec)`: scope a dimension spec's param reference to this
@@ -602,37 +766,64 @@ fn scope_dim_spec(
     scoped_param_map: &mut ScopedParamMap,
     size_param_owners: &mut HashMap<String, String>,
     node_id: &str,
+    tracker: &mut StepStateTracker<'_>,
 ) -> Result<Value, JsError> {
     if is_object_type(dim_spec) || dim_spec.is_null() {
         // `typeof dimSpec === 'object' && dimSpec.param !== undefined` (reads
         // `null.param` for a null dimension, as the reference does).
         let original_param = member(dim_spec, "param")?;
         if !original_param.is_undefined() {
+            let inherit = member(dim_spec, "inherit")?.is_truthy();
+            let inherits_emitter_state_size = is_str(original_param, "stateSize")
+                && scope.particle_pipeline_id.is_some()
+                && !scope.creates_particle_textures
+                && if scope.legacy_1x {
+                    !scope.tex_name.starts_with("global_")
+                } else {
+                    inherit
+                        || !scope.tex_name.starts_with("global_")
+                        || scope.tex_name == "global_life_data"
+                };
             let scoped_param = if is_str(original_param, "volumeSize") {
                 scope.volume_size_param.to_owned()
-            } else if is_str(original_param, "stateSize")
-                && scope.particle_pipeline_id.is_some()
-                && !scope.tex_name.starts_with("global_")
-            {
+            } else if inherits_emitter_state_size {
                 format!(
                     "{}_{}",
                     js_string(original_param),
                     scope.particle_pipeline_id.unwrap_or_default()
                 )
+            } else if let Some(sk) = scope.state_key
+                && scope.is_private_tex
+                && !inherit
+                && !scope.should_scope_as_particle
+            {
+                format!("{}_{sk}", js_string(original_param))
             } else {
                 chain_size_param(
                     format!("{}_{}", js_string(original_param), scope.scope_suffix),
-                    member(dim_spec, "inherit")?.is_truthy(),
+                    inherit,
                     scope.should_scope_as_particle,
                     scope.is_private_tex,
                     size_param_owners,
                     node_id,
                 )
             };
+            let particle_scoped = scope.should_scope_as_particle || inherits_emitter_state_size;
+            let owns_this_param = if is_str(original_param, "volumeSize") {
+                scope.owns_volume_size
+            } else {
+                !inherit
+                    && if particle_scoped {
+                        scope.creates_particle_textures
+                    } else {
+                        scope.is_private_tex
+                    }
+            };
+            tracker.record_state(&js_string(original_param), &scoped_param, owns_this_param);
             // Track this mapping so we can copy uniform values later. An
             // inherited dimension reads the scope's value and never writes
             // this effect's own value over it.
-            if !member(dim_spec, "inherit")?.is_truthy() {
+            if !inherit {
                 scoped_param_map_set(
                     scoped_param_map,
                     original_param.clone(),
@@ -645,14 +836,27 @@ fn scope_dim_spec(
         }
         let original_param = member(dim_spec, "screenDivide")?;
         if !original_param.is_undefined() {
-            let scoped_param = chain_size_param(
-                format!("{}_{}", js_string(original_param), scope.scope_suffix),
-                false,
-                scope.should_scope_as_particle,
-                scope.is_private_tex,
-                size_param_owners,
-                node_id,
-            );
+            let scoped_param = if let Some(sk) = scope.state_key
+                && scope.is_private_tex
+                && !scope.should_scope_as_particle
+            {
+                format!("{}_{sk}", js_string(original_param))
+            } else {
+                chain_size_param(
+                    format!("{}_{}", js_string(original_param), scope.scope_suffix),
+                    false,
+                    scope.should_scope_as_particle,
+                    scope.is_private_tex,
+                    size_param_owners,
+                    node_id,
+                )
+            };
+            let owns_this_param = if scope.should_scope_as_particle {
+                scope.creates_particle_textures
+            } else {
+                scope.is_private_tex
+            };
+            tracker.record_state(&js_string(original_param), &scoped_param, owns_this_param);
             scoped_param_map_set(
                 scoped_param_map,
                 original_param.clone(),
@@ -701,7 +905,7 @@ pub struct ExpandOptions {
 }
 
 /// The result of `expand`: `{ passes, errors, programs, textureSpecs,
-/// renderSurface, mediaSteps }`.
+/// renderSurface, mediaSteps, elementKeys, stepStateKeys, cooperatingBindings }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expansion {
     /// Render passes in execution order (pass objects as the reference builds them).
@@ -716,6 +920,12 @@ pub struct Expansion {
     pub render_surface: Value,
     /// `{ textureId, uniform, stepIndex, effect }` per media texture.
     pub media_steps: Vec<Value>,
+    /// `id -> { op, key, state }` for elements keyed by `_id:`.
+    pub element_keys: Object,
+    /// `stepTemp -> { op, state, shared? }` for every step's state & shared bindings.
+    pub step_state_keys: Object,
+    /// Shared cooperating-group binding records emitted during 2.x expansion.
+    pub cooperating_bindings: Vec<Value>,
 }
 
 impl Expansion {
@@ -728,6 +938,18 @@ impl Expansion {
         out.insert("textureSpecs", Value::Object(self.texture_specs.clone()));
         out.insert("renderSurface", self.render_surface.clone());
         out.insert("mediaSteps", Value::Array(self.media_steps.clone()));
+        if !self.element_keys.is_empty() {
+            out.insert("elementKeys", Value::Object(self.element_keys.clone()));
+        }
+        if !self.step_state_keys.is_empty() {
+            out.insert("stepStateKeys", Value::Object(self.step_state_keys.clone()));
+        }
+        if !self.cooperating_bindings.is_empty() {
+            out.insert(
+                "cooperatingBindings",
+                Value::Array(self.cooperating_bindings.clone()),
+            );
+        }
         Value::Object(out)
     }
 }
@@ -738,6 +960,215 @@ pub fn expand_to_value(compilation: &Value, registry: &Registry) -> Result<Value
     expand(compilation, registry, &ExpandOptions::default()).map(|e| e.to_value())
 }
 
+/// Mutable state scope resolver for a single step in `expand()`.
+struct StepStateTracker<'a> {
+    legacy_1x: bool,
+    step_temp: Value,
+    step_op: Value,
+    identity: Option<String>,
+    state_key: Option<String>,
+    node_id: &'a str,
+    chain_scope_id: &'a str,
+    legacy_instance_scope_id: &'a str,
+    effect_def: &'a Value,
+    creates_particle_textures: bool,
+    particle_pipeline_id: Option<&'a str>,
+    particle_owner: Option<&'a ParticleOwner>,
+    legacy_owned_textures: &'a HashSet<String>,
+    legacy_global_texture_users: &'a HashMap<String, HashSet<usize>>,
+    chain_cooperating_groups: &'a HashMap<String, ChainCooperatingGroup>,
+    seen_private_globals: &'a mut HashMap<String, String>,
+    node_private_scopes: HashMap<String, String>,
+    own_state: Object,
+    shared_bindings: Object,
+    element_state: Option<Object>,
+    cooperating_bindings: &'a mut Vec<Value>,
+}
+
+impl StepStateTracker<'_> {
+    fn state_id(&self) -> &str {
+        self.state_key.as_deref().unwrap_or(self.node_id)
+    }
+
+    fn is_private_global(&self, tex_name: &str) -> bool {
+        if self.legacy_1x {
+            is_private_global_tex(
+                tex_name,
+                self.legacy_owned_textures,
+                self.legacy_global_texture_users,
+            )
+        } else {
+            find_cooperating_group_resource(self.effect_def, tex_name).is_none()
+        }
+    }
+
+    fn private_global_scope(&mut self, tex_name: &str) -> String {
+        if let Some(ref sk) = self.state_key {
+            return sk.clone();
+        }
+        if let Some(existing) = self.node_private_scopes.get(tex_name) {
+            return existing.clone();
+        }
+        let claimant = self.seen_private_globals.get(tex_name).cloned();
+        let scope = match claimant {
+            None => {
+                self.seen_private_globals
+                    .insert(tex_name.to_owned(), self.node_id.to_owned());
+                self.chain_scope_id.to_owned()
+            }
+            Some(ref c) if c == self.node_id => self.chain_scope_id.to_owned(),
+            Some(_) => format!("{}_{}", self.chain_scope_id, self.node_id),
+        };
+        self.node_private_scopes
+            .insert(tex_name.to_owned(), scope.clone());
+        scope
+    }
+
+    fn record_state(&mut self, name: &str, keyed: &str, own: bool) {
+        if own {
+            self.own_state
+                .insert(name.to_owned(), Value::String(keyed.to_owned()));
+        }
+        if let (Some(sk), Some(el_state)) = (self.state_key.as_deref(), self.element_state.as_mut())
+            && keyed.contains(sk)
+        {
+            el_state.insert(name.to_owned(), Value::String(keyed.to_owned()));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_shared_binding(
+        &mut self,
+        tex_name: &str,
+        group: &str,
+        role: &str,
+        resource_role: &str,
+        owner_step: Option<Value>,
+        owner_op: Option<Value>,
+        owner_identity: Option<String>,
+        owner_key: Option<String>,
+        virtual_tex_id: &str,
+    ) {
+        if self.shared_bindings.contains_key(tex_name) {
+            return;
+        }
+        let mut entry = Object::new();
+        entry.insert("step", self.step_temp.clone());
+        entry.insert("op", self.step_op.clone());
+        entry.insert(
+            "identity",
+            self.identity
+                .as_deref()
+                .map_or(Value::Null, |s| Value::String(s.to_owned())),
+        );
+        entry.insert("group", Value::String(group.to_owned()));
+        entry.insert("role", Value::String(role.to_owned()));
+        entry.insert("resource", Value::String(tex_name.to_owned()));
+        entry.insert("resourceRole", Value::String(resource_role.to_owned()));
+        entry.insert("ownerStep", owner_step.unwrap_or(Value::Null));
+        entry.insert("ownerOp", owner_op.unwrap_or(Value::Null));
+        entry.insert(
+            "ownerIdentity",
+            owner_identity.map_or(Value::Null, Value::String),
+        );
+        entry.insert("ownerKey", owner_key.map_or(Value::Null, Value::String));
+        entry.insert("key", Value::String(virtual_tex_id.to_owned()));
+        let val = Value::Object(entry);
+        self.shared_bindings.insert(tex_name.to_owned(), val.clone());
+        self.cooperating_bindings.push(val);
+    }
+
+    fn resolve_global_tex(&mut self, tex_name: &str) -> String {
+        if self.legacy_1x {
+            let scope = if self.is_private_global(tex_name) {
+                self.legacy_instance_scope_id
+            } else {
+                self.chain_scope_id
+            };
+            return scope_chain_tex(tex_name, self.particle_pipeline_id, scope);
+        }
+        if let Some(group_decl) = find_cooperating_group_resource(self.effect_def, tex_name) {
+            if group_decl.group == "particles" {
+                let scope_id = match self.particle_pipeline_id {
+                    Some(pid) => pid.to_owned(),
+                    None => self.private_global_scope(tex_name),
+                };
+                let virtual_tex_id = format!("{tex_name}_{scope_id}");
+                let is_owner = group_decl.role == "owner"
+                    || self.creates_particle_textures
+                    || self.particle_pipeline_id.is_none();
+                self.record_state(tex_name, &virtual_tex_id, is_owner);
+                if !is_owner && let Some(po) = self.particle_owner {
+                    self.record_shared_binding(
+                        tex_name,
+                        &group_decl.group,
+                        &group_decl.role,
+                        &group_decl.resource_role,
+                        Some(po.owner_step.clone()),
+                        Some(po.owner_op.clone()),
+                        po.owner_identity.clone(),
+                        po.owner_key.clone(),
+                        &virtual_tex_id,
+                    );
+                }
+                return virtual_tex_id;
+            }
+            let group_info = self.chain_cooperating_groups.get(&group_decl.group);
+            let scope_id = group_info
+                .map(|g| g.scope_id.as_str())
+                .unwrap_or(self.chain_scope_id);
+            let virtual_tex_id = format!("{tex_name}_{scope_id}");
+            let is_owner = GROUP_OWNER_ROLES.contains(&group_decl.role.as_str());
+            self.record_state(tex_name, &virtual_tex_id, is_owner);
+            if !is_owner {
+                self.record_shared_binding(
+                    tex_name,
+                    &group_decl.group,
+                    &group_decl.role,
+                    &group_decl.resource_role,
+                    group_info.and_then(|g| g.owner_step.clone()),
+                    group_info.and_then(|g| g.owner_op.clone()),
+                    group_info.and_then(|g| g.owner_identity.clone()),
+                    group_info.and_then(|g| g.owner_key.clone()),
+                    &virtual_tex_id,
+                );
+            }
+            return virtual_tex_id;
+        }
+        let scope = self.private_global_scope(tex_name);
+        let virtual_tex_id = format!("{tex_name}_{scope}");
+        self.record_state(tex_name, &virtual_tex_id, true);
+        virtual_tex_id
+    }
+
+    fn scope_chain_tex(&mut self, tex_name: &str) -> String {
+        if tex_name.starts_with("global_") {
+            self.resolve_global_tex(tex_name)
+        } else {
+            tex_name.to_owned()
+        }
+    }
+
+    fn finish(self, element_keys: &mut Object, step_state_keys: &mut Object) {
+        if let (Some(id), Some(sk), Some(el_state)) =
+            (self.identity, self.state_key, self.element_state)
+        {
+            let mut rec = Object::new();
+            rec.insert("op", self.step_op.clone());
+            rec.insert("key", Value::String(sk));
+            rec.insert("state", Value::Object(el_state));
+            element_keys.insert(id, Value::Object(rec));
+        }
+        let mut step_rec = Object::new();
+        step_rec.insert("op", self.step_op);
+        step_rec.insert("state", Value::Object(self.own_state));
+        if !self.shared_bindings.is_empty() {
+            step_rec.insert("shared", Value::Object(self.shared_bindings));
+        }
+        step_state_keys.insert(js_string(&self.step_temp), Value::Object(step_rec));
+    }
+}
+
 /// The per-pass inputs of `expand` that stay fixed for one step.
 struct StepContext<'a> {
     plan: &'a Value,
@@ -746,23 +1177,7 @@ struct StepContext<'a> {
     effect_name: &'a Value,
     effect_def: &'a Value,
     node_id: &'a str,
-    chain_scope_id: &'a str,
-    instance_scope_id: &'a str,
-    owned_textures: &'a HashSet<String>,
-    global_texture_users: &'a HashMap<String, HashSet<usize>>,
-    particle_pipeline_id: Option<&'a str>,
     std_enums: &'a Value,
-}
-
-impl StepContext<'_> {
-    /// `globalScope(texName)`: private instance state or the shared chain scope.
-    fn global_scope(&self, tex_name: &str) -> &str {
-        if is_private_global_tex(tex_name, self.owned_textures, self.global_texture_users) {
-            self.instance_scope_id
-        } else {
-            self.chain_scope_id
-        }
-    }
 }
 
 /// `expand(compilationResult, options)`: expand the logical graph (plans) into a
@@ -773,11 +1188,15 @@ pub fn expand(
     options: &ExpandOptions,
 ) -> Result<Expansion, JsError> {
     let shader_overrides = &options.shader_overrides;
+    let legacy_1x = is_legacy_1x_edition(compilation_result.get("shaders").as_str());
     let std_enums = Value::Object(registry.std_enums());
     let mut passes: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut programs = Object::new();
     let mut texture_specs = Object::new(); // nodeId_texName -> { width, height, format, is3D?, depth? }
+    let mut element_keys = Object::new();
+    let mut step_state_keys = Object::new();
+    let mut cooperating_bindings: Vec<Value> = Vec::new();
     let mut texture_map: TextureMap = IndexMap::new(); // logical_id -> virtual_texture_id
     let mut written_volumes: IndexMap<String, WrittenVolume> = IndexMap::new();
     let mut read_volumes: IndexMap<String, ReadVolume> = IndexMap::new();
@@ -797,11 +1216,13 @@ pub fn expand(
         let mut last_inline_write_target: Option<(Value, Value)> = None;
         // The current particle pipeline scope (the node that created the particle textures).
         let mut current_particle_pipeline_id: Option<String> = None;
+        let mut current_particle_owner: Option<ParticleOwner> = None;
         // Pipeline uniforms accumulate from upstream effects for downstream consumption.
         let mut pipeline_uniforms = Object::new();
         // `compilationResult.plans.indexOf(plan)`: plans are distinct objects.
         let chain_scope_id = format!("chain_{plan_index}");
         let volume_size_param = format!("volumeSize_{chain_scope_id}");
+        let mut current_volume_size_param = volume_size_param.clone();
 
         // Branch, Break, Continue and Return plans have no chain. The parser
         // and validator accept them, but the runtime does not execute them.
@@ -829,8 +1250,18 @@ pub fn expand(
         }
         let chain = iterate(chain_value, "plan.chain")?;
         let chain_len = chain.len();
-        let global_texture_users = collect_global_texture_users(&chain, registry)?;
+        let global_texture_users = if legacy_1x {
+            collect_global_texture_users(&chain, registry)?
+        } else {
+            HashMap::new()
+        };
+        let chain_cooperating_groups = if legacy_1x {
+            HashMap::new()
+        } else {
+            collect_chain_cooperating_groups(&chain, &chain_scope_id, registry)?
+        };
         let mut seen_effects: HashSet<usize> = HashSet::new();
+        let mut seen_private_globals: HashMap<String, String> = HashMap::new();
         // Chain-scoped sizing param -> first node that sizes from it.
         let mut size_param_owners: HashMap<String, String> = HashMap::new();
         for (step_position, step) in chain.iter().enumerate() {
@@ -971,7 +1402,7 @@ pub fn expand(
                         written_volumes.insert(
                             target_vol.clone(),
                             WrittenVolume {
-                                param: volume_size_param.clone(),
+                                param: current_volume_size_param.clone(),
                                 value: volume_size.clone(),
                             },
                         );
@@ -1070,63 +1501,71 @@ pub fn expand(
             // A unique id for this effect instance.
             let node_id = format!("node_{}", js_string(member(step, "temp")?));
 
-            // Preserve legacy IDs for the first instance. Repeated private state
-            // gets a node suffix; cooperating effects retain the shared chain scope.
+            // An element with an `_id:` keys its own state by its instance
+            // identity and resolved op name (`id_<identity>@<op>`), in place of
+            // its chain and step position.
+            let identity = element_identity(step);
+            let state_key = identity
+                .as_deref()
+                .map(|id| element_state_key(id, &js_string(effect_name)));
+            let state_id = state_key.as_deref().unwrap_or(&node_id).to_owned();
+
+            // Preserve legacy IDs under `shaders 1*`.
             let effect_ptr = Rc::as_ptr(effect) as usize;
-            let instance_scope_id = if seen_effects.contains(&effect_ptr) {
-                format!("{chain_scope_id}_{node_id}")
-            } else {
-                chain_scope_id.clone()
-            };
-            seen_effects.insert(effect_ptr);
-            let mut owned_textures: HashSet<String> = HashSet::new();
-            let own_textures = member(effect_def, "textures")?;
-            if own_textures.is_truthy() {
-                owned_textures.extend(js_keys(own_textures));
-            }
-            let own_textures3d = member(effect_def, "textures3d")?;
-            if own_textures3d.is_truthy() {
-                owned_textures.extend(js_keys(own_textures3d));
-            }
-            let own_passes = member(effect_def, "passes")?;
-            if own_passes.is_truthy() {
-                // `...(effectDef.passes || []).flatMap(pass => Object.values(pass.outputs || {}))`:
-                // flatMap flattens the callback's arrays one level.
-                let Value::Array(pass_list) = own_passes else {
-                    return Err(JsError::type_error(
-                        "(effectDef.passes || []).flatMap is not a function or its return value is not iterable",
-                    ));
+            let legacy_instance_scope_id = if legacy_1x {
+                let scope = if let Some(ref sk) = state_key {
+                    sk.clone()
+                } else if seen_effects.contains(&effect_ptr) {
+                    format!("{chain_scope_id}_{node_id}")
+                } else {
+                    chain_scope_id.clone()
                 };
-                for pass in pass_list {
-                    let outputs = member(pass, "outputs")?;
-                    if !outputs.is_truthy() {
-                        continue;
-                    }
-                    for value in js_values(outputs) {
-                        match value {
-                            Value::Array(items) => {
-                                owned_textures.extend(items.into_iter().filter_map(|v| match v {
-                                    Value::String(s) => Some(s),
-                                    _ => None,
-                                }))
+                seen_effects.insert(effect_ptr);
+                scope
+            } else {
+                String::new()
+            };
+            let mut owned_textures: HashSet<String> = HashSet::new();
+            if legacy_1x {
+                let own_textures = member(effect_def, "textures")?;
+                if own_textures.is_truthy() {
+                    owned_textures.extend(js_keys(own_textures));
+                }
+                let own_textures3d = member(effect_def, "textures3d")?;
+                if own_textures3d.is_truthy() {
+                    owned_textures.extend(js_keys(own_textures3d));
+                }
+                let own_passes = member(effect_def, "passes")?;
+                if own_passes.is_truthy() {
+                    // `...(effectDef.passes || []).flatMap(pass => Object.values(pass.outputs || {}))`:
+                    // flatMap flattens the callback's arrays one level.
+                    let Value::Array(pass_list) = own_passes else {
+                        return Err(JsError::type_error(
+                            "(effectDef.passes || []).flatMap is not a function or its return value is not iterable",
+                        ));
+                    };
+                    for pass in pass_list {
+                        let outputs = member(pass, "outputs")?;
+                        if !outputs.is_truthy() {
+                            continue;
+                        }
+                        for value in js_values(outputs) {
+                            match value {
+                                Value::Array(items) => {
+                                    owned_textures.extend(items.into_iter().filter_map(|v| match v {
+                                        Value::String(s) => Some(s),
+                                        _ => None,
+                                    }))
+                                }
+                                Value::String(s) => {
+                                    owned_textures.insert(s);
+                                }
+                                _ => {}
                             }
-                            Value::String(s) => {
-                                owned_textures.insert(s);
-                            }
-                            _ => {}
                         }
                     }
                 }
             }
-            // Read-only globals can be external uploads, whose bindings retain
-            // chain IDs.
-            let global_scope = |tex_name: &str| -> String {
-                if is_private_global_tex(tex_name, &owned_textures, &global_texture_users) {
-                    instance_scope_id.clone()
-                } else {
-                    chain_scope_id.clone()
-                }
-            };
 
             // Scoped params of this node's textures ('stateSize' -> 'stateSize_node_1').
             let mut scoped_param_map: ScopedParamMap = Vec::new();
@@ -1137,15 +1576,71 @@ pub fn expand(
             let creates_particle_textures =
                 textures.is_truthy() && member(textures, "global_xyz")?.is_truthy();
             if creates_particle_textures {
-                current_particle_pipeline_id = Some(node_id.clone());
+                current_particle_pipeline_id = Some(state_id.clone());
+                current_particle_owner = Some(ParticleOwner {
+                    owner_step: member(step, "temp")?.clone(),
+                    owner_op: effect_name.clone(),
+                    owner_identity: identity.clone(),
+                    owner_key: state_key.clone(),
+                });
                 lanes.xyz = Value::Null;
                 lanes.vel = Value::Null;
                 lanes.rgba = Value::Null;
             }
             let particle_pipeline_id = current_particle_pipeline_id.as_deref();
 
-            // Compile-time defines: globals declared with `define: 'MACRO_NAME'`.
+            // Determine whether this step owns its own volumeSize scope.
             let globals = member(effect_def, "globals")?;
+            let declares_volume_size =
+                globals.is_truthy() && globals.get("volumeSize").is_truthy();
+            let is_inline_starter = opt_member(step, "inlineStarter").is_truthy();
+            let inherits_upstream_volume_size = declares_volume_size
+                && lanes.input3d.is_truthy()
+                && !is_inline_starter
+                && !pipeline_uniforms
+                    .get_or_undefined("volumeSize")
+                    .is_undefined();
+            let owns_volume_size = declares_volume_size && !inherits_upstream_volume_size;
+            let mut step_volume_size_param = current_volume_size_param.clone();
+            if owns_volume_size {
+                step_volume_size_param = if let Some(ref sk) = state_key {
+                    format!("volumeSize_{sk}")
+                } else {
+                    claim_size_param(
+                        volume_size_param.clone(),
+                        true,
+                        &mut size_param_owners,
+                        &node_id,
+                    )
+                };
+                current_volume_size_param = step_volume_size_param.clone();
+            }
+
+            let mut tracker = StepStateTracker {
+                legacy_1x,
+                step_temp: member(step, "temp")?.clone(),
+                step_op: effect_name.clone(),
+                identity: identity.clone(),
+                state_key: state_key.clone(),
+                node_id: &node_id,
+                chain_scope_id: &chain_scope_id,
+                legacy_instance_scope_id: &legacy_instance_scope_id,
+                effect_def,
+                creates_particle_textures,
+                particle_pipeline_id,
+                particle_owner: current_particle_owner.as_ref(),
+                legacy_owned_textures: &owned_textures,
+                legacy_global_texture_users: &global_texture_users,
+                chain_cooperating_groups: &chain_cooperating_groups,
+                seen_private_globals: &mut seen_private_globals,
+                node_private_scopes: HashMap::new(),
+                own_state: Object::new(),
+                shared_bindings: Object::new(),
+                element_state: state_key.as_ref().map(|_| Object::new()),
+                cooperating_bindings: &mut cooperating_bindings,
+            };
+
+            // Compile-time defines: globals declared with `define: 'MACRO_NAME'`.
             let step_args = member(step, "args")?;
             let mut compile_time_defines = Object::new();
             if globals.is_truthy() {
@@ -1207,15 +1702,37 @@ pub fn expand(
             // (particle textures within a particle pipeline); others are node-local.
             if textures.is_truthy() {
                 for (tex_name, spec) in js_entries(textures) {
-                    let is_particle_tex = is_particle_global(&tex_name);
+                    let group_decl = if !legacy_1x && tex_name.starts_with("global_") {
+                        find_cooperating_group_resource(effect_def, &tex_name)
+                    } else {
+                        None
+                    };
+                    let is_particle_tex = if legacy_1x {
+                        is_particle_global(&tex_name)
+                    } else {
+                        group_decl
+                            .as_ref()
+                            .is_some_and(|g| g.group == "particles")
+                    };
                     let should_scope_as_particle =
                         is_particle_tex && particle_pipeline_id.is_some();
                     let should_scope_as_chain = tex_name.starts_with("global_") && !is_particle_tex;
                     let virtual_tex_id = if tex_name.starts_with("global_") {
-                        scope_chain_tex(&tex_name, particle_pipeline_id, &global_scope(&tex_name))
+                        let id = tracker.scope_chain_tex(&tex_name);
+                        if legacy_1x {
+                            let is_own = if should_scope_as_particle {
+                                creates_particle_textures
+                            } else {
+                                tracker.is_private_global(&tex_name)
+                            };
+                            tracker.record_state(&tex_name, &id, is_own);
+                        }
+                        id
                     } else {
-                        // Node-local texture - add node prefix.
-                        format!("{node_id}_{tex_name}")
+                        // Node-local texture - add stateId prefix.
+                        let id = format!("{state_id}_{tex_name}");
+                        tracker.record_state(&tex_name, &id, true);
+                        id
                     };
 
                     // Scoped textures scope the params their width/height reference.
@@ -1235,18 +1752,18 @@ pub fn expand(
                             chain_scope_id.as_str()
                         };
                         let is_private_tex = !tex_name.starts_with("global_")
-                            || is_private_global_tex(
-                                &tex_name,
-                                &owned_textures,
-                                &global_texture_users,
-                            );
+                            || tracker.is_private_global(&tex_name);
                         let scope = DimScope {
                             tex_name: &tex_name,
                             particle_pipeline_id,
                             scope_suffix,
-                            volume_size_param: &volume_size_param,
+                            volume_size_param: &step_volume_size_param,
+                            state_key: state_key.as_deref(),
+                            legacy_1x,
+                            creates_particle_textures,
                             should_scope_as_particle,
                             is_private_tex,
+                            owns_volume_size,
                         };
                         let width = scope_dim_spec(
                             spec_width,
@@ -1254,6 +1771,7 @@ pub fn expand(
                             &mut scoped_param_map,
                             &mut size_param_owners,
                             &node_id,
+                            &mut tracker,
                         )?;
                         resolved_spec.insert("width", width);
                         let height = scope_dim_spec(
@@ -1262,6 +1780,7 @@ pub fn expand(
                             &mut scoped_param_map,
                             &mut size_param_owners,
                             &node_id,
+                            &mut tracker,
                         )?;
                         resolved_spec.insert("height", height);
                     }
@@ -1274,9 +1793,16 @@ pub fn expand(
             if textures3d.is_truthy() {
                 for (tex_name, spec) in js_entries(textures3d) {
                     let virtual_tex_id = if tex_name.starts_with("global_") {
-                        scope_chain_tex(&tex_name, particle_pipeline_id, &global_scope(&tex_name))
+                        let id = tracker.scope_chain_tex(&tex_name);
+                        if legacy_1x {
+                            let is_own = tracker.is_private_global(&tex_name);
+                            tracker.record_state(&tex_name, &id, is_own);
+                        }
+                        id
                     } else {
-                        format!("{node_id}_{tex_name}")
+                        let id = format!("{state_id}_{tex_name}");
+                        tracker.record_state(&tex_name, &id, true);
+                        id
                     };
                     let mut resolved = spread(&spec);
                     resolved.insert("is3D", Value::Bool(true));
@@ -1408,11 +1934,6 @@ pub fn expand(
                 effect_name,
                 effect_def,
                 node_id: &node_id,
-                chain_scope_id: &chain_scope_id,
-                instance_scope_id: &instance_scope_id,
-                owned_textures: &owned_textures,
-                global_texture_users: &global_texture_users,
-                particle_pipeline_id,
                 std_enums: &std_enums,
             };
             // `for (let i = 0; i < effectPasses.length; i++)` indexes the passes
@@ -1424,6 +1945,7 @@ pub fn expand(
             for (i, pass_def) in indexed_passes.iter().enumerate() {
                 let pass = expand_pass(
                     &ctx,
+                    &mut tracker,
                     pass_def,
                     i,
                     indexed_passes.len(),
@@ -1461,13 +1983,9 @@ pub fn expand(
                 } else {
                     // Map an internal texture to the 2D pipeline.
                     let virtual_tex_id = if starts_with(output_tex, "internalTexName", "global_")? {
-                        scope_chain_tex(
-                            &js_string(output_tex),
-                            particle_pipeline_id,
-                            &global_scope(&js_string(output_tex)),
-                        )
+                        tracker.scope_chain_tex(&js_string(output_tex))
                     } else {
-                        format!("{node_id}_{}", js_string(output_tex))
+                        format!("{state_id}_{}", js_string(output_tex))
                     };
                     texture_map.insert(
                         format!("{node_id}_out"),
@@ -1506,13 +2024,9 @@ pub fn expand(
                 } else {
                     let virtual_tex_id = if starts_with(output_tex3d, "internalTexName", "global_")?
                     {
-                        scope_chain_tex(
-                            &js_string(output_tex3d),
-                            particle_pipeline_id,
-                            &global_scope(&js_string(output_tex3d)),
-                        )
+                        tracker.scope_chain_tex(&js_string(output_tex3d))
                     } else {
-                        format!("{node_id}_{}", js_string(output_tex3d))
+                        format!("{state_id}_{}", js_string(output_tex3d))
                     };
                     texture_map.insert(
                         format!("{node_id}_out3d"),
@@ -1530,7 +2044,7 @@ pub fn expand(
                         texture_map.insert(format!("{node_id}_outGeo"), lanes.geo.clone());
                     }
                 } else {
-                    let virtual_geo_id = format!("{node_id}_{}", js_string(output_geo));
+                    let virtual_geo_id = format!("{state_id}_{}", js_string(output_geo));
                     texture_map.insert(
                         format!("{node_id}_outGeo"),
                         Value::String(virtual_geo_id.clone()),
@@ -1562,9 +2076,9 @@ pub fn expand(
                 } else {
                     let virtual_id = if starts_with(tex_name, "texName", "global_")? {
                         let name = js_string(tex_name);
-                        scope_chain_tex(&name, particle_pipeline_id, &global_scope(&name))
+                        tracker.scope_chain_tex(&name)
                     } else {
-                        format!("{node_id}_{}", js_string(tex_name))
+                        format!("{state_id}_{}", js_string(tex_name))
                     };
                     texture_map.insert(
                         format!("{node_id}_{out_suffix}"),
@@ -1573,6 +2087,7 @@ pub fn expand(
                     *lane = Value::String(virtual_id);
                 }
             }
+            tracker.finish(&mut element_keys, &mut step_state_keys);
         }
 
         // The final output of the chain (.write(o0)).
@@ -1687,6 +2202,9 @@ pub fn expand(
         texture_specs,
         render_surface,
         media_steps,
+        element_keys,
+        step_state_keys,
+        cooperating_bindings,
     })
 }
 
@@ -1739,6 +2257,7 @@ fn arg_uniform_name(globals: &Value, arg_name: &str) -> Result<Value, JsError> {
 #[allow(clippy::too_many_arguments)]
 fn expand_pass(
     ctx: &StepContext<'_>,
+    tracker: &mut StepStateTracker<'_>,
     pass_def: &Value,
     i: usize,
     pass_count: usize,
@@ -1791,6 +2310,9 @@ fn expand_pass(
     let mut pass = Object::new();
     pass.insert("id", Value::String(pass_id));
     pass.insert("program", Value::String(program_name));
+    if let Some(ref sk) = tracker.state_key {
+        pass.insert("stateId", Value::String(sk.clone()));
+    }
     for key in [
         "entryPoint",
         "drawMode",
@@ -2027,6 +2549,7 @@ fn expand_pass(
         for (uniform_name, tex_ref) in js_entries(pass_inputs) {
             if let Some(binding) = map_input(
                 ctx,
+                tracker,
                 &tex_ref,
                 &uniform_name,
                 lanes,
@@ -2037,6 +2560,25 @@ fn expand_pass(
                 inputs.insert(uniform_name, binding);
             }
         }
+    }
+
+    // Scope storageTextures (compute shader read/write texture bindings).
+    let pass_storage_textures = member(pass_def, "storageTextures")?;
+    if pass_storage_textures.is_truthy() {
+        let mut scoped_storage = Object::new();
+        for (binding, tex_ref) in js_entries(pass_storage_textures) {
+            let scoped = if starts_with(&tex_ref, "texRef", "global_")? {
+                Value::String(tracker.scope_chain_tex(&js_string(&tex_ref)))
+            } else if is_str(&tex_ref, "outputTex") {
+                Value::String(format!("{node_id}_out"))
+            } else if is_str(&tex_ref, "inputTex") {
+                or(&lanes.input, &tex_ref).clone()
+            } else {
+                Value::String(format!("{}_{}", tracker.state_id(), js_string(&tex_ref)))
+            };
+            scoped_storage.insert(binding, scoped);
+        }
+        pass.insert("storageTextures", Value::Object(scoped_storage));
     }
 
     // Map outputs.
@@ -2089,16 +2631,12 @@ fn expand_pass(
             } else if is_str(&tex_ref, "inputRgba") {
                 or_str(&lanes.rgba, &format!("{node_id}_inputRgba"))
             } else if starts_with(&tex_ref, "texRef", "global_")? {
-                Value::String(scope_chain_tex(
-                    &js_string(&tex_ref),
-                    ctx.particle_pipeline_id,
-                    ctx.global_scope(&js_string(&tex_ref)),
-                ))
+                Value::String(tracker.scope_chain_tex(&js_string(&tex_ref)))
             } else if starts_with(&tex_ref, "texRef", "feedback_")? {
                 tex_ref.clone()
             } else {
-                // Node-local texture - add node prefix.
-                Value::String(format!("{node_id}_{}", js_string(&tex_ref)))
+                // Node-local texture - add stateId prefix.
+                Value::String(format!("{}_{}", tracker.state_id(), js_string(&tex_ref)))
             };
             outputs.insert(attachment, virtual_tex);
         }
@@ -2134,8 +2672,10 @@ fn expand_pass(
 
 /// One entry of the "Map Inputs" loop: the binding of the pass input
 /// `uniformName` to the texture `texRef`, or `None` when the input stays unbound.
+#[allow(clippy::too_many_arguments)]
 fn map_input(
     ctx: &StepContext<'_>,
+    tracker: &mut StepStateTracker<'_>,
     tex_ref: &Value,
     uniform_name: &str,
     lanes: &Lanes,
@@ -2196,12 +2736,18 @@ fn map_input(
     }
     let external_texture = member(effect_def, "externalTexture")?;
     if external_texture.is_truthy() && strict_equals(tex_ref, external_texture) {
-        // External texture input (camera/video): a per-step texture id.
-        let tex_id = format!(
-            "{}_step_{}",
-            js_string(tex_ref),
-            js_string(member(step, "temp")?)
-        );
+        // External texture input (camera/video): keyed by `_id:` when present,
+        // otherwise per-step texture id.
+        let tex_id = if let Some(ref sk) = tracker.state_key {
+            format!("{sk}_{}", js_string(tex_ref))
+        } else {
+            format!(
+                "{}_step_{}",
+                js_string(tex_ref),
+                js_string(member(step, "temp")?)
+            )
+        };
+        tracker.record_state(&js_string(tex_ref), &tex_id, true);
         // Record the binding so hosts can enumerate media texture ids.
         if !media_step_ids.contains(&tex_id) {
             media_step_ids.push(tex_id.clone());
@@ -2265,29 +2811,26 @@ fn map_input(
                 ))));
             }
             if starts_with(default_val, "defaultVal", "global_")? {
-                return Ok(Some(Value::String(scope_chain_tex(
-                    &js_string(default_val),
-                    ctx.particle_pipeline_id,
-                    ctx.global_scope(&js_string(default_val)),
-                ))));
+                return Ok(Some(Value::String(
+                    tracker.scope_chain_tex(&js_string(default_val)),
+                )));
             }
             return Ok(Some(default_val.clone()));
         }
     }
     if starts_with(tex_ref, "texRef", "global_")? {
-        // Explicit global reference - scope to chain/particle.
-        return Ok(Some(Value::String(scope_chain_tex(
-            &tex_ref_key,
-            ctx.particle_pipeline_id,
-            ctx.global_scope(&tex_ref_key),
-        ))));
+        // Explicit global reference - scope to chain/particle/group/private.
+        return Ok(Some(Value::String(tracker.scope_chain_tex(&tex_ref_key))));
     }
     if is_str(tex_ref, "outputTex") {
         // This node's main output (e.g. in feedback passes).
         return Ok(Some(Value::String(format!("{node_id}_out"))));
     }
-    // Internal texture or explicit reference - node-prefix it.
-    Ok(Some(Value::String(format!("{node_id}_{tex_ref_key}"))))
+    // Internal texture or explicit reference - stateId-prefix it.
+    Ok(Some(Value::String(format!(
+        "{}_{tex_ref_key}",
+        tracker.state_id()
+    ))))
 }
 
 /// `resolveVolume(param, visited)`: follow a reader's volume to the chain that

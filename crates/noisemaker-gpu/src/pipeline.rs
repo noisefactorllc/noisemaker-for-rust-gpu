@@ -265,7 +265,7 @@ pub fn is_state_surface(name: &str) -> bool {
     if name.contains("state") || name.contains("State") {
         return true;
     }
-    JsRegex::new(r"^(xyz|vel|rgba|points_trail)_node_\d+$", "").test(name)
+    JsRegex::new(r"^(xyz|vel|rgba|points_trail)_(node_\d+|id_[^@]+@.+)$", "").test(name)
 }
 
 /// The pipeline's `parseGlobalName`: `global_<name>` only.
@@ -967,6 +967,7 @@ impl Pipeline {
         name == "volumeSize"
             || name.starts_with("volumeSize_chain_")
             || name.starts_with("volumeSize_node_")
+            || name.starts_with("volumeSize_id_")
     }
 
     /// `clampVolumeSize(value)`: snap a volume size down (power of two from 16) so
@@ -1675,7 +1676,9 @@ impl Pipeline {
     /// expand palette presets, and resize textures that depend on it.
     pub fn set_uniform(&mut self, name: &str, value: Value) -> Result<(), RenderError> {
         let mut value = value;
-        if (name == "stateSize" || name.starts_with("stateSize_node_"))
+        if (name == "stateSize"
+            || name.starts_with("stateSize_node_")
+            || name.starts_with("stateSize_id_"))
             && let Value::Number(n) = value
         {
             let max_state = if self.backend.capabilities.max_state_size != 0 {
@@ -1710,7 +1713,8 @@ impl Pipeline {
         }
 
         let is_scoped = JsRegex::new(r"_node_\d+$", "").test(name)
-            || JsRegex::new(r"_chain_\d+$", "").test(name);
+            || JsRegex::new(r"_chain_\d+$", "").test(name)
+            || JsRegex::new(r"_id_[^@]+@.+$", "").test(name);
         for p in self.graph.passes.iter_mut() {
             let aliases = match pass::get(p, "uniformAliases") {
                 Value::Object(aliases) => Some(aliases.clone()),
@@ -1738,9 +1742,12 @@ impl Pipeline {
             if !is_scoped {
                 let node_prefix = format!("{name}_node_");
                 let chain_prefix = format!("{name}_chain_");
+                let id_prefix = format!("{name}_id_");
                 let keys: Vec<String> = uniforms.keys().cloned().collect();
                 for key in keys {
-                    if (key.starts_with(&node_prefix) || key.starts_with(&chain_prefix))
+                    if (key.starts_with(&node_prefix)
+                        || key.starts_with(&chain_prefix)
+                        || key.starts_with(&id_prefix))
                         && !is_automation_value(uniforms.get_or_undefined(&key))
                     {
                         uniforms.insert(key.clone(), value.clone());
@@ -1839,6 +1846,7 @@ impl Pipeline {
         };
         reference.starts_with(&format!("{name}_node_"))
             || reference.starts_with(&format!("{name}_chain_"))
+            || reference.starts_with(&format!("{name}_id_"))
     }
 
     /// `resolveDimension(spec, screenSize, uniforms)`: numbers, `'screen'`-like

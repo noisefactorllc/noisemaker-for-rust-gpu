@@ -39,9 +39,9 @@ fn is_mesh_data_id(id: &str) -> bool {
     JsRegex::new(r"^global_mesh\d+_(?:positions|normals|uvs)$", "").test(id)
 }
 
-/// `texId.replace(/_chain_\d+$/, '')`.
+/// `texId.replace(/(?:_chain_\d+|_id_.+)$/, '')`.
 pub fn strip_chain_scope(id: &str) -> String {
-    JsRegex::new(r"_chain_\d+$", "").replace_first(id, "")
+    JsRegex::new(r"(?:_chain_\d+|_id_.+)$", "").replace_first(id, "")
 }
 
 fn uniform_buffer_size(packed_bytes: usize, declared: f64) -> Result<u64, RenderError> {

@@ -801,7 +801,8 @@ impl WebGpuBackend {
                     let id = to_js_string(mesh_input);
                     ref_tex = self.textures.get(&id).cloned();
                     if ref_tex.is_none() {
-                        let unscoped = JsRegex::new(r"_chain_\d+$", "").replace_first(&id, "");
+                        let unscoped =
+                            JsRegex::new(r"(?:_chain_\d+|_id_.+)$", "").replace_first(&id, "");
                         if unscoped != id {
                             ref_tex = self.textures.get(&unscoped).cloned();
                         }

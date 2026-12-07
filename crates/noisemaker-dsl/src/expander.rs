@@ -776,13 +776,13 @@ fn scope_dim_spec(
             let inherit = member(dim_spec, "inherit")?.is_truthy();
             let inherits_emitter_state_size = is_str(original_param, "stateSize")
                 && scope.particle_pipeline_id.is_some()
-                && !scope.creates_particle_textures
                 && if scope.legacy_1x {
                     !scope.tex_name.starts_with("global_")
                 } else {
-                    inherit
-                        || !scope.tex_name.starts_with("global_")
-                        || scope.tex_name == "global_life_data"
+                    !scope.creates_particle_textures
+                        && (inherit
+                            || !scope.tex_name.starts_with("global_")
+                            || scope.tex_name == "global_life_data")
                 };
             let scoped_param = if is_str(original_param, "volumeSize") {
                 scope.volume_size_param.to_owned()
@@ -2109,7 +2109,8 @@ pub fn expand(
                         }
                         continue;
                     }
-                    let is_surf_str = matches!(&arg, Value::String(_))
+                    let is_surf_str = !legacy_1x
+                        && matches!(&arg, Value::String(_))
                         && is_str(
                             opt_member(opt_member(globals, &arg_name), "type"),
                             "surface",
@@ -2617,7 +2618,15 @@ fn expand_pass(
     pass.insert("stepIndex", member(step, "temp")?.clone());
 
     // Consumer passes that inherit volumeSize from upstream.
-    if ctx.inherits_upstream_volume_size {
+    let pass_inherits_volume_size = if tracker.legacy_1x {
+        lanes.input3d.is_truthy()
+            && !pipeline_uniforms
+                .get_or_undefined("volumeSize")
+                .is_undefined()
+    } else {
+        ctx.inherits_upstream_volume_size
+    };
+    if pass_inherits_volume_size {
         pass.insert("inheritsVolumeSize", Value::Bool(true));
     }
 
@@ -2716,7 +2725,7 @@ fn expand_pass(
                 }
             }
             // A 3D input from upstream dictates volumeSize unless this step owns its own.
-            if is_str(&uniform_name, "volumeSize") && ctx.inherits_upstream_volume_size {
+            if is_str(&uniform_name, "volumeSize") && pass_inherits_volume_size {
                 continue;
             }
             let resolved_value = if is_object_arg && !arg.get("value").is_undefined() {
@@ -2817,7 +2826,7 @@ fn expand_pass(
 
     // Scope storageTextures (compute shader read/write texture bindings).
     let pass_storage_textures = member(pass_def, "storageTextures")?;
-    if pass_storage_textures.is_truthy() {
+    if !tracker.legacy_1x && pass_storage_textures.is_truthy() {
         let mut scoped_storage = Object::new();
         for (binding, tex_ref) in js_entries(pass_storage_textures) {
             let scoped = if starts_with(&tex_ref, "texRef", "global_")? {

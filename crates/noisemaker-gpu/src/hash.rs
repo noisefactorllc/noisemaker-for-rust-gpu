@@ -77,7 +77,11 @@ pub fn nm_lattice_ivec2(p: [f32; 2]) -> [i32; 2] {
 
 #[inline]
 pub fn nm_lattice_ivec3(p: [f32; 3]) -> [i32; 3] {
-    [nm_lattice_i32(p[0]), nm_lattice_i32(p[1]), nm_lattice_i32(p[2])]
+    [
+        nm_lattice_i32(p[0]),
+        nm_lattice_i32(p[1]),
+        nm_lattice_i32(p[2]),
+    ]
 }
 
 #[inline]

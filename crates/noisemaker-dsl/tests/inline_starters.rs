@@ -44,7 +44,11 @@ fn inline_starter_binds_first_unset_surface_and_sets_color_mode_without_overridi
     );
 
     // Unset firstTex receives upstream output and activates firstActive = 1.
-    let compiled = compile("search user\ngenA().starterDual().write(o0)\nrender(o0)\n", &reg).unwrap();
+    let compiled = compile(
+        "search user\ngenA().starterDual().write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
     assert!(compiled.get("diagnostics").as_array().unwrap().is_empty());
     let step = &compiled.get("plans").as_array().unwrap()[0]
         .get("chain")
@@ -54,10 +58,28 @@ fn inline_starter_binds_first_unset_surface_and_sets_color_mode_without_overridi
     assert_eq!(step.get("from").as_f64(), Some(0.0));
 
     let expanded = expand(&compiled, &reg, &ExpandOptions::default()).unwrap();
-    assert_eq!(expanded.passes[1].get("inputs").get("a").as_str(), Some("node_0_out"));
-    assert_eq!(expanded.passes[1].get("inputs").get("b").as_str(), Some("none"));
-    assert_eq!(expanded.passes[1].get("uniforms").get("firstActive").as_f64(), Some(1.0));
-    assert_eq!(expanded.passes[1].get("uniforms").get("secondActive").as_f64(), Some(0.0));
+    assert_eq!(
+        expanded.passes[1].get("inputs").get("a").as_str(),
+        Some("node_0_out")
+    );
+    assert_eq!(
+        expanded.passes[1].get("inputs").get("b").as_str(),
+        Some("none")
+    );
+    assert_eq!(
+        expanded.passes[1]
+            .get("uniforms")
+            .get("firstActive")
+            .as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        expanded.passes[1]
+            .get("uniforms")
+            .get("secondActive")
+            .as_f64(),
+        Some(0.0)
+    );
 
     // Authored firstTex is preserved; upstream binds to the next unset surface (secondTex).
     let compiled2 = compile(
@@ -73,9 +95,18 @@ fn inline_starter_binds_first_unset_surface_and_sets_color_mode_without_overridi
         .find(|p| p.get("effectFunc").as_str() == Some("starterDual"))
         .unwrap();
     assert_eq!(dual_pass.get("inputs").get("a").as_str(), Some("global_o1"));
-    assert_eq!(dual_pass.get("inputs").get("b").as_str(), Some("node_2_out"));
-    assert_eq!(dual_pass.get("uniforms").get("firstActive").as_f64(), Some(1.0));
-    assert_eq!(dual_pass.get("uniforms").get("secondActive").as_f64(), Some(1.0));
+    assert_eq!(
+        dual_pass.get("inputs").get("b").as_str(),
+        Some("node_2_out")
+    );
+    assert_eq!(
+        dual_pass.get("uniforms").get("firstActive").as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        dual_pass.get("uniforms").get("secondActive").as_f64(),
+        Some(1.0)
+    );
 }
 
 #[test]
@@ -95,9 +126,18 @@ fn inline_starter_without_matching_input_replaces_chain_and_shaders_1_emits_s005
     );
 
     // 2.x: allowed inline, replaces chain output with no S005.
-    let compiled_2x =
-        compile("search user\nplainGen().plainGen().write(o0)\nrender(o0)\n", &reg).unwrap();
-    assert!(compiled_2x.get("diagnostics").as_array().unwrap().is_empty());
+    let compiled_2x = compile(
+        "search user\nplainGen().plainGen().write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
+    assert!(
+        compiled_2x
+            .get("diagnostics")
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // shaders 1: still emits S005 and resets from to null.
     let compiled_1x = compile(
@@ -147,8 +187,20 @@ fn inline_3d_starter_isolates_its_own_volume_size() {
     )
     .unwrap();
     let expanded = expand(&compiled, &reg, &ExpandOptions::default()).unwrap();
-    assert_eq!(expanded.passes[0].get("uniforms").get("volumeSize").as_f64(), Some(32.0));
-    assert_eq!(expanded.passes[1].get("uniforms").get("volumeSize").as_f64(), Some(64.0));
+    assert_eq!(
+        expanded.passes[0]
+            .get("uniforms")
+            .get("volumeSize")
+            .as_f64(),
+        Some(32.0)
+    );
+    assert_eq!(
+        expanded.passes[1]
+            .get("uniforms")
+            .get("volumeSize")
+            .as_f64(),
+        Some(64.0)
+    );
     assert!(expanded.passes[1].get("inheritsVolumeSize").is_undefined());
     assert_eq!(
         expanded

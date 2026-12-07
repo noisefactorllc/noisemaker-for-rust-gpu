@@ -1074,7 +1074,8 @@ impl StepStateTracker<'_> {
         entry.insert("ownerKey", owner_key.map_or(Value::Null, Value::String));
         entry.insert("key", Value::String(virtual_tex_id.to_owned()));
         let val = Value::Object(entry);
-        self.shared_bindings.insert(tex_name.to_owned(), val.clone());
+        self.shared_bindings
+            .insert(tex_name.to_owned(), val.clone());
         self.cooperating_bindings.push(val);
     }
 
@@ -1598,12 +1599,12 @@ pub fn expand(
                         }
                         for value in js_values(outputs) {
                             match value {
-                                Value::Array(items) => {
-                                    owned_textures.extend(items.into_iter().filter_map(|v| match v {
+                                Value::Array(items) => owned_textures.extend(
+                                    items.into_iter().filter_map(|v| match v {
                                         Value::String(s) => Some(s),
                                         _ => None,
-                                    }))
-                                }
+                                    }),
+                                ),
                                 Value::String(s) => {
                                     owned_textures.insert(s);
                                 }
@@ -1638,8 +1639,7 @@ pub fn expand(
 
             // Determine whether this step owns its own volumeSize scope.
             let globals = member(effect_def, "globals")?;
-            let declares_volume_size =
-                globals.is_truthy() && globals.get("volumeSize").is_truthy();
+            let declares_volume_size = globals.is_truthy() && globals.get("volumeSize").is_truthy();
             let is_inline_starter = opt_member(step, "inlineStarter").is_truthy();
             let inherits_upstream_volume_size = declares_volume_size
                 && lanes.input3d.is_truthy()
@@ -1757,9 +1757,7 @@ pub fn expand(
                     let is_particle_tex = if legacy_1x {
                         is_particle_global(&tex_name)
                     } else {
-                        group_decl
-                            .as_ref()
-                            .is_some_and(|g| g.group == "particles")
+                        group_decl.as_ref().is_some_and(|g| g.group == "particles")
                     };
                     let should_scope_as_particle =
                         is_particle_tex && particle_pipeline_id.is_some();
@@ -1933,17 +1931,18 @@ pub fn expand(
                 pipeline_uniforms.remove("fieldActive");
                 pipeline_uniforms.remove("diffuseActive");
                 if !legacy_1x {
-                    let height_resolved = inline_bound_inputs.get("heightTex").cloned().or_else(|| {
-                        if step_args.is_truthy() && has_own(step_args, "heightTex") {
-                            resolve_surface_arg(
-                                step_args.get("heightTex"),
-                                &texture_map,
-                                &lanes.input,
-                            )
-                        } else {
-                            None
-                        }
-                    });
+                    let height_resolved =
+                        inline_bound_inputs.get("heightTex").cloned().or_else(|| {
+                            if step_args.is_truthy() && has_own(step_args, "heightTex") {
+                                resolve_surface_arg(
+                                    step_args.get("heightTex"),
+                                    &texture_map,
+                                    &lanes.input,
+                                )
+                            } else {
+                                None
+                            }
+                        });
                     if let Some(h) = height_resolved {
                         current_particle_height_tex = Some(h);
                         current_particle_field_active = 1.0;
@@ -2003,7 +2002,8 @@ pub fn expand(
                 if is_str(def_val, "inputTex") || is_str(def_val, "inputColor") {
                     let def_s = def_val.as_str().unwrap_or_default();
                     return !(is_str(arg, def_s)
-                        || (is_str(arg.get("kind"), "pipeline") && is_str(arg.get("name"), def_s)));
+                        || (is_str(arg.get("kind"), "pipeline")
+                            && is_str(arg.get("name"), def_s)));
                 }
                 true
             };
@@ -2012,7 +2012,10 @@ pub fn expand(
                     && particle_pipeline_id.is_some()
                     && !creates_particle_textures
                     && matches!(param_name, "heightTex" | "diffuseTex")
-                    && is_str(opt_member(opt_member(globals, param_name), "type"), "surface")
+                    && is_str(
+                        opt_member(opt_member(globals, param_name), "type"),
+                        "surface",
+                    )
                     && !is_explicit_surface_arg(param_name)
             };
             let mut inherited_particle_surfaces: HashMap<String, Value> = HashMap::new();
@@ -2105,7 +2108,10 @@ pub fn expand(
                         continue;
                     }
                     let is_surf_str = matches!(&arg, Value::String(_))
-                        && is_str(opt_member(opt_member(globals, &arg_name), "type"), "surface");
+                        && is_str(
+                            opt_member(opt_member(globals, &arg_name), "type"),
+                            "surface",
+                        );
                     if is_texture_arg(&arg) || is_surf_str {
                         let global_def = opt_member(globals, &arg_name);
                         let color_mode_uniform = opt_member(global_def, "colorModeUniform");

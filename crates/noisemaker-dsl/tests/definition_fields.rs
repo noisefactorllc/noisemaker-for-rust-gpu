@@ -67,7 +67,10 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     .expect("valid JSON");
 
     let errors = validate_errors(&def);
-    assert!(errors.is_empty(), "unexpected validation errors: {errors:?}");
+    assert!(
+        errors.is_empty(),
+        "unexpected validation errors: {errors:?}"
+    );
 
     let entry = reg
         .register_portable_effect(&def)
@@ -90,10 +93,7 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     assert!(is_seed_param("customSeed", custom_seed));
     assert!(is_seed_param("seed", mode));
     assert!(!is_seed_param("mode", mode));
-    assert_eq!(
-        get_uniform_category(custom_seed).as_str(),
-        Some("random")
-    );
+    assert_eq!(get_uniform_category(custom_seed).as_str(), Some("random"));
 }
 
 #[test]

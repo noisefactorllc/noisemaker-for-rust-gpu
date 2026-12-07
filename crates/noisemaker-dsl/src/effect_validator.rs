@@ -36,7 +36,8 @@ const UNSET_BEHAVIORS: &[&str] = &["chain", "black", "own", "named"];
 const LOOP_LEVELS: &[&str] = &["noise", "exact"];
 const TILING_MODES: &[&str] = &["exact", "overlap", "none"];
 const COOPERATING_GROUP_KEYS: &[&str] = &["group", "role", "resources"];
-const COOPERATING_GROUP_ROLES: &[&str] = &["owner", "writer", "modifier", "consumer", "host-filled"];
+const COOPERATING_GROUP_ROLES: &[&str] =
+    &["owner", "writer", "modifier", "consumer", "host-filled"];
 const COOPERATING_RESOURCE_ROLES: &[&str] = &["read", "write", "rw"];
 
 const UI_KEYS: &[&str] = &[
@@ -1210,7 +1211,9 @@ fn validate_globals(
 
         let inherits_seed = at(&spec, "inheritsSeed");
         if !inherits_seed.is_undefined() && !matches!(inherits_seed, Value::Bool(true)) {
-            errors.push(format!("{label}: \"inheritsSeed\" must be true when present"));
+            errors.push(format!(
+                "{label}: \"inheritsSeed\" must be true when present"
+            ));
         }
 
         let unset = at(&spec, "unset");
@@ -1234,13 +1237,19 @@ fn validate_globals(
                     let has_choices = !at(&spec, "choices").is_undefined();
                     let has_enum = !enum_spec.is_undefined();
                     if !has_choices && !has_enum {
-                        errors.push(format!("{label}: \"displayOrder\" requires \"choices\" or \"enum\""));
+                        errors.push(format!(
+                            "{label}: \"displayOrder\" requires \"choices\" or \"enum\""
+                        ));
                     } else if items.iter().any(|entry| !non_empty_string(entry)) {
-                        errors.push(format!("{label}: \"displayOrder\" entries must be non-empty strings"));
+                        errors.push(format!(
+                            "{label}: \"displayOrder\" entries must be non-empty strings"
+                        ));
                     }
                 }
                 _ => {
-                    errors.push(format!("{label}: \"displayOrder\" must be a non-empty array of strings"));
+                    errors.push(format!(
+                        "{label}: \"displayOrder\" must be a non-empty array of strings"
+                    ));
                 }
             }
         }
@@ -1902,7 +1911,10 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
             _ => false,
         };
         if !valid {
-            errors.push("\"samplingRadius\" must be a non-negative finite number or expression object".into());
+            errors.push(
+                "\"samplingRadius\" must be a non-negative finite number or expression object"
+                    .into(),
+            );
         }
     }
 

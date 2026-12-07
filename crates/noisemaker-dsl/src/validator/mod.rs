@@ -612,9 +612,8 @@ pub fn validate_with_hooks(
     registry: &Registry,
     hooks: &ValidatorHooks,
 ) -> Result<Value, JsError> {
-    let is_legacy_1x = crate::shaders_pragma::is_legacy_1x_edition(
-        ast.get("shaders").get("value").as_str(),
-    );
+    let is_legacy_1x =
+        crate::shaders_pragma::is_legacy_1x_edition(ast.get("shaders").get("value").as_str());
     let ast = V::from_value(ast);
     let mut validator = Validator {
         registry,

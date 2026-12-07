@@ -46,16 +46,34 @@ fn migration_entries_and_draw_keys_match_reference() {
     // Renamed inputs resolve back to their original param name for seeded draws.
     assert_eq!(draw_key_param_name("mixer.coalesce", "blendTex"), "tex");
     assert_eq!(draw_key_param_name("mixer.blendMode", "blendTex"), "tex");
-    assert_eq!(draw_key_param_name("mixer.distortion", "displacementTex"), "tex");
+    assert_eq!(
+        draw_key_param_name("mixer.distortion", "displacementTex"),
+        "tex"
+    );
     assert_eq!(draw_key_param_name("mixer.focusBlur", "depthTex"), "tex");
     assert_eq!(draw_key_param_name("mixer.mashup", "baseTex"), "source");
-    assert_eq!(draw_key_param_name("mixer.mashup", "layer3Tex"), "layer3_tex");
-    assert_eq!(draw_key_param_name("render.pointsBillboardRender", "spriteTex"), "tex");
+    assert_eq!(
+        draw_key_param_name("mixer.mashup", "layer3Tex"),
+        "layer3_tex"
+    );
+    assert_eq!(
+        draw_key_param_name("render.pointsBillboardRender", "spriteTex"),
+        "tex"
+    );
     assert_eq!(draw_key_param_name("synth.navierStokes", "forceTex"), "tex");
     assert_eq!(draw_key_param_name("synth.remap", "zone7Tex"), "zone7_tex");
-    assert_eq!(draw_key_param_name("synth3d.cellularAutomata3d", "seedVol"), "source");
-    assert_eq!(draw_key_param_name("synth3d.cellularAutomata3d", "seedGeo"), "geoSource");
-    assert_eq!(draw_key_param_name("filter.lighting", "heightTex"), "heightMap");
+    assert_eq!(
+        draw_key_param_name("synth3d.cellularAutomata3d", "seedVol"),
+        "source"
+    );
+    assert_eq!(
+        draw_key_param_name("synth3d.cellularAutomata3d", "seedGeo"),
+        "geoSource"
+    );
+    assert_eq!(
+        draw_key_param_name("filter.lighting", "heightTex"),
+        "heightMap"
+    );
 
     let mashup_aliases = renamed_input_aliases_for("mixer.mashup");
     assert_eq!(mashup_aliases.len(), 9);
@@ -101,7 +119,10 @@ fn validator_resolves_param_aliases_with_2028_eol_and_canonical_precedence() {
         .get("chain")
         .as_array()
         .unwrap()[1];
-    assert_eq!(step.get("args").get("blendTex").get("name").as_str(), Some("o1"));
+    assert_eq!(
+        step.get("args").get("blendTex").get("name").as_str(),
+        Some("o1")
+    );
 
     // When both alias and canonical name are supplied, canonical name wins.
     let compiled_both = compile(

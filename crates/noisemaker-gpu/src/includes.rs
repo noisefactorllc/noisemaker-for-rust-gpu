@@ -62,7 +62,10 @@ pub fn normalize_include_path(value: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    if value.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f) {
+    if value
+        .chars()
+        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
         return None;
     }
     let unified = value.replace('\\', "/");
@@ -83,7 +86,9 @@ pub fn normalize_include_path(value: &str) -> Option<String> {
         }
         if segment.ends_with('.')
             || segment.ends_with(' ')
-            || segment.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            || segment
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
             || is_windows_device_name(segment)
         {
             return None;
@@ -421,7 +426,14 @@ pub fn expand_wgsl_includes(
     }
 
     let mut stack = vec![stage_path.to_string()];
-    let expanded = expand_inner(stage_path, source, &mut stack, false, &mut included, extra_files)?;
+    let expanded = expand_inner(
+        stage_path,
+        source,
+        &mut stack,
+        false,
+        &mut included,
+        extra_files,
+    )?;
     let mut reachable: Vec<String> = included.into_iter().collect();
     reachable.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok((expanded, reachable))
@@ -447,8 +459,8 @@ fn sha256_hex(data: &[u8]) -> String {
     buf[padded_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
 
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut w = [0u32; 64];
     for chunk in buf.chunks_exact(64) {

@@ -97,22 +97,67 @@ render(o0)
     assert_eq!(behave_steps.len(), 3);
 
     // First behavior inherits both o1 (heightTex) and o2 (diffuseTex).
-    assert_eq!(behave_steps[0].get("inputs").get("h").as_str(), Some("global_o1"));
-    assert_eq!(behave_steps[0].get("inputs").get("d").as_str(), Some("global_o2"));
-    assert_eq!(behave_steps[0].get("uniforms").get("fieldActive").as_f64(), Some(1.0));
-    assert_eq!(behave_steps[0].get("uniforms").get("diffuseActive").as_f64(), Some(1.0));
+    assert_eq!(
+        behave_steps[0].get("inputs").get("h").as_str(),
+        Some("global_o1")
+    );
+    assert_eq!(
+        behave_steps[0].get("inputs").get("d").as_str(),
+        Some("global_o2")
+    );
+    assert_eq!(
+        behave_steps[0].get("uniforms").get("fieldActive").as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        behave_steps[0]
+            .get("uniforms")
+            .get("diffuseActive")
+            .as_f64(),
+        Some(1.0)
+    );
 
     // Second behavior locally overrides heightTex -> o3 and diffuseTex -> none.
-    assert_eq!(behave_steps[1].get("inputs").get("h").as_str(), Some("global_o3"));
-    assert_eq!(behave_steps[1].get("inputs").get("d").as_str(), Some("none"));
-    assert_eq!(behave_steps[1].get("uniforms").get("fieldActive").as_f64(), Some(1.0));
-    assert_eq!(behave_steps[1].get("uniforms").get("diffuseActive").as_f64(), Some(0.0));
+    assert_eq!(
+        behave_steps[1].get("inputs").get("h").as_str(),
+        Some("global_o3")
+    );
+    assert_eq!(
+        behave_steps[1].get("inputs").get("d").as_str(),
+        Some("none")
+    );
+    assert_eq!(
+        behave_steps[1].get("uniforms").get("fieldActive").as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        behave_steps[1]
+            .get("uniforms")
+            .get("diffuseActive")
+            .as_f64(),
+        Some(0.0)
+    );
 
     // Third behavior still inherits emitter's o1 & o2 (second behavior's overrides did not leak).
-    assert_eq!(behave_steps[2].get("inputs").get("h").as_str(), Some("global_o1"));
-    assert_eq!(behave_steps[2].get("inputs").get("d").as_str(), Some("global_o2"));
-    assert_eq!(behave_steps[2].get("uniforms").get("fieldActive").as_f64(), Some(1.0));
-    assert_eq!(behave_steps[2].get("uniforms").get("diffuseActive").as_f64(), Some(1.0));
+    assert_eq!(
+        behave_steps[2].get("inputs").get("h").as_str(),
+        Some("global_o1")
+    );
+    assert_eq!(
+        behave_steps[2].get("inputs").get("d").as_str(),
+        Some("global_o2")
+    );
+    assert_eq!(
+        behave_steps[2].get("uniforms").get("fieldActive").as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        behave_steps[2]
+            .get("uniforms")
+            .get("diffuseActive")
+            .as_f64(),
+        Some(1.0)
+    );
 }
 
 #[test]
@@ -140,12 +185,30 @@ render(o0)
         })
         .collect();
     assert_eq!(behave_steps.len(), 3);
-    assert_eq!(behave_steps[0].get("inputs").get("h").as_str(), Some("global_o1"));
-    assert_eq!(behave_steps[0].get("uniforms").get("fieldActive").as_f64(), Some(1.0));
-    assert_eq!(behave_steps[1].get("inputs").get("h").as_str(), Some("none"));
-    assert_eq!(behave_steps[1].get("uniforms").get("fieldActive").as_f64(), Some(0.0));
-    assert_eq!(behave_steps[2].get("inputs").get("h").as_str(), Some("node_5_out"));
-    assert_eq!(behave_steps[2].get("uniforms").get("fieldActive").as_f64(), Some(1.0));
+    assert_eq!(
+        behave_steps[0].get("inputs").get("h").as_str(),
+        Some("global_o1")
+    );
+    assert_eq!(
+        behave_steps[0].get("uniforms").get("fieldActive").as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        behave_steps[1].get("inputs").get("h").as_str(),
+        Some("none")
+    );
+    assert_eq!(
+        behave_steps[1].get("uniforms").get("fieldActive").as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        behave_steps[2].get("inputs").get("h").as_str(),
+        Some("node_5_out")
+    );
+    assert_eq!(
+        behave_steps[2].get("uniforms").get("fieldActive").as_f64(),
+        Some(1.0)
+    );
 
     // Under `shaders 1`, automatic particle surface forwarding is disabled.
     let src_1x = "\
@@ -166,5 +229,8 @@ render(o0)
         })
         .unwrap();
     assert_eq!(behave_1x.get("inputs").get("h").as_str(), Some("none"));
-    assert_eq!(behave_1x.get("uniforms").get("fieldActive").as_f64(), Some(0.0));
+    assert_eq!(
+        behave_1x.get("uniforms").get("fieldActive").as_f64(),
+        Some(0.0)
+    );
 }

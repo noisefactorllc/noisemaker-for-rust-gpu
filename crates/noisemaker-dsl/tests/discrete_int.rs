@@ -26,7 +26,10 @@ fn int_registry() -> Registry {
     pass.insert("outputs", Value::Object(outputs));
     spec.insert("passes", Value::Array(vec![Value::Object(pass)]));
     let mut prog_shaders = Object::new();
-    prog_shaders.insert("wgsl", Value::from("@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"));
+    prog_shaders.insert(
+        "wgsl",
+        Value::from("@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"),
+    );
     let mut shaders = Object::new();
     shaders.insert("intop", Value::Object(prog_shaders));
     spec.insert("shaders", Value::Object(shaders));
@@ -111,24 +114,52 @@ fn validator_rounds_ints_clamps_and_emits_s016_on_overflow() {
 
     let compiled = compile("search user\nintop(count: 2.5).write(o0)\n", &reg).unwrap();
     assert_eq!(
-        compiled.get("plans").at(0).get("chain").at(0).get("args").get("count").as_f64(),
+        compiled
+            .get("plans")
+            .at(0)
+            .get("chain")
+            .at(0)
+            .get("args")
+            .get("count")
+            .as_f64(),
         Some(3.0)
     );
     assert!(compiled.get("diagnostics").as_array().unwrap().is_empty());
 
     let neg = compile("search user\nintop(count: -2.5).write(o0)\n", &reg).unwrap();
     assert_eq!(
-        neg.get("plans").at(0).get("chain").at(0).get("args").get("count").as_f64(),
+        neg.get("plans")
+            .at(0)
+            .get("chain")
+            .at(0)
+            .get("args")
+            .get("count")
+            .as_f64(),
         Some(-2.0)
     );
 
     let zero = compile("search user\nintop(count: -0.5).write(o0)\n", &reg).unwrap();
-    let z = zero.get("plans").at(0).get("chain").at(0).get("args").get("count").as_f64().unwrap();
+    let z = zero
+        .get("plans")
+        .at(0)
+        .get("chain")
+        .at(0)
+        .get("args")
+        .get("count")
+        .as_f64()
+        .unwrap();
     assert_eq!(z.to_bits(), 0.0_f64.to_bits());
 
     let clamped = compile("search user\nintop(count: 10.5).write(o0)\n", &reg).unwrap();
     assert_eq!(
-        clamped.get("plans").at(0).get("chain").at(0).get("args").get("count").as_f64(),
+        clamped
+            .get("plans")
+            .at(0)
+            .get("chain")
+            .at(0)
+            .get("args")
+            .get("count")
+            .as_f64(),
         Some(10.0)
     );
     let diags = clamped.get("diagnostics").as_array().unwrap();

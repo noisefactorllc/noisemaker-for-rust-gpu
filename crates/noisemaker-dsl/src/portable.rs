@@ -200,9 +200,7 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
         }
     }
     let tiling = member("tiling");
-    if !tiling.is_undefined()
-        && !matches!(tiling.as_str(), Some("exact" | "overlap" | "none"))
-    {
+    if !tiling.is_undefined() && !matches!(tiling.as_str(), Some("exact" | "overlap" | "none")) {
         return Err(fail("tiling must be 'exact', 'overlap', or 'none'"));
     }
     let loop_level = member("loopLevel");

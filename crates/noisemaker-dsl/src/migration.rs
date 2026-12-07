@@ -160,7 +160,9 @@ fn op_chain(op: &str, entries: &[MigrationEntry]) -> Vec<String> {
     let mut chain = vec![op.to_owned()];
     loop {
         let name = chain.last().expect("non-empty").clone();
-        let Some(entry) = only(entries, |e| renames_effect(e) && e.to == Some(name.as_str())) else {
+        let Some(entry) = only(entries, |e| {
+            renames_effect(e) && e.to == Some(name.as_str())
+        }) else {
             return chain;
         };
         let Some(from) = entry.from else {
@@ -181,9 +183,7 @@ pub fn draw_key_effect_name(op: &str) -> String {
 
 /// [`draw_key_effect_name`] with a custom entry slice.
 pub fn draw_key_effect_name_with(op: &str, entries: &[MigrationEntry]) -> String {
-    op_chain(op, entries)
-        .pop()
-        .unwrap_or_else(|| op.to_owned())
+    op_chain(op, entries).pop().unwrap_or_else(|| op.to_owned())
 }
 
 /// First name of an input through the rename entries of its op's chain: the

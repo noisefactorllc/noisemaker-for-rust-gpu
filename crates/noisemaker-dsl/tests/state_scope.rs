@@ -47,18 +47,37 @@ fn private_globals_never_share_by_name_match_on_2x_but_do_under_shaders_1() {
     // `global_ca_state` name without `cooperatingGroups` must be isolated.
     let compiled_2x = compile("search user\nca2d().ca3d().write(o0)\nrender(o0)\n", &reg).unwrap();
     let expanded_2x = expand(&compiled_2x, &reg, &ExpandOptions::default()).unwrap();
-    let p0_out = expanded_2x.passes[0].get("outputs").get("fragColor").as_str().unwrap();
-    let p2_out = expanded_2x.passes[2].get("outputs").get("fragColor").as_str().unwrap();
+    let p0_out = expanded_2x.passes[0]
+        .get("outputs")
+        .get("fragColor")
+        .as_str()
+        .unwrap();
+    let p2_out = expanded_2x.passes[2]
+        .get("outputs")
+        .get("fragColor")
+        .as_str()
+        .unwrap();
     assert_eq!(p0_out, "global_ca_state_chain_0");
     assert_eq!(p2_out, "global_ca_state_chain_0_node_1");
     assert_ne!(p0_out, p2_out);
 
     // Under `shaders 1`, legacy 1.x name-match sharing is preserved.
-    let compiled_1x =
-        compile("search user\nshaders 1\nca2d().ca3d().write(o0)\nrender(o0)\n", &reg).unwrap();
+    let compiled_1x = compile(
+        "search user\nshaders 1\nca2d().ca3d().write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
     let expanded_1x = expand(&compiled_1x, &reg, &ExpandOptions::default()).unwrap();
-    let p0_out_1x = expanded_1x.passes[0].get("outputs").get("fragColor").as_str().unwrap();
-    let p2_out_1x = expanded_1x.passes[2].get("outputs").get("fragColor").as_str().unwrap();
+    let p0_out_1x = expanded_1x.passes[0]
+        .get("outputs")
+        .get("fragColor")
+        .as_str()
+        .unwrap();
+    let p2_out_1x = expanded_1x.passes[2]
+        .get("outputs")
+        .get("fragColor")
+        .as_str()
+        .unwrap();
     assert_eq!(p0_out_1x, "global_ca_state_chain_0");
     assert_eq!(p2_out_1x, "global_ca_state_chain_0");
 }
@@ -131,7 +150,10 @@ fn cooperating_groups_share_state_and_key_by_owner_id() {
         Some(expected_key.as_str())
     );
     assert_eq!(
-        expanded.element_keys.get("sim").and_then(|v| v.get("key").as_str()),
+        expanded
+            .element_keys
+            .get("sim")
+            .and_then(|v| v.get("key").as_str()),
         Some(expected_key.as_str())
     );
 }
@@ -163,12 +185,23 @@ fn element_id_keys_private_state_and_replaces_when_op_changes() {
         );
     }
 
-    let c1 = compile("search user\nsimA(_id: \"pond\").write(o0)\nrender(o0)\n", &reg).unwrap();
+    let c1 = compile(
+        "search user\nsimA(_id: \"pond\").write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
     let e1 = expand(&c1, &reg, &ExpandOptions::default()).unwrap();
-    let c2 = compile("search user\nsimB(_id: \"pond\").write(o0)\nrender(o0)\n", &reg).unwrap();
+    let c2 = compile(
+        "search user\nsimB(_id: \"pond\").write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
     let e2 = expand(&c2, &reg, &ExpandOptions::default()).unwrap();
 
-    assert!(e1.texture_specs.contains_key("global_buf_id_pond@user.simA"));
+    assert!(
+        e1.texture_specs
+            .contains_key("global_buf_id_pond@user.simA")
+    );
     assert!(e1.texture_specs.contains_key("id_pond@user.simA_scratch"));
     assert_eq!(
         e1.texture_specs
@@ -179,8 +212,14 @@ fn element_id_keys_private_state_and_replaces_when_op_changes() {
             .as_str(),
         Some("grid_id_pond@user.simA")
     );
-    assert!(e2.texture_specs.contains_key("global_buf_id_pond@user.simB"));
-    assert!(!e2.texture_specs.contains_key("global_buf_id_pond@user.simA"));
+    assert!(
+        e2.texture_specs
+            .contains_key("global_buf_id_pond@user.simB")
+    );
+    assert!(
+        !e2.texture_specs
+            .contains_key("global_buf_id_pond@user.simA")
+    );
 }
 
 #[test]

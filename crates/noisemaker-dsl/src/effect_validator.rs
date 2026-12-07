@@ -28,8 +28,16 @@ const GLOBAL_TYPES: &[&str] = &[
 ];
 
 const UI_CONTROLS: &[&str] = &[
-    "slider", "checkbox", "dropdown", "color", "button", "vector3", "vec3",
+    "slider", "checkbox", "dropdown", "color", "button", "vector3", "vec3", "surface",
 ];
+
+const INPUT_TEXTURE_TYPES: &[&str] = &["surface", "volume", "geometry"];
+const UNSET_BEHAVIORS: &[&str] = &["chain", "black", "own", "named"];
+const LOOP_LEVELS: &[&str] = &["noise", "exact"];
+const TILING_MODES: &[&str] = &["exact", "overlap", "none"];
+const COOPERATING_GROUP_KEYS: &[&str] = &["group", "role", "resources"];
+const COOPERATING_GROUP_ROLES: &[&str] = &["owner", "writer", "modifier", "consumer", "host-filled"];
+const COOPERATING_RESOURCE_ROLES: &[&str] = &["read", "write", "rw"];
 
 const UI_KEYS: &[&str] = &[
     "label",
@@ -53,6 +61,7 @@ const GLOBAL_SPEC_KEYS: &[&str] = &[
     "define",
     "choices",
     "enum",
+    "displayOrder",
     "min",
     "max",
     "step",
@@ -62,6 +71,8 @@ const GLOBAL_SPEC_KEYS: &[&str] = &[
     "randChance",
     "randChoices",
     "colorModeUniform",
+    "inheritsSeed",
+    "unset",
     "ui",
 ];
 
@@ -149,11 +160,17 @@ const DIM_SPEC_KEYS: &[&str] = &[
 ];
 
 const TOP_LEVEL_KEYS: &[&str] = &[
+    "format",
+    "version",
+    "formatVersion",
     "name",
     "namespace",
     "func",
     "description",
+    "feature",
     "tags",
+    "loopLevel",
+    "starter",
     "globals",
     "passes",
     "textures",
@@ -169,8 +186,18 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "externalTexture",
     "externalMesh",
     "builtinMeshes",
+    "outputTex",
     "outputTex3d",
     "outputGeo",
+    "outputXyz",
+    "outputVel",
+    "outputRgba",
+    "cooperatingGroups",
+    "tiling",
+    "tilingReason",
+    "samplingRadius",
+    "includes",
+    "capabilities",
     "state",
     "uniforms",
     "onInit",
@@ -186,6 +213,7 @@ const PIPELINE_INPUTS: &[&str] = &[
     "inputXyz",
     "inputVel",
     "inputRgba",
+    "inputColor",
     "noise",
     "midiNoteGrid",
     "feedback",
@@ -200,6 +228,11 @@ const PIPELINE_OUTPUTS: &[&str] = &[
     "outputXyz",
     "outputVel",
     "outputRgba",
+    "inputTex3d",
+    "inputGeo",
+    "inputXyz",
+    "inputVel",
+    "inputRgba",
 ];
 
 /// `VALID_TAGS` (`runtime/tags.js`, `TAG_DEFINITIONS` key order).
@@ -1175,6 +1208,43 @@ fn validate_globals(
             }
         }
 
+        let inherits_seed = at(&spec, "inheritsSeed");
+        if !inherits_seed.is_undefined() && !matches!(inherits_seed, Value::Bool(true)) {
+            errors.push(format!("{label}: \"inheritsSeed\" must be true when present"));
+        }
+
+        let unset = at(&spec, "unset");
+        if !unset.is_undefined() {
+            if !includes(INPUT_TEXTURE_TYPES, &at(&spec, "type")) {
+                errors.push(format!(
+                    "{label}: \"unset\" is only valid on surface, volume, or geometry parameters"
+                ));
+            } else if !includes(UNSET_BEHAVIORS, &unset) {
+                errors.push(format!(
+                    "{label}: \"unset\" must be one of: {}",
+                    UNSET_BEHAVIORS.join(", ")
+                ));
+            }
+        }
+
+        let display_order = at(&spec, "displayOrder");
+        if !display_order.is_undefined() {
+            match &display_order {
+                Value::Array(items) if !items.is_empty() => {
+                    let has_choices = !at(&spec, "choices").is_undefined();
+                    let has_enum = !enum_spec.is_undefined();
+                    if !has_choices && !has_enum {
+                        errors.push(format!("{label}: \"displayOrder\" requires \"choices\" or \"enum\""));
+                    } else if items.iter().any(|entry| !non_empty_string(entry)) {
+                        errors.push(format!("{label}: \"displayOrder\" entries must be non-empty strings"));
+                    }
+                }
+                _ => {
+                    errors.push(format!("{label}: \"displayOrder\" must be a non-empty array of strings"));
+                }
+            }
+        }
+
         let ui = at(&spec, "ui");
         if !ui.is_undefined() {
             validate_ui(&ui, errors, &format!("{label}.ui"), context)?;
@@ -1762,10 +1832,125 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
             }
         }
     }
-    for field in ["outputTex3d", "outputGeo"] {
+    for field in [
+        "outputTex",
+        "outputTex3d",
+        "outputGeo",
+        "outputXyz",
+        "outputVel",
+        "outputRgba",
+    ] {
         let v = source.get(field);
         if !v.is_undefined() && !non_empty_string(&v) {
             errors.push(format!("\"{field}\" must be a non-empty string"));
+        }
+    }
+
+    let format = source.get("format");
+    if !format.is_undefined() && format.as_str() != Some(crate::portable::PORTABLE_FORMAT) {
+        errors.push(format!(
+            "Unsupported Portable format '{}'; expected '{}'",
+            to_string(&format)?,
+            crate::portable::PORTABLE_FORMAT
+        ));
+    }
+    for version_field in ["version", "formatVersion"] {
+        let v = source.get(version_field);
+        if !v.is_undefined() {
+            let ok = matches!(
+                v,
+                Value::Number(n)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && n >= 1.0
+                        && n <= crate::portable::PORTABLE_VERSION as f64
+            );
+            if !ok {
+                errors.push(format!(
+                    "Unsupported Portable \"{version_field}\" '{}'; maximum supported version is {}",
+                    to_string(&v)?,
+                    crate::portable::PORTABLE_VERSION
+                ));
+            }
+        }
+    }
+
+    let loop_level = source.get("loopLevel");
+    if !loop_level.is_undefined() && !includes(LOOP_LEVELS, &loop_level) {
+        errors.push(format!(
+            "\"loopLevel\" must be one of: {}",
+            LOOP_LEVELS.join(", ")
+        ));
+    }
+
+    let tiling = source.get("tiling");
+    if !tiling.is_undefined() && !includes(TILING_MODES, &tiling) {
+        errors.push(format!(
+            "\"tiling\" must be one of: {}",
+            TILING_MODES.join(", ")
+        ));
+    }
+    let tiling_reason = source.get("tilingReason");
+    if !tiling_reason.is_undefined() && !non_empty_string(&tiling_reason) {
+        errors.push("\"tilingReason\" must be a non-empty string".into());
+    }
+    let sampling_radius = source.get("samplingRadius");
+    if !sampling_radius.is_undefined() {
+        let valid = match &sampling_radius {
+            Value::Number(n) => n.is_finite() && *n >= 0.0,
+            Value::Object(_) => true,
+            _ => false,
+        };
+        if !valid {
+            errors.push("\"samplingRadius\" must be a non-negative finite number or expression object".into());
+        }
+    }
+
+    let cooperating_groups = source.get("cooperatingGroups");
+    if !cooperating_groups.is_undefined() {
+        match &cooperating_groups {
+            Value::Array(groups) if !groups.is_empty() => {
+                for (i, entry) in groups.iter().enumerate() {
+                    let label = format!("cooperatingGroups[{i}]");
+                    if !is_obj(entry) {
+                        errors.push(format!("{label}: must be an object"));
+                        continue;
+                    }
+                    for key in keys(entry) {
+                        if !COOPERATING_GROUP_KEYS.contains(&key.as_str()) {
+                            errors.push(format!("{label}: unknown field '{key}'"));
+                        }
+                    }
+                    if !non_empty_string(&at(entry, "group")) {
+                        errors.push(format!("{label}: \"group\" must be a non-empty string"));
+                    }
+                    if !includes(COOPERATING_GROUP_ROLES, &at(entry, "role")) {
+                        errors.push(format!(
+                            "{label}: \"role\" must be one of: {}",
+                            COOPERATING_GROUP_ROLES.join(", ")
+                        ));
+                    }
+                    let resources = at(entry, "resources");
+                    if !is_obj(&resources) || keys(&resources).is_empty() {
+                        errors.push(format!("{label}: \"resources\" must be a non-empty object"));
+                    } else {
+                        for (res_name, res_role) in entries(&resources) {
+                            if !res_name.starts_with("global_") {
+                                errors.push(format!(
+                                    "{label}: resource '{res_name}' must start with 'global_'"
+                                ));
+                            }
+                            if !includes(COOPERATING_RESOURCE_ROLES, &res_role) {
+                                errors.push(format!(
+                                    "{label}: resource '{res_name}' role must be one of: {}",
+                                    COOPERATING_RESOURCE_ROLES.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => errors.push("\"cooperatingGroups\" must be a non-empty array".into()),
         }
     }
 

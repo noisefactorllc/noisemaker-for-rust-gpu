@@ -90,6 +90,14 @@ pub const PORTABLE_PIPELINE_INPUTS: &[&str] = &[
 /// The namespace Portable effects are registered in.
 pub const PORTABLE_NAMESPACE: &str = "user";
 
+/// Portable package format marker.
+pub const PORTABLE_FORMAT: &str = "noisemaker-portable-effect";
+
+/// Maximum Portable package format version supported by this engine.
+pub const PORTABLE_VERSION: u32 = 2;
+
+const ALLOWED_PORTABLE_INCLUDES: &[&str] = &["shared/hash.glsl", "shared/hash.wgsl"];
+
 fn fail(message: impl AsRef<str>) -> JsError {
     JsError::error(format!("Portable effect: {}", message.as_ref()))
 }
@@ -167,6 +175,58 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
     if !namespace.is_undefined() && namespace.as_str() != Some(PORTABLE_NAMESPACE) {
         return Err(fail("namespace must be user"));
     }
+    let format = member("format");
+    if !format.is_undefined() && format.as_str() != Some(PORTABLE_FORMAT) {
+        return Err(fail(format!(
+            "unsupported Portable format (expected {PORTABLE_FORMAT})"
+        )));
+    }
+    for version_field in ["version", "formatVersion"] {
+        let ver = member(version_field);
+        if !ver.is_undefined() {
+            let valid = matches!(
+                ver,
+                Value::Number(n)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && n >= 1.0
+                        && n <= PORTABLE_VERSION as f64
+            );
+            if !valid {
+                return Err(fail(format!(
+                    "unsupported Portable {version_field} (supported: 1..={PORTABLE_VERSION})"
+                )));
+            }
+        }
+    }
+    let tiling = member("tiling");
+    if !tiling.is_undefined()
+        && !matches!(tiling.as_str(), Some("exact" | "overlap" | "none"))
+    {
+        return Err(fail("tiling must be 'exact', 'overlap', or 'none'"));
+    }
+    let loop_level = member("loopLevel");
+    if !loop_level.is_undefined() && !matches!(loop_level.as_str(), Some("noise" | "exact")) {
+        return Err(fail("loopLevel must be 'noise' or 'exact'"));
+    }
+    let includes = member("includes");
+    if !includes.is_undefined() {
+        let Value::Array(items) = includes else {
+            return Err(fail("includes must be an array of strings"));
+        };
+        let mut seen_includes = std::collections::HashSet::new();
+        for item in items {
+            let Some(path) = item.as_str() else {
+                return Err(fail("includes entries must be strings"));
+            };
+            if !ALLOWED_PORTABLE_INCLUDES.contains(&path) {
+                return Err(fail(format!("unknown shader include '{path}'")));
+            }
+            if !seen_includes.insert(path.to_owned()) {
+                return Err(fail(format!("duplicate shader include '{path}'")));
+            }
+        }
+    }
     if !starter.is_undefined() && !matches!(starter, Value::Bool(_)) {
         return Err(fail("starter must be boolean"));
     }
@@ -228,6 +288,18 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
         return Err(fail("globals must contain parameter objects"));
     }
     for (key, spec) in entries(&globals) {
+        let inherits_seed = get_opt(&spec, "inheritsSeed");
+        if !inherits_seed.is_undefined() && !matches!(inherits_seed, Value::Bool(true)) {
+            return Err(fail(format!("inheritsSeed for {key} must be true")));
+        }
+        let unset = get_opt(&spec, "unset");
+        if !unset.is_undefined()
+            && !matches!(unset.as_str(), Some("chain" | "black" | "own" | "named"))
+        {
+            return Err(fail(format!(
+                "unset for {key} must be 'chain', 'black', 'own', or 'named'"
+            )));
+        }
         let choices = get_opt(&spec, "choices");
         if choices.is_undefined() {
             continue;

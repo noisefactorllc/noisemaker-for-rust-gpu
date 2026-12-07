@@ -32,12 +32,18 @@ pub const EFFECT_CONFIG_FIELDS: &[&str] = &[
     "externalTexture",
     "externalMesh",
     "builtinMeshes",
+    "outputTex",
     "outputTex3d",
     "outputGeo",
+    "outputXyz",
+    "outputVel",
+    "outputRgba",
     "uniformLayout",
     "uniformLayouts",
     "paramAliases",
     "cooperatingGroups",
+    "includes",
+    "capabilities",
     "openCategories",
     "defaultProgram",
 ];
@@ -74,6 +80,20 @@ pub fn effect_instance(config: &Object) -> Object {
     if deprecated_by.is_truthy() {
         instance.insert("deprecatedBy", deprecated_by);
     }
+    for field in [
+        "tiling",
+        "tilingReason",
+        "samplingRadius",
+        "loopLevel",
+        "format",
+        "version",
+        "formatVersion",
+    ] {
+        let value = read(field);
+        if !value.is_undefined() {
+            instance.insert(field, value);
+        }
+    }
     for (hook, member) in EFFECT_CONFIG_HOOKS {
         let value = read(hook);
         if value.is_truthy() {
@@ -81,6 +101,12 @@ pub fn effect_instance(config: &Object) -> Object {
         }
     }
     instance
+}
+
+/// `isSeedParam(paramName, spec)`: returns `true` when the parameter is named
+/// `"seed"` or explicitly declares `inheritsSeed: true`.
+pub fn is_seed_param(param_name: &str, spec: &Value) -> bool {
+    param_name == "seed" || matches!(get_opt(spec, "inheritsSeed"), Value::Bool(true))
 }
 
 /// `getUniformCategory(spec)`: `spec?.ui?.category || DEFAULT_CATEGORY` (the

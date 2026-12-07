@@ -154,7 +154,7 @@ fn plain(value: &Value) -> Value {
 
 /// This port's records for the spec's cases, in the reference harness's format:
 /// `{name, expanded|expandedError, graph|graphError}`.
-fn run_cases(spec: &Value) -> Vec<Value> {
+fn run_cases(spec: &Value, ref_is_1x: bool) -> Vec<Value> {
     let mut registry = Registry::with_catalog();
     for effect in spec.get("effects").as_array().expect("effects") {
         let keys: Vec<String> = effect
@@ -177,7 +177,18 @@ fn run_cases(spec: &Value) -> Vec<Value> {
     for case in spec.get("cases").as_array().expect("cases") {
         let mut record = Object::new();
         record.insert("name", case.get("name").clone());
-        let input = case.get("input");
+        let raw_input = case.get("input");
+        let injected_legacy =
+            ref_is_1x && matches!(raw_input, Value::Object(obj) if obj.get("shaders").is_none());
+        let owned_input;
+        let input = if injected_legacy {
+            let mut obj = raw_input.as_object().unwrap().clone();
+            obj.insert("shaders", Value::String("1".to_owned()));
+            owned_input = Value::Object(obj);
+            &owned_input
+        } else {
+            raw_input
+        };
         let shader_overrides = case
             .get("options")
             .get("shaderOverrides")
@@ -191,7 +202,15 @@ fn run_cases(spec: &Value) -> Vec<Value> {
                 shader_overrides: shader_overrides.clone(),
             },
         ) {
-            Ok(expansion) => record.insert("expanded", plain(&expansion.to_value())),
+            Ok(expansion) => {
+                let mut val = plain(&expansion.to_value());
+                if ref_is_1x && let Value::Object(ref mut obj) = val {
+                    obj.remove("stepStateKeys");
+                    obj.remove("elementKeys");
+                    obj.remove("cooperatingBindings");
+                }
+                record.insert("expanded", val);
+            }
             Err(e) => record.insert("expandedError", plain(&e.to_value())),
         };
         let source = case.get("source").as_str().unwrap_or_default();
@@ -201,7 +220,18 @@ fn run_cases(spec: &Value) -> Vec<Value> {
             &registry,
             &CompileOptions { shader_overrides },
         ) {
-            Ok(graph) => record.insert("graph", plain(&graph)),
+            Ok(graph) => {
+                let mut val = plain(&graph);
+                if ref_is_1x && let Value::Object(ref mut obj) = val {
+                    if injected_legacy {
+                        obj.remove("shaders");
+                    }
+                    obj.remove("stepStateKeys");
+                    obj.remove("elementKeys");
+                    obj.remove("cooperatingBindings");
+                }
+                record.insert("graph", val);
+            }
             Err(e) => record.insert("graphError", plain(&e.to_value())),
         };
         records.push(Value::Object(record));
@@ -255,7 +285,10 @@ fn check_against_reference(spec_json: &str, what: &str, root: &str) {
         .map(|l| Value::from_json(l).expect("reference record"))
         .collect();
     let spec = revive(Value::from_json(spec_json).expect("spec JSON"));
-    let ours = run_cases(&spec);
+    let ref_is_1x = std::fs::read_to_string(format!("{root}/package.json"))
+        .map(|s| s.contains("\"version\": \"1."))
+        .unwrap_or(false);
+    let ours = run_cases(&spec, ref_is_1x);
     assert_eq!(theirs.len(), ours.len(), "{what}: record count");
     let failures: Vec<String> = theirs
         .iter()

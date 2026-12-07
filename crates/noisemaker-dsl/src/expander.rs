@@ -1647,7 +1647,8 @@ pub fn expand(
                 && !pipeline_uniforms
                     .get_or_undefined("volumeSize")
                     .is_undefined();
-            let owns_volume_size = declares_volume_size && !inherits_upstream_volume_size;
+            let owns_volume_size =
+                !legacy_1x && declares_volume_size && !inherits_upstream_volume_size;
             let mut step_volume_size_param = current_volume_size_param.clone();
             if owns_volume_size {
                 step_volume_size_param = if let Some(ref sk) = state_key {

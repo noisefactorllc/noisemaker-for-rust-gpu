@@ -1169,6 +1169,45 @@ impl StepStateTracker<'_> {
     }
 }
 
+/// `resolveSurfaceArg(arg)` of `expand`: resolve a surface argument to a
+/// virtual texture id, or `None` when unbound or `"none"`.
+fn resolve_surface_arg(
+    arg: &Value,
+    texture_map: &TextureMap,
+    current_input: &Value,
+) -> Option<Value> {
+    if arg.is_nullish() {
+        return None;
+    }
+    let kind = arg.get("kind");
+    let name = arg.get("name");
+    if is_str(kind, "temp") {
+        let key = format!("node_{}_out", js_string(arg.get("index")));
+        return texture_map.get(&key).cloned().filter(Value::is_truthy);
+    }
+    if is_str(kind, "pipeline") && (is_str(name, "inputTex") || is_str(name, "inputColor")) {
+        return Some(or(current_input, name).clone());
+    }
+    if ["output", "source", "vol", "geo", "xyz", "vel", "rgba"]
+        .iter()
+        .any(|k| is_str(kind, k))
+    {
+        return if is_str(name, "none") {
+            None
+        } else {
+            Some(Value::String(format!("global_{}", js_string(name))))
+        };
+    }
+    if let Value::String(s) = arg {
+        return if s == "none" {
+            None
+        } else {
+            Some(Value::String(resolve_global_surface_ref(s)))
+        };
+    }
+    None
+}
+
 /// The per-pass inputs of `expand` that stay fixed for one step.
 struct StepContext<'a> {
     plan: &'a Value,
@@ -1179,6 +1218,7 @@ struct StepContext<'a> {
     node_id: &'a str,
     std_enums: &'a Value,
     inline_bound_inputs: &'a HashMap<String, Value>,
+    inherited_particle_surfaces: &'a HashMap<String, Value>,
     inherits_upstream_volume_size: bool,
     step_color_mode_uniforms: &'a Object,
 }
@@ -1220,6 +1260,10 @@ pub fn expand(
         // The current particle pipeline scope (the node that created the particle textures).
         let mut current_particle_pipeline_id: Option<String> = None;
         let mut current_particle_owner: Option<ParticleOwner> = None;
+        let mut current_particle_height_tex: Option<Value> = None;
+        let mut current_particle_diffuse_tex: Option<Value> = None;
+        let mut current_particle_field_active: f64 = 0.0;
+        let mut current_particle_diffuse_active: f64 = 0.0;
         // Pipeline uniforms accumulate from upstream effects for downstream consumption.
         let mut pipeline_uniforms = Object::new();
         // `compilationResult.plans.indexOf(plan)`: plans are distinct objects.
@@ -1879,9 +1923,109 @@ pub fn expand(
                     texture_map_get(&texture_map, &format!("node_{}_out", js_string(from)));
             }
 
+            // Capture and reset forwarded particle-emitter surfaces (`heightTex` /
+            // `diffuseTex`) on each particle emitter (`creates_particle_textures`).
+            if creates_particle_textures {
+                current_particle_height_tex = None;
+                current_particle_diffuse_tex = None;
+                current_particle_field_active = 0.0;
+                current_particle_diffuse_active = 0.0;
+                pipeline_uniforms.remove("fieldActive");
+                pipeline_uniforms.remove("diffuseActive");
+                if !legacy_1x {
+                    let height_resolved = inline_bound_inputs.get("heightTex").cloned().or_else(|| {
+                        if step_args.is_truthy() && has_own(step_args, "heightTex") {
+                            resolve_surface_arg(
+                                step_args.get("heightTex"),
+                                &texture_map,
+                                &lanes.input,
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(h) = height_resolved {
+                        current_particle_height_tex = Some(h);
+                        current_particle_field_active = 1.0;
+                    }
+                    let diffuse_resolved =
+                        inline_bound_inputs.get("diffuseTex").cloned().or_else(|| {
+                            if step_args.is_truthy() && has_own(step_args, "diffuseTex") {
+                                resolve_surface_arg(
+                                    step_args.get("diffuseTex"),
+                                    &texture_map,
+                                    &lanes.input,
+                                )
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(d) = diffuse_resolved {
+                        current_particle_diffuse_tex = Some(d);
+                        current_particle_diffuse_active = 1.0;
+                    }
+                }
+            }
+
             // Uniforms controlled by a surface's colorModeUniform.
             let mut color_mode_controlled_uniforms: Vec<Value> = Vec::new();
             let mut step_color_mode_uniforms = Object::new();
+            let is_particle_forwarded_flag = |global_name: &str, uniform_name: &str| -> bool {
+                particle_pipeline_id.is_some()
+                    && ((global_name == "heightTex" && uniform_name == "fieldActive")
+                        || (global_name == "diffuseTex" && uniform_name == "diffuseActive"))
+            };
+            let is_explicit_surface_arg = |param_name: &str| -> bool {
+                if inline_bound_inputs.contains_key(param_name) {
+                    return true;
+                }
+                if !step_args.is_truthy() || !has_own(step_args, param_name) {
+                    return false;
+                }
+                let raw_kw = opt_member(step, "rawKwargs");
+                if raw_kw.is_truthy() && has_own(raw_kw, param_name) {
+                    return true;
+                }
+                let aliases = opt_member(effect_def, "paramAliases");
+                if raw_kw.is_truthy() && aliases.is_truthy() {
+                    for (alias, canonical) in js_entries(aliases) {
+                        if is_str(&canonical, param_name) && has_own(raw_kw, &alias) {
+                            return true;
+                        }
+                    }
+                }
+                let global_def = opt_member(globals, param_name);
+                let arg = step_args.get(param_name);
+                let def_val = opt_member(global_def, "default");
+                if is_str(def_val, "none") {
+                    return !(is_str(arg, "none") || is_str(arg.get("name"), "none"));
+                }
+                if is_str(def_val, "inputTex") || is_str(def_val, "inputColor") {
+                    let def_s = def_val.as_str().unwrap_or_default();
+                    return !(is_str(arg, def_s)
+                        || (is_str(arg.get("kind"), "pipeline") && is_str(arg.get("name"), def_s)));
+                }
+                true
+            };
+            let should_inherit_particle_surface = |param_name: &str| -> bool {
+                !legacy_1x
+                    && particle_pipeline_id.is_some()
+                    && !creates_particle_textures
+                    && matches!(param_name, "heightTex" | "diffuseTex")
+                    && is_str(opt_member(opt_member(globals, param_name), "type"), "surface")
+                    && !is_explicit_surface_arg(param_name)
+            };
+            let mut inherited_particle_surfaces: HashMap<String, Value> = HashMap::new();
+            if should_inherit_particle_surface("heightTex")
+                && let Some(ref tex) = current_particle_height_tex
+            {
+                inherited_particle_surfaces.insert("heightTex".to_owned(), tex.clone());
+            }
+            if should_inherit_particle_surface("diffuseTex")
+                && let Some(ref tex) = current_particle_diffuse_tex
+            {
+                inherited_particle_surfaces.insert("diffuseTex".to_owned(), tex.clone());
+            }
 
             // Process globals BEFORE the passes so downstream effects can use
             // uniforms like volumeSize set by upstream 3D generators; only set
@@ -1903,14 +2047,32 @@ pub fn expand(
                         pipeline_uniforms.insert(key, val);
                     }
 
-                    // Surface globals with colorModeUniform: colorMode from the default
-                    // when the surface param is not given (or 1 when inline-bound).
+                    // Surface globals with colorModeUniform: colorMode from the default,
+                    // inline binding, or forwarded particle-emitter flags.
                     let color_mode_uniform = member(&def, "colorModeUniform")?;
                     if is_str(member(&def, "type")?, "surface") && color_mode_uniform.is_truthy() {
+                        let cm_key = js_string(color_mode_uniform);
                         if inline_bound_inputs.contains_key(&global_name) {
-                            let cm_key = js_string(color_mode_uniform);
                             step_color_mode_uniforms.insert(cm_key.clone(), Value::Number(1.0));
-                            pipeline_uniforms.insert(cm_key, Value::Number(1.0));
+                            if !is_particle_forwarded_flag(&global_name, &cm_key) {
+                                pipeline_uniforms.insert(cm_key, Value::Number(1.0));
+                            }
+                            set_add(
+                                &mut color_mode_controlled_uniforms,
+                                color_mode_uniform.clone(),
+                            );
+                        } else if should_inherit_particle_surface(&global_name) {
+                            if global_name == "heightTex" && cm_key == "fieldActive" {
+                                step_color_mode_uniforms.insert(
+                                    "fieldActive",
+                                    Value::Number(current_particle_field_active),
+                                );
+                            } else if global_name == "diffuseTex" && cm_key == "diffuseActive" {
+                                step_color_mode_uniforms.insert(
+                                    "diffuseActive",
+                                    Value::Number(current_particle_diffuse_active),
+                                );
+                            }
                             set_add(
                                 &mut color_mode_controlled_uniforms,
                                 color_mode_uniform.clone(),
@@ -1919,9 +2081,10 @@ pub fn expand(
                             // 'none' means colorMode=0, anything else colorMode=1.
                             let is_none = is_str(member(&def, "default")?, "none");
                             let active = Value::Number(if is_none { 0.0 } else { 1.0 });
-                            let cm_key = js_string(color_mode_uniform);
                             step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
-                            pipeline_uniforms.insert(cm_key, active);
+                            if !is_particle_forwarded_flag(&global_name, &cm_key) {
+                                pipeline_uniforms.insert(cm_key, active);
+                            }
                         }
                     }
                 }
@@ -1930,6 +2093,17 @@ pub fn expand(
             // FIRST PASS: surface args set their colorModeUniform.
             if step_args.is_truthy() {
                 for (arg_name, arg) in js_entries(step_args) {
+                    if should_inherit_particle_surface(&arg_name) {
+                        let global_def = opt_member(globals, &arg_name);
+                        let color_mode_uniform = opt_member(global_def, "colorModeUniform");
+                        if color_mode_uniform.is_truthy() {
+                            set_add(
+                                &mut color_mode_controlled_uniforms,
+                                color_mode_uniform.clone(),
+                            );
+                        }
+                        continue;
+                    }
                     let is_surf_str = matches!(&arg, Value::String(_))
                         && is_str(opt_member(opt_member(globals, &arg_name), "type"), "surface");
                     if is_texture_arg(&arg) || is_surf_str {
@@ -1942,7 +2116,9 @@ pub fn expand(
                             let active = Value::Number(if is_none { 0.0 } else { 1.0 });
                             let cm_key = js_string(color_mode_uniform);
                             step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
-                            pipeline_uniforms.insert(cm_key, active);
+                            if !is_particle_forwarded_flag(&arg_name, &cm_key) {
+                                pipeline_uniforms.insert(cm_key, active);
+                            }
                             set_add(
                                 &mut color_mode_controlled_uniforms,
                                 color_mode_uniform.clone(),
@@ -2007,6 +2183,7 @@ pub fn expand(
                 node_id: &node_id,
                 std_enums: &std_enums,
                 inline_bound_inputs: &inline_bound_inputs,
+                inherited_particle_surfaces: &inherited_particle_surfaces,
                 inherits_upstream_volume_size,
                 step_color_mode_uniforms: &step_color_mode_uniforms,
             };
@@ -2829,6 +3006,9 @@ fn map_input(
     let tex_ref_key = js_string(tex_ref);
     if let Some(bound) = ctx.inline_bound_inputs.get(&tex_ref_key) {
         return Ok(Some(bound.clone()));
+    }
+    if let Some(inherited) = ctx.inherited_particle_surfaces.get(&tex_ref_key) {
+        return Ok(Some(inherited.clone()));
     }
     if step_args.is_truthy() && has_own(step_args, &tex_ref_key) {
         // A reference to an argument (e.g. blend(tex: ...)).

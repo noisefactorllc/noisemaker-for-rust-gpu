@@ -145,3 +145,63 @@ fn validator_rounds_ints_clamps_and_emits_s016_on_overflow() {
         );
     }
 }
+
+#[test]
+fn live_parameter_update_enforces_exact_discrete_int_contract() {
+    use noisemaker_dsl::program_state::host::convert_parameter_for_uniform;
+    use noisemaker_dsl::value::{Object, Value};
+
+    let mut spec_obj = Object::new();
+    spec_obj.insert("type", Value::from("int"));
+    spec_obj.insert("min", Value::Number(-5.0));
+    spec_obj.insert("max", Value::Number(10.0));
+    let spec = Value::Object(spec_obj);
+    let enums = Value::Object(Object::new());
+
+    // Rounds half toward +Infinity and canonicalizes -0.0 to +0.0.
+    let zero = convert_parameter_for_uniform(&Value::Number(-0.5), &spec, &enums).unwrap();
+    assert_eq!(zero.as_f64().unwrap().to_bits(), 0.0_f64.to_bits());
+
+    // Clamps to declared [min, max].
+    assert_eq!(
+        convert_parameter_for_uniform(&Value::Number(12.4), &spec, &enums)
+            .unwrap()
+            .as_f64(),
+        Some(10.0)
+    );
+    assert_eq!(
+        convert_parameter_for_uniform(&Value::Number(-9.0), &spec, &enums)
+            .unwrap()
+            .as_f64(),
+        Some(-5.0)
+    );
+
+    // Booleans convert to 0/1 and numeric strings parse and round.
+    assert_eq!(
+        convert_parameter_for_uniform(&Value::Bool(true), &spec, &enums)
+            .unwrap()
+            .as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(
+        convert_parameter_for_uniform(&Value::from("3.5"), &spec, &enums)
+            .unwrap()
+            .as_f64(),
+        Some(4.0)
+    );
+
+    // Refuses non-finite values, empty/invalid strings, and |x| >= 2^24 with RangeError.
+    for bad in [
+        Value::Number(16_777_215.5),
+        Value::Number(16_777_216.0),
+        Value::Number(-16_777_216.0),
+        Value::Number(f64::NAN),
+        Value::Number(f64::INFINITY),
+        Value::from(""),
+        Value::from("not-a-number"),
+    ] {
+        let err = convert_parameter_for_uniform(&bad, &spec, &enums).unwrap_err();
+        let err_val = err.to_value();
+        assert_eq!(err_val.get("name").as_str(), Some("RangeError"));
+    }
+}

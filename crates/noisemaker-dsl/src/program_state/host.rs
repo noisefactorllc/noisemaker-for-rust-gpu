@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::JsError;
-use crate::js::math_round;
+use crate::discrete_int::{DISCRETE_INT_LIMIT, coerce_discrete_int};
 use crate::unparser::jsv::{
     cannot_read, has_property, member, not_a_function, set_plain, strict_equals, to_property_key,
     to_string,
@@ -303,13 +303,41 @@ pub fn convert_parameter_for_uniform(
     match spec_type.as_str() {
         Some("boolean" | "button") => return Ok(Value::Bool(value.is_truthy())),
         Some("int") => {
-            if let Value::Bool(b) = value {
-                return Ok(Value::Number(if *b { 1.0 } else { 0.0 }));
-            }
-            return Ok(Value::Number(match value {
-                Value::Number(n) => math_round(*n),
-                other => parse_int_value(other, 10)?,
-            }));
+            let raw = match value {
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Value::Number(n) => *n,
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        f64::NAN
+                    } else {
+                        trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                    }
+                }
+                _ => f64::NAN,
+            };
+            let min_bound = match member(spec, "min") {
+                Value::Number(n) if n.is_finite() => Some(n),
+                _ => None,
+            };
+            let max_bound = match member(spec, "max") {
+                Value::Number(n) if n.is_finite() => Some(n),
+                _ => None,
+            };
+            let coerced = coerce_discrete_int(raw, min_bound, max_bound).map_err(|_| {
+                JsError::range_error(format!(
+                    "Integer parameter must be a finite number with |round(value)| < {} (got {})",
+                    DISCRETE_INT_LIMIT as i64,
+                    to_string(value).unwrap_or_else(|_| String::from("?"))
+                ))
+            })?;
+            return Ok(Value::Number(coerced.value));
         }
         Some("float") => {
             return Ok(match value {

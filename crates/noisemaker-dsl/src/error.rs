@@ -33,6 +33,13 @@ impl JsError {
         }
     }
 
+    pub fn range_error(message: impl Into<String>) -> Self {
+        JsError::Error {
+            name: "RangeError".into(),
+            message: message.into(),
+        }
+    }
+
     pub fn error(message: impl Into<String>) -> Self {
         JsError::Error {
             name: "Error".into(),

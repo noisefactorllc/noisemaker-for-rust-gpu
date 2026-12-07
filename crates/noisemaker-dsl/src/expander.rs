@@ -1971,7 +1971,8 @@ pub fn expand(
             let mut color_mode_controlled_uniforms: Vec<Value> = Vec::new();
             let mut step_color_mode_uniforms = Object::new();
             let is_particle_forwarded_flag = |global_name: &str, uniform_name: &str| -> bool {
-                particle_pipeline_id.is_some()
+                !legacy_1x
+                    && particle_pipeline_id.is_some()
                     && ((global_name == "heightTex" && uniform_name == "fieldActive")
                         || (global_name == "diffuseTex" && uniform_name == "diffuseActive"))
             };

@@ -14,16 +14,23 @@ on:
     workflows: ["Parity"]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-hex commit SHA on 2.x to release under series 2.0"
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: export-kit-${{ github.event.workflow_run.head_branch }}
+  group: export-kit-${{ github.event.workflow_run.head_branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   dispatch:
     if: >-
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
@@ -80,3 +87,96 @@ jobs:
             --ref main \
             -f kit=rust-gpu \
             -f sha="$SHA"
+
+  dispatch-2x:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/2.x'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Validate named 2.x SHA
+        env:
+          SHA: ${{ github.event.inputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::2.x export-kit dispatch requires a full 40-hex sha input, got '$SHA'"
+            exit 1
+          fi
+          tags=$(git ls-remote --tags "https://github.com/$REPO.git" 'refs/tags/kit-rust-gpu-v2.0.*')
+          if printf '%s\n' "$tags" | awk '$2 ~ /\^\{\}$/ { print $1 }' | grep -qx "$SHA"; then
+            echo "::error::$SHA already carries a 2.0 kit tag; refusing duplicate release."
+            exit 1
+          fi
+
+      - name: Checkout the verified 2.x SHA
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.event.inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the SHA on 2.x and series 2.0
+        env:
+          SHA: ${{ github.event.inputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/2.x:refs/remotes/origin/2.x
+          git merge-base --is-ancestor "$SHA^{commit}" refs/remotes/origin/2.x
+          series=$(node -e "console.log(JSON.parse(require('fs').readFileSync('export-kit/kit.config.json', 'utf8')).series)")
+          if [ "$series" != "2.0" ]; then
+            echo "::error::export-kit/kit.config.json declares series '$series', expected '2.0'"
+            exit 1
+          fi
+
+      - name: Require a passed Parity run on 2.x for the named SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.inputs.sha }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/parity.yml/runs?head_sha=$SHA&per_page=50" \
+            --jq '[.workflow_runs[] | select(.head_branch == "2.x" and .event == "workflow_dispatch") | {status, conclusion}]')
+          if [ "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$runs")" -eq 0 ]; then
+            echo "::error::No passed workflow_dispatch Parity run on 2.x for $SHA. Release 2.x kits only after Parity passes on that commit."
+            exit 1
+          fi
+
+      - name: Check the release dispatch configuration
+        env:
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          EXPORT_KIT_RELEASE_WORKFLOW: ${{ secrets.EXPORT_KIT_RELEASE_WORKFLOW }}
+        run: |
+          missing=""
+          [ -n "$RELEASE_REPOSITORY" ] || missing="$missing RELEASE_REPOSITORY"
+          [ -n "$EXPORT_KIT_RELEASE_WORKFLOW" ] || missing="$missing EXPORT_KIT_RELEASE_WORKFLOW"
+          if [ -n "$missing" ]; then
+            echo "::error::The release dispatch is not configured. Empty or unset secret(s):$missing"
+            exit 1
+          fi
+
+      - name: Mint release-dispatch token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: Iv23liy6T6BW0BXuZRzx
+          private-key: ${{ secrets.EHSRE_APP_PRIVATE_KEY }}
+          owner: noisefactorllc
+          repositories: ${{ secrets.RELEASE_REPOSITORY }}
+
+      - name: Dispatch the 2.x export-kit release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SHA: ${{ github.event.inputs.sha }}
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          EXPORT_KIT_RELEASE_WORKFLOW: ${{ secrets.EXPORT_KIT_RELEASE_WORKFLOW }}
+        run: |
+          gh workflow run "$EXPORT_KIT_RELEASE_WORKFLOW" \
+            --repo "$GITHUB_REPOSITORY_OWNER/$RELEASE_REPOSITORY" \
+            --ref main \
+            -f kit=rust-gpu \
+            -f sha="$SHA" \
+            -f series=2.0

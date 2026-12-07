@@ -166,14 +166,36 @@ for (const [name, names] of Object.entries(DISPATCHED_TEST_JOBS)) {
 }
 
 for (const name of RELEASE_WORKFLOWS) {
-  test(`every release, notice or dispatch job of ${name} runs only for main`, () => {
+  test(`every release, notice or dispatch job of ${name} runs only for main or manual 2.x dispatch`, () => {
     const found = jobs(name)
     assert.ok(Object.keys(found).length > 0, `${name} has no jobs`)
+    const wfTriggers = triggers(name)
+    assert.ok(!('push' in wfTriggers), `${name} must never dispatch on push`)
+    assert.ok(!('schedule' in wfTriggers), `${name} must never dispatch on schedule`)
+    if ('workflow_run' in wfTriggers) {
+      assert.deepEqual(wfTriggers.workflow_run, ['main'], `${name} workflow_run must remain restricted to main`)
+    }
+    const text = readFileSync(join(WORKFLOWS, name), 'utf8')
     for (const [job, condition] of Object.entries(found)) {
-      assert.ok(runsOnlyForMain(name, condition), `${name} job ${job} can run outside main`)
+      if (name === 'export-kit.yml' && job === 'dispatch-2x') {
+        assert.ok(!condition.includes('||'))
+        assert.equal(condition, "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/2.x'")
+        assert.match(text, /workflows\/parity\.yml\/runs\?head_sha=/)
+        assert.match(text, /-f series=2\.0/)
+      } else {
+        assert.ok(runsOnlyForMain(name, condition), `${name} job ${job} can run outside main`)
+      }
     }
   })
 }
+
+test('export-kit config declares series 2.0 on 2.x', () => {
+  const root = resolve(fileURLToPath(import.meta.url), '..', '..')
+  const config = JSON.parse(readFileSync(join(root, 'export-kit', 'kit.config.json'), 'utf8'))
+  assert.equal(config.id, 'rust-gpu')
+  assert.equal(config.series, '2.0')
+  assert.equal(config.engineSource, 'kit')
+})
 
 test('the contract reader finds every workflow trigger and job', () => {
   for (const name of [...TEST_WORKFLOWS, ...Object.keys(DISPATCHED_TEST_JOBS), ...RELEASE_WORKFLOWS]) {
@@ -181,6 +203,7 @@ test('the contract reader finds every workflow trigger and job', () => {
     assert.ok(Object.keys(jobs(name)).length > 0, `no jobs read from ${name}`)
   }
   assert.ok('dispatch' in jobs('export-kit.yml'))
+  assert.ok('dispatch-2x' in jobs('export-kit.yml'))
   assert.ok('push' in triggers('tests.yml'))
   assert.ok('sweep' in jobs('parity.yml'))
   assert.ok('schedule' in triggers('parity.yml'))

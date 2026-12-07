@@ -371,8 +371,12 @@ fn overlays_trace_on_workers_and_regenerate_on_change() {
     {
         let p = host.renderer_mut().pipeline().unwrap();
         assert!(
-            p.has_pending_async_regens(),
-            "the step values schedule a regen"
+            p.has_running_async_effects(),
+            "initial compile starts the overlay worker with the compiled DSL params"
+        );
+        assert!(
+            !p.has_pending_async_regens(),
+            "matching step values do not schedule a redundant regen"
         );
     }
     host.settle().unwrap();

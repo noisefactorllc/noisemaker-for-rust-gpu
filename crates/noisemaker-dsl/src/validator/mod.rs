@@ -3741,6 +3741,14 @@ impl<'r> Validator<'r> {
             ("vars", vars),
             ("searchNamespaces", search_namespaces),
         ]);
+        // Preserve optional `shaders` edition pragma from the AST.
+        let shaders_node = ast.get("shaders")?;
+        if shaders_node.truthy() {
+            let shaders_val = shaders_node.get("value")?;
+            if shaders_val.truthy() {
+                result.set("shaders", shaders_val)?;
+            }
+        }
         // Preserve trailing comments from the program.
         let trailing = ast.get("trailingComments")?;
         if trailing.truthy() {

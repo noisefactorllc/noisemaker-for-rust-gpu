@@ -2170,7 +2170,9 @@ pub fn unparse(
         Value::Array(Vec::new())
     });
 
-    // Add search directive if present (with two line breaks after)
+    // Add search directive (and optional shaders pragma) if present
+    let shaders_val = get(compiled, "shaders")?;
+    let has_shaders = !shaders_val.is_undefined() && !shaders_val.is_null();
     if greater_than_zero(&member(&search_namespaces, "length"))?
         && !options.omit_search_directive.is_truthy()
     {
@@ -2178,7 +2180,19 @@ pub fn unparse(
             "search {}",
             array_join(&search_namespaces, ", ", "searchNamespaces")?
         ));
-        lines.push(String::new()); // First blank line after search
+        if has_shaders {
+            lines.push(format!(
+                "shaders {}",
+                shaders_val.as_str().unwrap_or_default()
+            ));
+        }
+        lines.push(String::new()); // First blank line after header directives
+    } else if has_shaders {
+        lines.push(format!(
+            "shaders {}",
+            shaders_val.as_str().unwrap_or_default()
+        ));
+        lines.push(String::new());
     }
 
     // Keep statement order: each let is written before the first remaining

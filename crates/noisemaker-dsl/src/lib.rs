@@ -39,6 +39,7 @@ pub mod portable;
 pub mod program_state;
 pub mod registry;
 pub mod resources;
+pub mod shaders_pragma;
 pub mod strings;
 pub mod tagged;
 pub mod tags;

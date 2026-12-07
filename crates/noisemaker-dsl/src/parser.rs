@@ -44,6 +44,7 @@ use crate::lexer::{
     coordinate_value,
 };
 use crate::registry::Registry;
+use crate::shaders_pragma::is_valid_shaders_pragma;
 use crate::value::{Object, Value};
 
 /// The options of `parse(tokens, options)`.
@@ -122,6 +123,8 @@ pub fn parse_with_options(
         strict_subchain_arguments: options.subchain_arguments.as_deref() == Some("strict"),
         // Track the search order for the program (set by search directive - REQUIRED)
         program_search_order: None,
+        // Optional `shaders` edition pragma (1.x version pin)
+        program_shaders: None,
         // Program namespace starts empty - must be set by search directive
         program_namespace_imports: Vec::new(),
         program_namespace_default: Value::Null,
@@ -375,6 +378,7 @@ struct Parser<'a> {
     current: usize,
     strict_subchain_arguments: bool,
     program_search_order: Option<Vec<String>>,
+    program_shaders: Option<Value>,
     program_namespace_imports: Vec<Value>,
     program_namespace_default: Value,
     registry: &'a Registry,
@@ -940,6 +944,110 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `isShadersDirectiveStart()`: `shaders` begins the shaders pragma only
+    /// where a statement could not begin (not followed by `(` or `.`).
+    fn is_shaders_directive_start(&self) -> bool {
+        let Ok(t) = self.peek() else {
+            return false;
+        };
+        if t.kind != TokenType::Ident || t.lexeme != "shaders" {
+            return false;
+        }
+        let next = self.type_at(self.current + 1);
+        next != Some(TokenType::LParen) && next != Some(TokenType::Dot)
+    }
+
+    /// `parseShadersDirective()`: `shaders 1`, `shaders 1.0`, or `shaders 1.0.353`.
+    /// Preserves the exact authored precision string and enforces zero-gap
+    /// same-line adjacency because `.353` lexes as a separate NUMBER token.
+    fn parse_shaders_directive(&mut self, has_statements: bool) -> PResult<()> {
+        let t = self.advance(); // consume 'shaders'
+        if self.program_shaders.is_some() {
+            return Err(self.error_at(
+                "P014",
+                "Only one shaders directive is allowed per program",
+                t,
+            ));
+        }
+        if has_statements {
+            return Err(self.error_at(
+                "P014",
+                "'shaders' directive must appear before other statements",
+                t,
+            ));
+        }
+        if self.program_search_order.is_none() {
+            return Err(self.error_at(
+                "P014",
+                "'shaders' directive must follow the search directive",
+                t,
+            ));
+        }
+        let first = self.peek()?;
+        if first.kind != TokenType::Number || first.line != t.line {
+            return Err(self.error_at(
+                "P014",
+                "The shaders version must be a 1.x version (1, 1.0, or 1.0.353)",
+                first,
+            ));
+        }
+        let mut prev = self.advance();
+        let mut version = prev.lexeme.clone();
+        loop {
+            let next = self.peek()?;
+            let adjacent = match (prev.line, next.line, prev.col, next.col) {
+                (Some(pl), Some(nl), Some(pc), Some(nc)) => {
+                    nl == pl && (nc - (pc + prev.lexeme.len() as f64)).abs() < 1e-9
+                }
+                _ => false,
+            };
+            if next.kind == TokenType::Number && next.lexeme.starts_with('.') && adjacent {
+                prev = self.advance();
+                version.push_str(&prev.lexeme);
+            } else {
+                break;
+            }
+        }
+        let trailing = self.peek()?;
+        if trailing.line == t.line
+            && trailing.kind != TokenType::Eof
+            && trailing.kind != TokenType::Semicolon
+            && trailing.kind != TokenType::Comment
+        {
+            return Err(self.parser_error(
+                "P014",
+                format!(
+                    "Unexpected token '{}' in shaders directive at line {} col {}",
+                    trailing.lexeme,
+                    coordinate_string(trailing.line),
+                    coordinate_string(trailing.col),
+                ),
+                Some(ErrorSite::of(trailing)),
+                None,
+            ));
+        }
+        if !is_valid_shaders_pragma(&version) {
+            return Err(self.parser_error(
+                "P014",
+                format!(
+                    "The shaders version '{version}' must be a 1.x version (1, 1.0, or 1.0.353) at line {} col {}",
+                    coordinate_string(first.line),
+                    coordinate_string(first.col),
+                ),
+                Some(ErrorSite::of(first)),
+                None,
+            ));
+        }
+        self.program_shaders = Some(node(vec![
+            ("value", version.into()),
+            ("loc", loc_value(t.line, t.col)),
+        ]));
+        while self.peek()?.kind == TokenType::Semicolon {
+            self.advance();
+        }
+        Ok(())
+    }
+
     /// `parseSearchDirective()`: `search ns1, ns2, ns3`.
     fn parse_search_directive(&mut self) -> PResult<()> {
         if self.program_search_order.is_some() {
@@ -1037,6 +1145,11 @@ impl<'a> Parser<'a> {
                 self.parse_search_directive()?;
                 continue;
             }
+            if self.is_shaders_directive_start() {
+                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+                self.parse_shaders_directive(has_statements)?;
+                continue;
+            }
             if self.peek()?.kind == TokenType::Render {
                 self.consume_render(&mut render)?;
                 // Attach leading comments to render if present
@@ -1068,6 +1181,10 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
+        if self.is_shaders_directive_start() {
+            let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+            self.parse_shaders_directive(has_statements)?;
+        }
         let eof = self.expect(TokenType::Eof, "Expected end of input")?;
         let Some(program_search_order) = self
             .program_search_order
@@ -1087,6 +1204,9 @@ impl<'a> Parser<'a> {
             ("plans", Value::Array(plans)),
             ("render", render),
         ]);
+        if let Some(shaders) = self.program_shaders.clone() {
+            program.insert("shaders", shaders);
+        }
         if !vars.is_empty() {
             program.insert("vars", Value::Array(vars));
         }

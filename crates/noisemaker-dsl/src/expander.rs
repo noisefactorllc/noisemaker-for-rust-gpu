@@ -1641,9 +1641,9 @@ pub fn expand(
             let globals = member(effect_def, "globals")?;
             let declares_volume_size = globals.is_truthy() && globals.get("volumeSize").is_truthy();
             let is_inline_starter = opt_member(step, "inlineStarter").is_truthy();
-            let inherits_upstream_volume_size = declares_volume_size
+            let inherits_upstream_volume_size = (legacy_1x || declares_volume_size)
                 && lanes.input3d.is_truthy()
-                && !is_inline_starter
+                && (legacy_1x || !is_inline_starter)
                 && !pipeline_uniforms
                     .get_or_undefined("volumeSize")
                     .is_undefined();
@@ -2084,7 +2084,9 @@ pub fn expand(
                             // 'none' means colorMode=0, anything else colorMode=1.
                             let is_none = is_str(member(&def, "default")?, "none");
                             let active = Value::Number(if is_none { 0.0 } else { 1.0 });
-                            step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            if !legacy_1x {
+                                step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            }
                             if !is_particle_forwarded_flag(&global_name, &cm_key) {
                                 pipeline_uniforms.insert(cm_key, active);
                             }
@@ -2121,7 +2123,9 @@ pub fn expand(
                                 && (is_str(&arg, "none") || is_str(arg.get("name"), "none"));
                             let active = Value::Number(if is_none { 0.0 } else { 1.0 });
                             let cm_key = js_string(color_mode_uniform);
-                            step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            if !legacy_1x {
+                                step_color_mode_uniforms.insert(cm_key.clone(), active.clone());
+                            }
                             if !is_particle_forwarded_flag(&arg_name, &cm_key) {
                                 pipeline_uniforms.insert(cm_key, active);
                             }

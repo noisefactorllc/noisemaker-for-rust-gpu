@@ -1161,9 +1161,19 @@ fn async_overlay_uploads_coalesce_to_the_latest_image_per_texture() {
 /// (`test_webgl2_resource_lifecycle.js`).
 #[test]
 fn a_swap_refused_mid_rebuild_restores_the_accepted_records() {
-    let constant_wgsl = |r: f64, g: f64, b: f64| {
+    // Declare explicit @binding inputs so the 1.x WebGPU binding path uses the
+    // reflected layout rather than createLegacyBindGroup (which intentionally
+    // rejects resource-free WGSL shaders on 1.x; see
+    // `shaders_without_bindings_take_the_legacy_bind_group`) and actually
+    // samples the restored `global_gA` and `texA` textures during render.
+    let sample_wgsl = |r: f64, g: f64, b: f64| {
         format!(
-            "@fragment fn main() -> @location(0) vec4<f32> {{ return vec4<f32>({r}, {g}, {b}, 1.0); }}"
+            "@group(0) @binding(0) var src: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+                 let s = textureSample(src, samp, pos.xy / 8.0);\n\
+                 return vec4<f32>(s.rgb * 0.5 + vec3<f32>({r}, {g}, {b}) * 0.5, 1.0);\n\
+             }}"
         )
     };
     let spec = |w: u32| format!(r#"{{"width":{w},"height":8,"format":"rgba8unorm"}}"#);
@@ -1174,8 +1184,8 @@ fn a_swap_refused_mid_rebuild_restores_the_accepted_records() {
         ]"#,
         &format!(
             r#"{{"prog_a":{{"wgsl":{}}},"prog_b":{{"wgsl":{}}}}}"#,
-            wgsl(&constant_wgsl(1.0, 0.0, 0.0)),
-            wgsl(&constant_wgsl(0.0, 0.0, 1.0)),
+            wgsl(&sample_wgsl(1.0, 0.0, 0.0)),
+            wgsl(&sample_wgsl(0.0, 0.0, 1.0)),
         ),
         &format!(r#"{{"texA":{tex},"global_gA":{tex}}}"#, tex = spec(8)),
     );
@@ -1191,8 +1201,8 @@ fn a_swap_refused_mid_rebuild_restores_the_accepted_records() {
         &format!(
             r#"{{"prog_c":{{"wgsl":{}}},"prog_b":{{"wgsl":{}}},"prog_a":{{"wgsl":{}}}}}"#,
             wgsl("this is invalid WGSL"),
-            wgsl(&constant_wgsl(0.0, 0.0, 1.0)),
-            wgsl(&constant_wgsl(1.0, 0.0, 0.0)),
+            wgsl(&sample_wgsl(0.0, 0.0, 1.0)),
+            wgsl(&sample_wgsl(1.0, 0.0, 0.0)),
         ),
         &format!(
             r#"{{"texB":{small},"global_gB":{small},"global_gA":{large}}}"#,

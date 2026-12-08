@@ -9,15 +9,8 @@ use crate::value::{Object, Value};
 
 pub const TILING_MODES: &[&str] = &["exact", "overlap", "none"];
 pub const RADIUS_PX_KEYS: &[&str] = &["px", "renderScale"];
-pub const RADIUS_PARAM_KEYS: &[&str] = &[
-    "param",
-    "scale",
-    "add",
-    "min",
-    "max",
-    "abs",
-    "renderScale",
-];
+pub const RADIUS_PARAM_KEYS: &[&str] =
+    &["param", "scale", "add", "min", "max", "abs", "renderScale"];
 pub const RADIUS_COMBINE_KEYS: &[&str] = &["max", "sum", "prod"];
 
 fn is_finite_number(v: &Value) -> bool {
@@ -49,9 +42,7 @@ pub fn validate_sampling_radius(
     }
     if let Value::Number(n) = spec {
         if !n.is_finite() || *n < 0.0 {
-            diagnostics.push(format!(
-                "{base_path} must be a non-negative finite number"
-            ));
+            diagnostics.push(format!("{base_path} must be a non-negative finite number"));
         }
         return diagnostics;
     }
@@ -75,7 +66,8 @@ pub fn validate_sampling_radius(
     } else {
         None
     };
-    let form_count = usize::from(has_px) + usize::from(has_param) + usize::from(combine_key.is_some());
+    let form_count =
+        usize::from(has_px) + usize::from(has_param) + usize::from(combine_key.is_some());
     if form_count != 1 {
         diagnostics.push(format!(
             "{base_path} must specify exactly one of px, param, max, sum, or prod"
@@ -93,7 +85,9 @@ pub fn validate_sampling_radius(
         }
         match map.get("px") {
             Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 => {}
-            _ => diagnostics.push(format!("{base_path}.px must be a non-negative finite number")),
+            _ => diagnostics.push(format!(
+                "{base_path}.px must be a non-negative finite number"
+            )),
         }
         if let Some(rs) = map.get("renderScale") {
             if !rs.is_undefined() && !matches!(rs, Value::Bool(_)) {
@@ -152,9 +146,7 @@ pub fn validate_sampling_radius(
         }
         if let (Some(mn), Some(mx)) = (min_val, max_val) {
             if mn > mx {
-                diagnostics.push(format!(
-                    "{base_path}.min ({mn}) must not exceed max ({mx})"
-                ));
+                diagnostics.push(format!("{base_path}.min ({mn}) must not exceed max ({mx})"));
             }
         }
         for bool_key in ["abs", "renderScale"] {
@@ -275,7 +267,10 @@ fn viewport_covers_outputs(pass: &Object, textures: &Object) -> bool {
     let outputs_map = pass
         .get("outputs")
         .filter(|v| matches!(v, Value::Object(_)))
-        .or_else(|| pass.get("storageTextures").filter(|v| matches!(v, Value::Object(_))));
+        .or_else(|| {
+            pass.get("storageTextures")
+                .filter(|v| matches!(v, Value::Object(_)))
+        });
     let Some(Value::Object(outs)) = outputs_map else {
         return false;
     };
@@ -425,7 +420,8 @@ pub fn infer_effect_tiling_restrictions(def: &Value) -> Vec<String> {
         }
         let has_viewport = pass.get("viewport").is_some_and(is_truthy);
         let has_clear = pass.get("clear").is_some_and(is_truthy);
-        let partial_viewport = has_viewport && !has_clear && !viewport_covers_outputs(pass, &all_textures);
+        let partial_viewport =
+            has_viewport && !has_clear && !viewport_covers_outputs(pass, &all_textures);
         let partial = draw_mode.is_some_and(|dm| !dm.is_empty() && dm != "quad")
             || pass.get("blend").is_some_and(is_truthy)
             || partial_viewport;
@@ -455,7 +451,10 @@ pub fn infer_effect_tiling_restrictions(def: &Value) -> Vec<String> {
     if !scatter_draw_modes.is_empty() {
         reasons.push(format!(
             "uses full-frame geometry draw mode ({})",
-            scatter_draw_modes.into_iter().collect::<Vec<_>>().join(", ")
+            scatter_draw_modes
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 
@@ -541,22 +540,20 @@ pub fn validate_tiling_declaration(def: &Value) -> Vec<String> {
                 diagnostics.push("tilingReason is only allowed when tiling is \"none\"".into());
             }
             match sampling_radius {
-                None => diagnostics
-                    .push("samplingRadius is required when tiling is \"overlap\"".into()),
-                Some(sr) => diagnostics.extend(validate_sampling_radius(
-                    sr,
-                    globals,
-                    "samplingRadius",
-                    0,
-                )),
+                None => {
+                    diagnostics.push("samplingRadius is required when tiling is \"overlap\"".into())
+                }
+                Some(sr) => {
+                    diagnostics.extend(validate_sampling_radius(sr, globals, "samplingRadius", 0))
+                }
             }
         }
         "none" => {
-            let valid_reason = matches!(tiling_reason, Some(Value::String(s)) if !s.trim().is_empty());
+            let valid_reason =
+                matches!(tiling_reason, Some(Value::String(s)) if !s.trim().is_empty());
             if !valid_reason {
-                diagnostics.push(
-                    "tilingReason must be a non-empty string when tiling is \"none\"".into(),
-                );
+                diagnostics
+                    .push("tilingReason must be a non-empty string when tiling is \"none\"".into());
             }
             if sampling_radius.is_some() {
                 diagnostics.push("samplingRadius must be omitted when tiling is \"none\"".into());

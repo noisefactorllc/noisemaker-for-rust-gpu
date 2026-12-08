@@ -199,7 +199,10 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
             }
         }
     }
-    if let Some(first_err) = crate::tiling_spec::validate_tiling_declaration(definition).into_iter().next() {
+    if let Some(first_err) = crate::tiling_spec::validate_tiling_declaration(definition)
+        .into_iter()
+        .next()
+    {
         return Err(fail(first_err));
     }
     let loop_level = member("loopLevel");

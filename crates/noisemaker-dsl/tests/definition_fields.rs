@@ -144,31 +144,91 @@ fn authoritative_sampling_radius_and_tiling_contradictions() {
     };
 
     let bad_cases = [
-        ("tilingReasonNoTiling", r#""tilingReason": "x", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("radiusNoTiling", r#""samplingRadius": 2, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactNonZeroRadius", r#""tiling": "exact", "samplingRadius": 1, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactWithReason", r#""tiling": "exact", "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("overlapWithReason", r#""tiling": "overlap", "samplingRadius": 2, "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("overlapMissingRadius", r#""tiling": "overlap", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("noneMissingReason", r#""tiling": "none", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("noneWithRadius", r#""tiling": "none", "tilingReason": "ok", "samplingRadius": 0, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("mixedRadiusForm", r#""tiling": "overlap", "samplingRadius": {"px": 2, "param": "r"}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("unknownPxKey", r#""tiling": "overlap", "samplingRadius": {"px": 2, "extra": 1}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("unknownParam", r#""tiling": "overlap", "samplingRadius": {"param": "missing"}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("minGtMax", r#""tiling": "overlap", "samplingRadius": {"param": "r", "min": 10, "max": 5}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("combineExtraKey", r#""tiling": "overlap", "samplingRadius": {"max": [{"px": 1}], "scale": 2}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("combineEmpty", r#""tiling": "overlap", "samplingRadius": {"sum": []}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactPersistent", r#""tiling": "exact", "textures": {"st": {"width": "screen", "height": "screen", "persistent": true}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactGlobal", r#""tiling": "exact", "textures": {"global_st": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactFeedback", r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{"p":"feedback"},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactDrawPoints", r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","drawMode":"points","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
-        ("exactFrameHistory", r#""tiling": "exact", "textures": {"buf": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"step","program":"main","inputs":{"p":"buf"},"outputs":{"fragColor":"buf"}},{"name":"out","program":"main","inputs":{"s":"buf"},"outputs":{"fragColor":"outputTex"}}],"#),
+        (
+            "tilingReasonNoTiling",
+            r#""tilingReason": "x", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "radiusNoTiling",
+            r#""samplingRadius": 2, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactNonZeroRadius",
+            r#""tiling": "exact", "samplingRadius": 1, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactWithReason",
+            r#""tiling": "exact", "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "overlapWithReason",
+            r#""tiling": "overlap", "samplingRadius": 2, "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "overlapMissingRadius",
+            r#""tiling": "overlap", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "noneMissingReason",
+            r#""tiling": "none", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "noneWithRadius",
+            r#""tiling": "none", "tilingReason": "ok", "samplingRadius": 0, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "mixedRadiusForm",
+            r#""tiling": "overlap", "samplingRadius": {"px": 2, "param": "r"}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "unknownPxKey",
+            r#""tiling": "overlap", "samplingRadius": {"px": 2, "extra": 1}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "unknownParam",
+            r#""tiling": "overlap", "samplingRadius": {"param": "missing"}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "minGtMax",
+            r#""tiling": "overlap", "samplingRadius": {"param": "r", "min": 10, "max": 5}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "combineExtraKey",
+            r#""tiling": "overlap", "samplingRadius": {"max": [{"px": 1}], "scale": 2}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "combineEmpty",
+            r#""tiling": "overlap", "samplingRadius": {"sum": []}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactPersistent",
+            r#""tiling": "exact", "textures": {"st": {"width": "screen", "height": "screen", "persistent": true}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactGlobal",
+            r#""tiling": "exact", "textures": {"global_st": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactFeedback",
+            r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{"p":"feedback"},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactDrawPoints",
+            r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","drawMode":"points","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
+        (
+            "exactFrameHistory",
+            r#""tiling": "exact", "textures": {"buf": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"step","program":"main","inputs":{"p":"buf"},"outputs":{"fragColor":"buf"}},{"name":"out","program":"main","inputs":{"s":"buf"},"outputs":{"fragColor":"outputTex"}}],"#,
+        ),
     ];
 
     for (name, body) in bad_cases {
         let def = make(name, body);
         let errs = validate_errors(&def);
-        assert!(!errs.is_empty(), "validate_effect_definition should reject {name}");
+        assert!(
+            !errs.is_empty(),
+            "validate_effect_definition should reject {name}"
+        );
         let mut reg = Registry::with_catalog();
         assert!(
             reg.register_portable_effect(&def).is_err(),

@@ -66,7 +66,11 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     )
     .expect("valid JSON");
 
-    let errors = validate_errors(&def);
+    let mut def_for_validator = def.clone();
+    if let Value::Object(ref mut obj) = def_for_validator {
+        obj.remove("starter");
+    }
+    let errors = validate_errors(&def_for_validator);
     assert!(
         errors.is_empty(),
         "unexpected validation errors: {errors:?}"

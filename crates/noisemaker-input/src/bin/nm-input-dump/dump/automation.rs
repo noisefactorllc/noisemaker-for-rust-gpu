@@ -5,24 +5,24 @@
 
 use noisemaker_input::automation::{
     AutomationContext, ExternalState, PassAudioInfo, audio_input_requirements,
-    resolve_uniform_value,
+    resolve_uniform_value, resolve_uniform_value_legacy_1x,
 };
 use noisemaker_input::js::JsValue;
 use serde_json::{Value, json};
 
 use super::{array_field, field, num, num_field, read_num, str_field};
 
-pub fn run(scenarios: &Value, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
+pub fn run(scenarios: &Value, legacy_1x: bool, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
     for scenario in scenarios
         .as_array()
         .ok_or("expected an array of scenarios")?
     {
-        run_one(scenario, emit)?;
+        run_one(scenario, legacy_1x, emit)?;
     }
     Ok(())
 }
 
-fn run_one(scenario: &Value, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
+fn run_one(scenario: &Value, legacy_1x: bool, emit: &mut dyn FnMut(Value)) -> Result<(), String> {
     let name = str_field(scenario, "name")?;
     let midi = match scenario.get("midi").filter(|m| !m.is_null()) {
         None => None,
@@ -53,7 +53,12 @@ fn run_one(scenario: &Value, emit: &mut dyn FnMut(Value)) -> Result<(), String> 
         };
         let time = read_num(field(evaluation, "time")?).ok_or("time is not a number")?;
         let context = AutomationContext::at(num_field(evaluation, "wallTime")?);
-        let result = match resolve_uniform_value(&value, time, &spec, external, context) {
+        let resolved = if legacy_1x {
+            resolve_uniform_value_legacy_1x(&value, time, &spec, external, context)
+        } else {
+            resolve_uniform_value(&value, time, &spec, external, context)
+        };
+        let result = match resolved {
             None => json!({"passthrough": true}),
             Some(resolved) => json!({"value": num(resolved)}),
         };

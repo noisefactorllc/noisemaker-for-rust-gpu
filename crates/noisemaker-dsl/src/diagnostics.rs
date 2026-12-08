@@ -156,6 +156,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Too many positional arguments",
     },
     DiagnosticInfo {
+        code: "S010",
+        stage: "semantic",
+        severity: "warning",
+        message: "Duplicate element _id",
+    },
+    DiagnosticInfo {
         code: "S016",
         stage: "semantic",
         severity: "error",

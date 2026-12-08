@@ -426,7 +426,7 @@ fn digest(registry: &Registry) -> Value {
     Value::Object(o)
 }
 
-fn run_scenario(scenario: &Value) -> Value {
+fn run_scenario(scenario: &Value, legacy_1x: bool) -> Value {
     let mut registry = Registry::with_catalog();
     if let Value::Array(setup) = scenario.get("setup") {
         for step in setup {
@@ -465,9 +465,16 @@ fn run_scenario(scenario: &Value) -> Value {
                 Some("compile") => {
                     outcome(run_stage(Stage::Validated, dsl, &registry).map(|v| plain(&v)))
                 }
-                Some("graph") => {
-                    outcome(noisemaker_dsl::compiler::dump_graph(dsl, &registry).map(|v| plain(&v)))
-                }
+                Some("graph") => outcome(noisemaker_dsl::compiler::dump_graph(dsl, &registry).map(
+                    |mut v| {
+                        if legacy_1x && let Value::Object(ref mut obj) = v {
+                            obj.remove("stepStateKeys");
+                            obj.remove("elementKeys");
+                            obj.remove("cooperatingBindings");
+                        }
+                        plain(&v)
+                    },
+                )),
                 // The renderer's enum tree after its registration (the
                 // scenarios merge nothing after it).
                 Some("resolveEnumValue") => outcome(Ok(resolve_enum_value(
@@ -488,13 +495,13 @@ fn run_scenario(scenario: &Value) -> Value {
     Value::Object(result)
 }
 
-fn cmd_portable(input: &str, out: &str) -> Result<(), String> {
+fn cmd_portable(input: &str, out: &str, legacy_1x: bool) -> Result<(), String> {
     let mut records = Vec::new();
     for scenario in read_lines(input)? {
         let mut record = Object::new();
         record.insert("id", scenario.get("id").clone());
         record.insert("category", scenario.get("category").clone());
-        record.insert("result", run_scenario(&scenario));
+        record.insert("result", run_scenario(&scenario, legacy_1x));
         records.push(Value::Object(record));
     }
     write_lines(out, &records)
@@ -506,11 +513,14 @@ fn run() -> Result<(), String> {
     let command = args.first().ok_or_else(usage)?;
     let mut input = None;
     let mut out = None;
+    let mut legacy_1x = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--out" {
             i += 1;
             out = args.get(i).cloned();
+        } else if args[i] == "--legacy-1x" {
+            legacy_1x = true;
         } else {
             input = Some(args[i].clone());
         }
@@ -521,7 +531,7 @@ fn run() -> Result<(), String> {
     };
     match command.as_str() {
         "cases" => cmd_cases(&input, &out),
-        "portable" => cmd_portable(&input, &out),
+        "portable" => cmd_portable(&input, &out, legacy_1x),
         _ => Err(usage()),
     }
 }

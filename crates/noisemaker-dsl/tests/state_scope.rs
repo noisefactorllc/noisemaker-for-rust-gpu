@@ -282,3 +282,67 @@ fn particle_pipelines_isolate_across_two_emitters() {
         Some("global_xyz_id_e2@user.emitP")
     );
 }
+
+#[test]
+fn duplicate_id_emits_s010_and_keeps_position_key_on_duplicate() {
+    let mut reg = Registry::with_catalog();
+    register_portable(
+        &mut reg,
+        r#"{
+            "name": "ca2d",
+            "func": "ca2d",
+            "namespace": "user",
+            "starter": true,
+            "textures": { "global_ca_state": { "width": 64, "height": 64, "format": "rgba16f" } },
+            "globals": {},
+            "shaders": { "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" } },
+            "passes": [
+                { "name": "step", "program": "main", "inputs": { "s": "global_ca_state" }, "outputs": { "fragColor": "global_ca_state" } },
+                { "name": "out", "program": "main", "inputs": { "s": "global_ca_state" }, "outputs": { "fragColor": "outputTex" } }
+            ]
+        }"#,
+    );
+    register_portable(
+        &mut reg,
+        r#"{
+            "name": "ca3d",
+            "func": "ca3d",
+            "namespace": "user",
+            "starter": false,
+            "textures": { "global_ca_state": { "width": 64, "height": 64, "format": "rgba16f" } },
+            "globals": {},
+            "shaders": { "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" } },
+            "passes": [
+                { "name": "step", "program": "main", "inputs": { "inputTex": "inputTex", "s": "global_ca_state" }, "outputs": { "fragColor": "global_ca_state" } },
+                { "name": "out", "program": "main", "inputs": { "s": "global_ca_state" }, "outputs": { "fragColor": "outputTex" } }
+            ]
+        }"#,
+    );
+
+    let compiled = compile(
+        "search user\nca2d(_id: \"dup\").ca3d(_id: \"dup\").write(o0)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
+    let diags = compiled.get("diagnostics").as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d.get("code").as_str() == Some("S010")
+            && d.get("severity").as_str() == Some("warning")),
+        "expected S010 warning, got {diags:?}"
+    );
+    let step1 = &compiled.get("plans").as_array().unwrap()[0]
+        .get("chain")
+        .as_array()
+        .unwrap()[1];
+    assert_eq!(step1.get("idDuplicate").as_bool(), Some(true));
+
+    let expanded = expand(&compiled, &reg, &ExpandOptions::default()).unwrap();
+    assert_eq!(
+        expanded.passes[0].get("outputs").get("fragColor").as_str(),
+        Some("global_ca_state_id_dup@user.ca2d")
+    );
+    assert_ne!(
+        expanded.passes[2].get("outputs").get("fragColor").as_str(),
+        Some("global_ca_state_id_dup@user.ca3d")
+    );
+}

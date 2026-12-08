@@ -20,6 +20,7 @@ use std::rc::Rc;
 
 use crate::JsError;
 use crate::discrete_int::{DISCRETE_INT_LIMIT, coerce_discrete_int};
+use crate::js::math_round;
 use crate::unparser::jsv::{
     cannot_read, has_property, member, not_a_function, set_plain, strict_equals, to_property_key,
     to_string,
@@ -303,6 +304,15 @@ pub fn convert_parameter_for_uniform(
     match spec_type.as_str() {
         Some("boolean" | "button") => return Ok(Value::Bool(value.is_truthy())),
         Some("int") => {
+            if super::dsl_utils::is_legacy_1x_oracle() {
+                if let Value::Bool(b) = value {
+                    return Ok(Value::Number(if *b { 1.0 } else { 0.0 }));
+                }
+                return Ok(Value::Number(match value {
+                    Value::Number(n) => math_round(*n),
+                    other => parse_int_value(other, 10)?,
+                }));
+            }
             let raw = match value {
                 Value::Bool(b) => {
                     if *b {

@@ -10,7 +10,7 @@
 // NaN, ±Infinity and -0). Nothing is rounded or tolerated.
 
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -114,7 +114,16 @@ export async function compareKind (kind, scenarios, { verbose = false, maxReport
     const out = openSync(candidateFile, 'w')
     let run
     try {
-      run = spawnSync(DUMP, [kind, scenarioFile], { stdio: ['ignore', out, 'inherit'] })
+      const dumpArgs = [kind, scenarioFile]
+      if (kind === 'automation' && process.env.NM_REFERENCE_ROOT) {
+        try {
+          const refPkg = JSON.parse(readFileSync(join(process.env.NM_REFERENCE_ROOT, 'package.json'), 'utf8'))
+          if (typeof refPkg.version === 'string' && refPkg.version.startsWith('1.')) {
+            dumpArgs.push('--legacy-1x')
+          }
+        } catch {}
+      }
+      run = spawnSync(DUMP, dumpArgs, { stdio: ['ignore', out, 'inherit'] })
     } finally {
       closeSync(out)
     }

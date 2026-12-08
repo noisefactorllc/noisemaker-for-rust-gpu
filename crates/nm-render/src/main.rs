@@ -257,6 +257,10 @@ enum Command {
         /// reference JSON-lines dump (checks one stage in isolation)
         #[arg(long)]
         isolated: Option<PathBuf>,
+        /// Compare against a 1.x reference oracle by evaluating programs without
+        /// an explicit `shaders` pragma under 1.x compatibility semantics
+        #[arg(long = "legacy-1x")]
+        legacy_1x: bool,
         /// DSL program files
         #[arg(required = true)]
         programs: Vec<PathBuf>,
@@ -312,10 +316,64 @@ fn read_jsonl(path: &Path) -> Result<std::collections::HashMap<String, Value>, S
     Ok(out)
 }
 
+fn strip_legacy_1x_element_ids(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(Value::Object(args)) = obj.get_mut("args") {
+                args.remove("_id");
+            }
+            for (_, v) in obj.iter_mut() {
+                strip_legacy_1x_element_ids(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_legacy_1x_element_ids(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_legacy_1x_fields(value: &mut Value, strip_injected_shaders: bool) {
+    if let Value::Object(obj) = value {
+        if strip_injected_shaders {
+            obj.remove("shaders");
+        }
+        obj.remove("stepStateKeys");
+        obj.remove("elementKeys");
+        obj.remove("cooperatingBindings");
+    }
+}
+
+fn inject_legacy_1x_ast(ast: &mut Value) -> bool {
+    if let Value::Object(obj) = ast
+        && obj.get("shaders").is_none()
+    {
+        let mut directive = noisemaker_dsl::Object::new();
+        directive.insert("type", Value::from("ShadersDirective"));
+        directive.insert("value", Value::from("1"));
+        obj.insert("shaders", Value::Object(directive));
+        return true;
+    }
+    false
+}
+
+fn inject_legacy_1x_validated(validated: &mut Value) -> bool {
+    if let Value::Object(obj) = validated
+        && obj.get("shaders").is_none()
+    {
+        obj.insert("shaders", Value::from("1"));
+        return true;
+    }
+    false
+}
+
 fn dump(
     stage: &str,
     out: Option<PathBuf>,
     isolated: Option<PathBuf>,
+    legacy_1x: bool,
     programs: Vec<PathBuf>,
 ) -> Result<(), String> {
     let stage = Stage::from_name(stage).ok_or_else(|| format!("unknown stage '{stage}'"))?;
@@ -340,13 +398,25 @@ fn dump(
                 Some(rec) => {
                     let src = std::fs::read_to_string(path)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
-                    noisemaker_dsl::run_stage_from(
-                        stage,
-                        *prev,
-                        rec.get("result").clone(),
-                        &src,
-                        &registry,
-                    )
+                    let mut prev_val = rec.get("result").clone();
+                    let injected = if legacy_1x {
+                        match prev {
+                            Stage::Ast => inject_legacy_1x_ast(&mut prev_val),
+                            Stage::Validated => {
+                                strip_legacy_1x_element_ids(&mut prev_val);
+                                inject_legacy_1x_validated(&mut prev_val)
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    let mut res =
+                        noisemaker_dsl::run_stage_from(stage, *prev, prev_val, &src, &registry);
+                    if legacy_1x && let Ok(ref mut v) = res {
+                        strip_legacy_1x_fields(v, injected);
+                    }
+                    res
                 }
                 None => Err(noisemaker_dsl::JsError::error(format!(
                     "no {} record for {name}",
@@ -356,7 +426,46 @@ fn dump(
             None => {
                 let src = std::fs::read_to_string(path)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
-                noisemaker_dsl::run_stage(stage, &src, &registry)
+                if legacy_1x && matches!(stage, Stage::Validated | Stage::Expanded | Stage::Graph) {
+                    let tokens = noisemaker_dsl::lexer::lex(&src);
+                    match tokens.and_then(|t| {
+                        noisemaker_dsl::parser::parse_with_registry(&t, &registry)
+                            .map_err(noisemaker_dsl::JsError::from)
+                    }) {
+                        Ok(mut ast) => {
+                            let injected = inject_legacy_1x_ast(&mut ast);
+                            let mut res = if matches!(stage, Stage::Expanded | Stage::Graph) {
+                                noisemaker_dsl::validator::validate(&ast, &registry).and_then(
+                                    |mut validated| {
+                                        strip_legacy_1x_element_ids(&mut validated);
+                                        noisemaker_dsl::run_stage_from(
+                                            stage,
+                                            Stage::Validated,
+                                            validated,
+                                            &src,
+                                            &registry,
+                                        )
+                                    },
+                                )
+                            } else {
+                                noisemaker_dsl::run_stage_from(
+                                    stage,
+                                    Stage::Ast,
+                                    ast,
+                                    &src,
+                                    &registry,
+                                )
+                            };
+                            if let Ok(ref mut v) = res {
+                                strip_legacy_1x_fields(v, injected);
+                            }
+                            res
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    noisemaker_dsl::run_stage(stage, &src, &registry)
+                }
             }
         };
         let mut rec = noisemaker_dsl::Object::new();
@@ -1191,8 +1300,9 @@ fn main() -> ExitCode {
             stage,
             out,
             isolated,
+            legacy_1x,
             programs,
-        } => dump(&stage, out, isolated, programs).map_err(Failure::Usage),
+        } => dump(&stage, out, isolated, legacy_1x, programs).map_err(Failure::Usage),
         Command::Render {
             graph,
             dsl,

@@ -171,7 +171,6 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "feature",
     "tags",
     "loopLevel",
-    "starter",
     "globals",
     "passes",
     "textures",

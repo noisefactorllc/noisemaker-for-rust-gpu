@@ -2,6 +2,8 @@
 //! of effects (with their arguments and global step indices) that ProgramState
 //! and the demo UI build their state and controls from.
 
+use std::cell::Cell;
+
 use super::console::{self, ConsoleArg};
 use crate::JsError;
 use crate::error_formatter::{format_dsl_error, is_dsl_syntax_error};
@@ -9,8 +11,45 @@ use crate::registry::Registry;
 use crate::unparser::jsv::{cannot_read, entries, get, member, not_a_function, spread_into};
 use crate::value::{Object, Value};
 
+thread_local! {
+    static LEGACY_1X_ORACLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enable or disable frozen-1.x oracle compatibility mode for the current
+/// thread (used only by parity harness binaries when `NM_REFERENCE_ROOT` is
+/// pinned to a 1.x checkout).
+pub fn set_legacy_1x_oracle(enabled: bool) {
+    LEGACY_1X_ORACLE.with(|flag| flag.set(enabled));
+}
+
+pub(crate) fn is_legacy_1x_oracle() -> bool {
+    LEGACY_1X_ORACLE.with(Cell::get)
+}
+
 /// `compile(src)` of `lang/index.js` (the crate's [`crate::compile`]).
-pub use crate::compile;
+pub fn compile(src: &str, registry: &Registry) -> Result<Value, JsError> {
+    if !is_legacy_1x_oracle() {
+        return crate::compile(src, registry);
+    }
+    let tokens = crate::lexer::lex(src)?;
+    let mut ast = crate::parser::parse_with_registry(&tokens, registry)?;
+    let injected = if let Value::Object(ref mut obj) = ast
+        && obj.get("shaders").is_none()
+    {
+        let mut directive = Object::new();
+        directive.insert("type", Value::from("ShadersDirective"));
+        directive.insert("value", Value::from("1"));
+        obj.insert("shaders", Value::Object(directive));
+        true
+    } else {
+        false
+    };
+    let mut validated = crate::validator::validate(&ast, registry)?;
+    if injected && let Value::Object(ref mut obj) = validated {
+        obj.remove("shaders");
+    }
+    Ok(validated)
+}
 
 /// One effect step of a program (`EffectInfo` of the reference).
 #[derive(Debug, Clone, PartialEq)]

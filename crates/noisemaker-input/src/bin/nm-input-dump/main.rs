@@ -21,21 +21,30 @@ mod dump;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        eprintln!("usage: nm-input-dump <midi|audio|analyser|automation|math> <scenarios.json>");
+    let legacy_1x = args.iter().skip(3).any(|a| a == "--legacy-1x");
+    let positional: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .filter(|a| a.as_str() != "--legacy-1x")
+        .map(String::as_str)
+        .collect();
+    if positional.len() != 2 {
+        eprintln!(
+            "usage: nm-input-dump <midi|audio|analyser|automation|math> <scenarios.json> [--legacy-1x]"
+        );
         return ExitCode::from(2);
     }
-    let text = match std::fs::read_to_string(&args[2]) {
+    let text = match std::fs::read_to_string(positional[1]) {
         Ok(text) => text,
         Err(error) => {
-            eprintln!("nm-input-dump: cannot read {}: {error}", args[2]);
+            eprintln!("nm-input-dump: cannot read {}: {error}", positional[1]);
             return ExitCode::from(2);
         }
     };
     let scenarios: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("nm-input-dump: invalid JSON in {}: {error}", args[2]);
+            eprintln!("nm-input-dump: invalid JSON in {}: {error}", positional[1]);
             return ExitCode::from(2);
         }
     };
@@ -45,10 +54,10 @@ fn main() -> ExitCode {
         serde_json::to_writer(&mut out, &record).expect("serializable record");
         out.write_all(b"\n").expect("stdout");
     };
-    let result = match args[1].as_str() {
+    let result = match positional[0] {
         "midi" => dump::midi::run(&scenarios, &mut emit),
         "audio" => dump::audio::run(&scenarios, &mut emit),
-        "automation" => dump::automation::run(&scenarios, &mut emit),
+        "automation" => dump::automation::run(&scenarios, legacy_1x, &mut emit),
         "math" => dump::math::run(&scenarios, &mut emit),
         "analyser" => dump::analyser::run(&scenarios).map(&mut emit),
         other => {

@@ -23,7 +23,7 @@
 // Exit 0 when every record matches; 1 otherwise.
 
 import { execFileSync } from 'node:child_process'
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -172,7 +172,14 @@ async function main () {
         maxBuffer: 1 << 30,
         env: process.env
       }).toString())
-      execFileSync(CANDIDATE, ['run', resolved, '--out', candidate], { stdio: ['ignore', 'inherit', opts.verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30 })
+      const candArgs = ['run', resolved, '--out', candidate]
+      let refIs1x = false
+      try {
+        const refPkg = JSON.parse(readFileSync(join(process.env.NM_REFERENCE_ROOT, 'package.json'), 'utf8'))
+        refIs1x = typeof refPkg.version === 'string' && refPkg.version.startsWith('1.')
+      } catch {}
+      if (refIs1x) candArgs.push('--legacy-1x')
+      execFileSync(CANDIDATE, candArgs, { stdio: ['ignore', 'inherit', opts.verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30 })
       const { n, bad, scenariosBad } = await compare(expected, candidate, opts, totals)
       console.log(`SUITE ${name}: ${n - bad.length}/${n} records match (${summary.scenarios - scenariosBad.size}/${summary.scenarios} scenarios)`)
       if (bad.length) {

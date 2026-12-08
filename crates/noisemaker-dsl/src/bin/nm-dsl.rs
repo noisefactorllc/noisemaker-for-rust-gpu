@@ -240,10 +240,35 @@ fn compile(src: &str, registry: &Registry) -> Result<Value, JsError> {
     run_stage(Stage::Validated, src, registry)
 }
 
+/// Compile a program with `shaders 1` injected when the program omits a
+/// `shaders` pragma, stripping the injected field afterward so the output
+/// matches a frozen 1.x reference oracle.
+fn compile_legacy_1x(src: &str, registry: &Registry) -> Result<Value, JsError> {
+    let tokens = noisemaker_dsl::lexer::lex(src)?;
+    let mut ast = noisemaker_dsl::parser::parse_with_registry(&tokens, registry)?;
+    let injected = if let Value::Object(ref mut obj) = ast
+        && obj.get("shaders").is_none()
+    {
+        let mut directive = Object::new();
+        directive.insert("type", Value::from("ShadersDirective"));
+        directive.insert("value", Value::from("1"));
+        obj.insert("shaders", Value::Object(directive));
+        true
+    } else {
+        false
+    };
+    let mut validated = noisemaker_dsl::validator::validate(&ast, registry)?;
+    if injected && let Value::Object(ref mut obj) = validated {
+        obj.remove("shaders");
+    }
+    Ok(validated)
+}
+
 struct Runner<'a> {
     registry: &'a Registry,
     enums: Enums,
     rust_frontend: bool,
+    legacy_1x: bool,
 }
 
 impl Runner<'_> {
@@ -271,13 +296,21 @@ impl Runner<'_> {
     /// `--rust-frontend`, arguments the reference compiled from DSL are
     /// compiled here instead (programs the reference compiled with parse
     /// options keep the reference's result).
+    fn compile_src(&self, src: &str) -> Result<Value, JsError> {
+        if self.legacy_1x {
+            compile_legacy_1x(src, self.registry)
+        } else {
+            compile(src, self.registry)
+        }
+    }
+
     fn arg(&self, case: &Value, name: &str) -> Result<Value, JsError> {
         if self.rust_frontend
             && let Value::Object(from) = case.get("compiledFrom").get(name)
             && from.get("options").is_none_or(Value::is_nullish)
             && let Some(Value::String(dsl)) = from.get("dsl")
         {
-            return Ok(Self::strip_hidden(&compile(dsl, self.registry)?));
+            return Ok(Self::strip_hidden(&self.compile_src(dsl)?));
         }
         Ok(match case.as_object().and_then(|o| o.get(name)) {
             Some(v) => decode(v),
@@ -305,7 +338,7 @@ impl Runner<'_> {
                 let dsl = dsl.as_str().unwrap_or_default();
                 let compile_fn = |src: &str| -> Result<Value, JsError> {
                     if self.rust_frontend && !case.get("compiledLiteral").is_truthy() {
-                        return Ok(Runner::strip_hidden(&compile(src, registry)?));
+                        return Ok(Runner::strip_hidden(&self.compile_src(src)?));
                     }
                     match case.as_object().and_then(|o| o.get("compileError")) {
                         Some(e) => Err(decode_thrown(e)),
@@ -416,6 +449,7 @@ fn cmd_cases(args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut out = None;
     let mut rust_frontend = false;
+    let mut legacy_1x = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -424,13 +458,15 @@ fn cmd_cases(args: &[String]) -> Result<(), String> {
                 out = args.get(i).cloned();
             }
             "--rust-frontend" => rust_frontend = true,
+            "--legacy-1x" => legacy_1x = true,
             other => input = Some(other.to_owned()),
         }
         i += 1;
     }
     let (Some(input), Some(out)) = (input, out) else {
         return Err(
-            "usage: nm-dsl cases <resolved.jsonl> --out <results.jsonl> [--rust-frontend]".into(),
+            "usage: nm-dsl cases <resolved.jsonl> --out <results.jsonl> [--rust-frontend] [--legacy-1x]"
+                .into(),
         );
     };
     let text = fs::read_to_string(&input).map_err(|e| format!("{input}: {e}"))?;
@@ -442,6 +478,7 @@ fn cmd_cases(args: &[String]) -> Result<(), String> {
         enums: Enums::new(&registry),
         registry: &registry,
         rust_frontend,
+        legacy_1x,
     };
     let mut output = String::new();
     for line in lines {

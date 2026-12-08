@@ -28,7 +28,7 @@
 // Exit 0 when every step and state matches; 1 otherwise.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -66,7 +66,14 @@ function main () {
     execFileSync('node', [join(ROOT, 'tools', 'reference-api.mjs'), 'portable', '--cases', cases, '--expected', expected], {
       stdio: ['ignore', 'pipe', verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30, env: process.env
     })
-    execFileSync(NM_API, ['portable', cases, '--out', candidate], { stdio: ['ignore', 'inherit', verbose ? 'inherit' : 'pipe'], maxBuffer: 1 << 30 })
+    const nmArgs = ['portable', cases, '--out', candidate]
+    let refIs1x = false
+    try {
+      const refPkg = JSON.parse(readFileSync(join(process.env.NM_REFERENCE_ROOT, 'package.json'), 'utf8'))
+      refIs1x = typeof refPkg.version === 'string' && refPkg.version.startsWith('1.')
+    } catch {}
+    if (refIs1x) nmArgs.push('--legacy-1x')
+    execFileSync(NM_API, nmArgs, { stdio: ['ignore', 'inherit', verbose ? 'inherit' : 'pipe'], maxBuffer: 1 << 30 })
     const scenarios = readJsonl(cases)
     const ref = readJsonl(expected)
     const cand = new Map(readJsonl(candidate).map(r => [r.id, r]))

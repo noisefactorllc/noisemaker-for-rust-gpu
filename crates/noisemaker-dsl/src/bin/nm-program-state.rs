@@ -22,11 +22,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
+use noisemaker_dsl::compiler::{CompileOptions, compile_graph, compile_graph_from_validated};
 use noisemaker_dsl::program_state::{
     Console, ConsoleArg, Listener, MockConvert, MockHost, MockMethods, MockPipeline, ProgramState,
     convert_parameter_for_uniform, effects_to_value, extract_effects_from_dsl, resolve_enum_value,
-    set_console,
+    set_console, set_legacy_1x_oracle,
 };
 use noisemaker_dsl::unparser::jsv::{json_stringify, member};
 use noisemaker_dsl::{JsError, Object, Registry, Value};
@@ -213,6 +213,7 @@ struct Globals {
     host_enums: Rc<Value>,
     std_enums: Rc<Value>,
     console: Rc<RecordingConsole>,
+    legacy_1x: bool,
 }
 
 struct Ctx<'g> {
@@ -340,14 +341,70 @@ impl<'g> Ctx<'g> {
         }
     }
 
+    fn strip_legacy_1x_element_ids(value: &mut Value) {
+        match value {
+            Value::Object(obj) => {
+                if let Some(Value::Object(args)) = obj.get_mut("args") {
+                    args.remove("_id");
+                }
+                for (_, v) in obj.iter_mut() {
+                    Self::strip_legacy_1x_element_ids(v);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    Self::strip_legacy_1x_element_ids(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn compile_graph_for_host(
+        dsl: &str,
+        registry: &Registry,
+        legacy_1x: bool,
+    ) -> Result<Value, JsError> {
+        if !legacy_1x {
+            return compile_graph(dsl, registry, &CompileOptions::default());
+        }
+        let tokens = noisemaker_dsl::lexer::lex(dsl)?;
+        let mut ast = noisemaker_dsl::parser::parse_with_registry(&tokens, registry)?;
+        let injected = if let Value::Object(ref mut obj) = ast
+            && obj.get("shaders").is_none()
+        {
+            let mut directive = Object::new();
+            directive.insert("type", Value::from("ShadersDirective"));
+            directive.insert("value", Value::from("1"));
+            obj.insert("shaders", Value::Object(directive));
+            true
+        } else {
+            false
+        };
+        let mut validated = noisemaker_dsl::validator::validate(&ast, registry)?;
+        Self::strip_legacy_1x_element_ids(&mut validated);
+        let mut graph =
+            compile_graph_from_validated(dsl, &validated, registry, &CompileOptions::default())?;
+        if let Value::Object(ref mut obj) = graph {
+            if injected {
+                obj.remove("shaders");
+            }
+            obj.remove("stepStateKeys");
+            obj.remove("elementKeys");
+            obj.remove("cooperatingBindings");
+        }
+        Ok(graph)
+    }
+
     fn host_load(&mut self, dsl: &str, set_dsl: bool) -> Value {
         let methods = self.methods;
         let registry = self.g.registry.clone();
+        let legacy_1x = self.g.legacy_1x;
         let mock = self.mock();
         if set_dsl {
             mock.current_dsl = Value::from(dsl);
         }
-        match compile_graph(dsl, &registry, &CompileOptions::default()) {
+        match Self::compile_graph_for_host(dsl, &registry, legacy_1x) {
             Err(e) => {
                 mock.pipeline = None;
                 self.pass_json.clear();
@@ -902,6 +959,7 @@ fn run_state_op(state: &mut State, shared: &Rc<Shared>, op: &Value) -> Result<Va
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut out = None;
+    let mut legacy_1x = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -909,13 +967,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 out = args.get(i).cloned();
             }
+            "--legacy-1x" => legacy_1x = true,
             other => input = Some(other.to_owned()),
         }
         i += 1;
     }
     let (Some(input), Some(out_path)) = (input, out) else {
-        return Err("usage: nm-program-state run <resolved.jsonl> --out <candidate.jsonl>".into());
+        return Err(
+            "usage: nm-program-state run <resolved.jsonl> --out <candidate.jsonl> [--legacy-1x]"
+                .into(),
+        );
     };
+    set_legacy_1x_oracle(legacy_1x);
     let text = fs::read_to_string(&input).map_err(|e| format!("{input}: {e}"))?;
     let registry = Rc::new(Registry::with_catalog());
     let console = Rc::new(RecordingConsole::default());
@@ -925,6 +988,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         std_enums: Rc::new(Value::Object(registry.std_enums())),
         registry,
         console,
+        legacy_1x,
     };
     let file = fs::File::create(&out_path).map_err(|e| format!("{out_path}: {e}"))?;
     let mut out = std::io::BufWriter::new(file);

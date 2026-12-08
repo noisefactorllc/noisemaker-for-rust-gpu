@@ -157,6 +157,10 @@ pub fn run_stage_from(
             let validated = validator::validate(&input, registry)?;
             expander::expand_to_value(&validated, registry)
         }
+        (Stage::Ast, Stage::Graph) => {
+            let validated = validator::validate(&input, registry)?;
+            compiler::dump_graph_from_validated(src, &validated, registry)
+        }
         (Stage::Validated, Stage::Expanded) => expander::expand_to_value(&input, registry),
         (Stage::Validated, Stage::Graph) => {
             compiler::dump_graph_from_validated(src, &input, registry)

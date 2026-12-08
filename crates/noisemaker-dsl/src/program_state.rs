@@ -54,7 +54,9 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 pub use console::{Console, ConsoleArg, StderrConsole, set_console};
-pub use dsl_utils::{EffectInfo, compile, effects_to_value, extract_effects_from_dsl};
+pub use dsl_utils::{
+    EffectInfo, compile, effects_to_value, extract_effects_from_dsl, set_legacy_1x_oracle,
+};
 pub use emitter::{Emitter, Listener, listener};
 pub use host::{
     ProgramHost, convert_parameter_for_uniform, resolve_enum_value, write_uniform_aliases,

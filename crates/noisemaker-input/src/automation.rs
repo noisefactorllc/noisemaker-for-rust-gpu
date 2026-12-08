@@ -1173,6 +1173,30 @@ where
     })
 }
 
+/// Legacy 1.x variant of [`resolve_uniform_value`] that preserves `-0.0` from
+/// `Math.round` for frozen 1.x oracle comparisons.
+pub fn resolve_uniform_value_legacy_1x<M, A>(
+    value: &JsValue,
+    time: f64,
+    param_spec: &JsValue,
+    external: ExternalState<'_, M, A>,
+    context: AutomationContext,
+) -> Option<f64>
+where
+    M: MidiSource + ?Sized,
+    A: AudioSource + ?Sized,
+{
+    if !is_automation_value(value) {
+        return None;
+    }
+    let resolved = evaluate_automation(value, time, Range::Spec(param_spec), external, context);
+    Some(if param_spec.get("type").strict_eq_str("int") {
+        math_round(resolved)
+    } else {
+        resolved
+    })
+}
+
 // ---------------------------------------------------------------- requirements
 
 /// One selected-device capture a compiled graph needs.

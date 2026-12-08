@@ -1929,9 +1929,9 @@ pub fn expand(
                 current_particle_diffuse_tex = None;
                 current_particle_field_active = 0.0;
                 current_particle_diffuse_active = 0.0;
-                pipeline_uniforms.remove("fieldActive");
-                pipeline_uniforms.remove("diffuseActive");
                 if !legacy_1x {
+                    pipeline_uniforms.remove("fieldActive");
+                    pipeline_uniforms.remove("diffuseActive");
                     let height_resolved =
                         inline_bound_inputs.get("heightTex").cloned().or_else(|| {
                             if step_args.is_truthy() && has_own(step_args, "heightTex") {

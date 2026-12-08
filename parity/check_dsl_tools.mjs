@@ -140,6 +140,12 @@ function main () {
       liveMismatches += summary.liveMismatches || 0
       const nmArgs = ['cases', resolved, '--out', candidate]
       if (opts.rustFrontend) nmArgs.push('--rust-frontend')
+      let refIs1x = false
+      try {
+        const refPkg = JSON.parse(readFileSync(join(process.env.NM_REFERENCE_ROOT, 'package.json'), 'utf8'))
+        refIs1x = typeof refPkg.version === 'string' && refPkg.version.startsWith('1.')
+      } catch {}
+      if (refIs1x) nmArgs.push('--legacy-1x')
       execFileSync(NM_DSL, nmArgs, { stdio: ['ignore', 'inherit', 'inherit'], maxBuffer: 1 << 30 })
       const ref = readJsonl(expected)
       const cand = new Map(readJsonl(candidate).map(r => [r.id, r]))

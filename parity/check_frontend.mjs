@@ -132,6 +132,9 @@ function main () {
     if (selectedContracts.has(name)) throw new Error(`duplicate stable contract: ${name}`)
     selectedContracts.set(name, { ...contract, absolutePath: path })
   }
+  const refPkgPath = join(process.env.NM_REFERENCE_ROOT, 'package.json')
+  const refIs1x = existsSync(refPkgPath) &&
+    String(JSON.parse(readFileSync(refPkgPath, 'utf8')).version || '').startsWith('1.')
   const work = mkdtempSync(join(tmpdir(), 'nm-check-frontend-'))
   let failures = 0
   try {
@@ -142,6 +145,9 @@ function main () {
         { stdio: ['ignore', 'inherit', opts.verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30 })
       const PREVIOUS = { validated: 'ast', expanded: 'validated', graph: 'validated' }
       const extra = []
+      if (refIs1x && ['validated', 'expanded', 'graph'].includes(stage)) {
+        extra.push('--legacy-1x')
+      }
       if (opts.isolated && PREVIOUS[stage]) {
         const prevOut = join(work, `${stage}.input.jsonl`)
         execFileSync('node', [join(ROOT, 'tools', 'reference-oracle.mjs'), PREVIOUS[stage], '--out', prevOut, ...opts.programs],
@@ -154,7 +160,8 @@ function main () {
       const cand = readJsonl(candOut)
       if (opts.isolated && PREVIOUS[stage] && selectedContracts.size) {
         const contractOut = join(work, `${stage}.stable-candidate.jsonl`)
-        execFileSync(NM_RENDER, ['dump', stage, '--out', contractOut, ...[...selectedContracts.values()].map(c => c.absolutePath)],
+        const contractExtra = refIs1x && ['validated', 'expanded', 'graph'].includes(stage) ? ['--legacy-1x'] : []
+        execFileSync(NM_RENDER, ['dump', stage, '--out', contractOut, ...contractExtra, ...[...selectedContracts.values()].map(c => c.absolutePath)],
           { stdio: ['ignore', 'inherit', opts.verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30 })
         for (const [name, record] of readJsonl(contractOut)) cand.set(name, record)
       }

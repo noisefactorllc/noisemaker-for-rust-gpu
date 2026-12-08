@@ -629,6 +629,7 @@ pub fn validate_with_hooks(
         pending_lets: HashSet::new(),
         top_level_vars: Vec::new(),
         next_var: 0,
+        seen_element_ids: HashSet::new(),
     };
     Ok(validator.validate(&ast)?.to_value())
 }
@@ -668,6 +669,8 @@ pub struct Validator<'r> {
     /// `topLevelVars` and `nextVar` of the statement-order declaration.
     top_level_vars: Vec<V>,
     next_var: usize,
+    /// Element `_id:` values already claimed in this program (duplicate emits S010).
+    seen_element_ids: HashSet<String>,
 }
 
 /// `options` of `resolveAutomationNumber`.
@@ -2616,8 +2619,22 @@ impl<'r> Validator<'r> {
             i += 1;
         }
 
+        let mut id_duplicate = false;
         if kw.truthy() && !kw.get("_id")?.is_undefined() {
-            keep_element_id(&kw.get("_id")?, &args)?;
+            let id_node = kw.get("_id")?;
+            keep_element_id(&id_node, &args)?;
+            if let Some(id) = args.get("_id")?.as_str()
+                && !self.seen_element_ids.insert(id.to_owned())
+            {
+                id_duplicate = true;
+                self.push_diag(
+                    "S010",
+                    &id_node,
+                    Some(format!(
+                        "Duplicate _id '{id}' — keeping position-based state key"
+                    )),
+                )?;
+            }
             seen.insert("_id".to_owned());
         }
 
@@ -2732,6 +2749,9 @@ impl<'r> Validator<'r> {
                     V::array_from(authored.iter().map(|s| V::str(s)).collect()),
                 )?;
             }
+        }
+        if id_duplicate {
+            step.set("idDuplicate", V::Bool(true))?;
         }
         ctx.chain.push(step);
         Ok(Some(V::num(idx)))
@@ -3387,7 +3407,10 @@ impl<'r> Validator<'r> {
             } else {
                 node.get("value")?
             };
-            let mut value = if is_int_type && let V::Num(raw) = value {
+            let mut value = if !self.is_legacy_1x
+                && is_int_type
+                && let V::Num(raw) = value
+            {
                 match crate::discrete_int::coerce_discrete_int(raw, min_bound, max_bound) {
                     Ok(coerced) => {
                         if coerced.out_of_range {

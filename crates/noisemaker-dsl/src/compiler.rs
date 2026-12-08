@@ -2,21 +2,41 @@
 //! lex, parse and validate the DSL source, expand the plans into render passes,
 //! allocate pooled textures and assemble the executable render graph.
 
+use std::rc::Rc;
+
 use crate::error::JsError;
 use crate::expander::{
     ExpandOptions, is_str, js_entries, js_string, js_values, member, starts_with,
 };
 use crate::js::integer_to_string_radix;
+use crate::legacy_edition::LegacyEditionProvider;
 use crate::registry::Registry;
 use crate::resources::allocate_resources;
 use crate::value::{Object, Value};
 
 /// Compilation options (`options` of `compileGraph`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CompileOptions {
     /// `options.shaderOverrides`: per-step shader overrides keyed by step index,
     /// e.g. `{ "0": { "main": { "glsl": "...", "wgsl": "..." } } }`.
     pub shader_overrides: Object,
+    /// Optional host provider for authentic `shaders 1*` edition bundles.
+    /// When `None`, `shaders 1*` resolves against the bundled 1.x releases and
+    /// fails closed with `ERR_LEGACY_EDITION_UNAVAILABLE` for unavailable
+    /// versions.
+    pub legacy_edition_provider: Option<Rc<dyn LegacyEditionProvider>>,
+}
+
+impl std::fmt::Debug for CompileOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompileOptions")
+            .field("shader_overrides", &self.shader_overrides)
+            .field(
+                "legacy_edition_provider",
+                &self.legacy_edition_provider.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// `compileGraph(source, options)`: compile DSL source into an executable graph
@@ -34,6 +54,17 @@ pub fn compile_graph(
     // Stage 1: parse and validate the DSL (`compile(source)` of lang/index.js).
     let tokens = crate::lexer::lex(source)?;
     let ast = crate::parser::parse_with_registry(&tokens, registry)?;
+    if let Some(requested) = ast.get("shaders").get("value").as_str() {
+        let (legacy_registry, _resolution) =
+            registry.for_legacy_edition(requested, options.legacy_edition_provider.as_deref())?;
+        let compilation_result = crate::validator::validate(&ast, &legacy_registry)?;
+        return compile_graph_from_validated(
+            source,
+            &compilation_result,
+            &legacy_registry,
+            options,
+        );
+    }
     let compilation_result = crate::validator::validate(&ast, registry)?;
     compile_graph_from_validated(source, &compilation_result, registry, options)
 }

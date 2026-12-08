@@ -8,6 +8,6 @@ license.workspace = true
 repository.workspace = true
 keywords = ["noisemaker", "shaders", "wgsl", "procedural", "generative"]
 categories = ["graphics", "rendering::data-formats"]
-include = ["Cargo.toml", "build.rs", "src/**", "catalog/**"]
+include = ["Cargo.toml", "build.rs", "src/**", "catalog/**", "legacy_catalog/**"]
 
 [dependencies]

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use noisemaker_dsl::compiler::{CompileOptions as DslCompileOptions, compile_graph};
 use noisemaker_dsl::js::math_round;
+use noisemaker_dsl::legacy_edition::LegacyEditionProvider;
 use noisemaker_dsl::palette::expand_palette_value;
 use noisemaker_dsl::program_state::{
     ProgramHost, convert_parameter_for_uniform, resolve_enum_value, write_uniform_aliases,
@@ -201,6 +202,8 @@ pub struct RuntimeOptions {
     pub texture_pooling: bool,
     /// The native effect hooks the pipeline runs.
     pub effects: EffectRegistry,
+    /// Optional host provider for authentic `shaders 1*` edition bundles.
+    pub legacy_edition_provider: Option<Rc<dyn LegacyEditionProvider>>,
 }
 
 impl Default for RuntimeOptions {
@@ -211,6 +214,7 @@ impl Default for RuntimeOptions {
             shader_overrides: Object::new(),
             texture_pooling: false,
             effects: EffectRegistry::default(),
+            legacy_edition_provider: None,
         }
     }
 }
@@ -220,12 +224,14 @@ fn compile_runtime_graph(
     registry: &Registry,
     source: &str,
     shader_overrides: &Object,
+    legacy_edition_provider: Option<Rc<dyn LegacyEditionProvider>>,
 ) -> Result<Graph, RenderError> {
     let value = compile_graph(
         source,
         registry,
         &DslCompileOptions {
             shader_overrides: shader_overrides.clone(),
+            legacy_edition_provider,
         },
     )
     .map_err(RenderError::Dsl)?;
@@ -243,7 +249,12 @@ pub fn create_runtime(
     source: &str,
     options: &RuntimeOptions,
 ) -> Result<Pipeline, RenderError> {
-    let graph = compile_runtime_graph(registry, source, &options.shader_overrides)?;
+    let graph = compile_runtime_graph(
+        registry,
+        source,
+        &options.shader_overrides,
+        options.legacy_edition_provider.clone(),
+    )?;
     let mut pipeline = Pipeline::new(
         graph,
         device.backend(),
@@ -268,7 +279,7 @@ pub fn recompile<'p>(
     shader_overrides: &Object,
 ) -> Option<&'p Graph> {
     let result = (|| -> Result<(), RenderError> {
-        let graph = compile_runtime_graph(registry, source, shader_overrides)?;
+        let graph = compile_runtime_graph(registry, source, shader_overrides, None)?;
         pipeline.recompile_graph(graph)?;
         Ok(())
     })();
@@ -401,6 +412,8 @@ pub struct CanvasRenderer {
     current_fps: f64,
     /// `_locale`, `_strings`.
     strings: EffectStrings,
+    /// Optional host provider for authentic `shaders 1*` edition bundles.
+    legacy_edition_provider: Option<Rc<dyn LegacyEditionProvider>>,
 }
 
 impl CanvasRenderer {
@@ -440,7 +453,14 @@ impl CanvasRenderer {
             fps_last_update: Instant::now(),
             current_fps: 0.0,
             strings: EffectStrings::default(),
+            legacy_edition_provider: None,
         }
+    }
+
+    /// Supply or clear an optional host [`LegacyEditionProvider`] for
+    /// `shaders 1*` programs.
+    pub fn set_legacy_edition_provider(&mut self, provider: Option<Rc<dyn LegacyEditionProvider>>) {
+        self.legacy_edition_provider = provider;
     }
 
     // ---------------------------------------------------------------- state
@@ -908,6 +928,7 @@ impl CanvasRenderer {
                 shader_overrides: options.shader_overrides.clone(),
                 texture_pooling: self.texture_pooling,
                 effects: self.effects.clone(),
+                legacy_edition_provider: self.legacy_edition_provider.clone(),
             },
         )
     }
@@ -922,8 +943,13 @@ impl CanvasRenderer {
         let previous_dsl = self.current_dsl.clone();
         self.current_dsl = dsl.to_owned();
         let result = if let Some(pipeline) = self.pipeline.as_mut() {
-            compile_runtime_graph(&self.registry, dsl, &options.shader_overrides)
-                .and_then(|graph| pipeline.recompile_graph(graph))
+            compile_runtime_graph(
+                &self.registry,
+                dsl,
+                &options.shader_overrides,
+                self.legacy_edition_provider.clone(),
+            )
+            .and_then(|graph| pipeline.recompile_graph(graph))
         } else {
             match self.create_runtime(dsl, options) {
                 Ok(mut pipeline) => {

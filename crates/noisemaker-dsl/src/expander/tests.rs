@@ -220,7 +220,10 @@ fn run_cases(spec: &Value, ref_is_1x: bool) -> Vec<Value> {
             source,
             input,
             &registry,
-            &CompileOptions { shader_overrides },
+            &CompileOptions {
+                shader_overrides,
+                ..Default::default()
+            },
         ) {
             Ok(graph) => {
                 let mut val = plain(&graph);

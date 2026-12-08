@@ -31,6 +31,7 @@ pub mod error_formatter;
 pub mod expander;
 pub mod js;
 pub mod jsmath;
+pub mod legacy_edition;
 pub mod lexer;
 pub mod migration;
 pub mod palette;

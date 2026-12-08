@@ -1,0 +1,20 @@
+{
+  "defaultLine": "1.5",
+  "lines": {
+    "1": "1.5.3",
+    "1.0": "1.0.351",
+    "1.5": "1.5.3"
+  },
+  "releases": {
+    "1.0.351": {
+      "noisemakerCommit": "b631fc2c37d75f4cedbdc5e760486f7ecd3a2ca8",
+      "portCommit": "3bdffb5",
+      "path": "1.0.351"
+    },
+    "1.5.3": {
+      "noisemakerCommit": "24250c8c69610017b1413ccb9dc29a627663a790",
+      "portCommit": "6cfa034",
+      "path": "1.5.3"
+    }
+  }
+}

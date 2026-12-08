@@ -970,3 +970,80 @@ fn demo_host_resolves_registered_portable_effects() {
     r.render(0.25).unwrap();
     assert_eq!(&output(r)[..4], &[0, 64, 0, 255]);
 }
+
+#[test]
+fn canvas_renderer_switches_bundled_legacy_editions_and_fails_closed() {
+    use noisemaker_dsl::JsError;
+    use noisemaker_dsl::legacy_edition::ERR_LEGACY_EDITION_UNAVAILABLE;
+    use noisemaker_gpu::RenderError;
+
+    let device = device();
+    let mut r = renderer(&device, 16);
+
+    let dsl_10 = "search synth3d, render\nshaders 1.0\nnoise3d().render3d().write(o0)\nrender(o0)";
+    compile(&mut r, dsl_10);
+    let pass_10 = r
+        .pipeline()
+        .unwrap()
+        .graph
+        .passes
+        .iter()
+        .find(|p| {
+            p.get_or_undefined("program")
+                .as_str()
+                .is_some_and(|s| s.contains("render3d"))
+        })
+        .expect("1.0 render3d pass");
+    assert!(
+        !pass_10
+            .get_or_undefined("inputs")
+            .get("analyticalGeo")
+            .is_undefined()
+    );
+    r.render(0.0).unwrap();
+    assert_eq!(r.pipeline_mut().unwrap().backend.device_errors(), 0);
+
+    let dsl_15 = "search synth3d, render\nshaders 1.5\nnoise3d().render3d().write(o0)\nrender(o0)";
+    compile(&mut r, dsl_15);
+    let pass_15 = r
+        .pipeline()
+        .unwrap()
+        .graph
+        .passes
+        .iter()
+        .find(|p| {
+            p.get_or_undefined("program")
+                .as_str()
+                .is_some_and(|s| s.contains("render3d"))
+        })
+        .expect("1.5 render3d pass");
+    assert!(
+        pass_15
+            .get_or_undefined("inputs")
+            .get("analyticalGeo")
+            .is_undefined()
+    );
+    r.render(0.0).unwrap();
+    assert_eq!(r.pipeline_mut().unwrap().backend.device_errors(), 0);
+
+    // Unavailable exact version must fail closed and keep the live 1.5 pipeline intact.
+    let dsl_missing = "search synth\nshaders 1.12.400\nnoise().write(o0)\nrender(o0)";
+    let err = r
+        .compile(dsl_missing, &CompileOptions::default())
+        .expect_err("shaders 1.12.400 must fail closed");
+    match err {
+        RenderError::Dsl(JsError::Thrown(v)) => {
+            assert_eq!(v.get("code").as_str(), Some(ERR_LEGACY_EDITION_UNAVAILABLE));
+        }
+        other => panic!("expected ERR_LEGACY_EDITION_UNAVAILABLE, got {other:?}"),
+    }
+    assert_eq!(r.current_dsl(), dsl_15);
+    r.render(0.1).unwrap();
+    assert_eq!(r.pipeline_mut().unwrap().backend.device_errors(), 0);
+
+    // Reloading back to 2.x works cleanly.
+    let dsl_2x = "search synth3d, render\nnoise3d().render3d().write(o0)\nrender(o0)";
+    compile(&mut r, dsl_2x);
+    r.render(0.2).unwrap();
+    assert_eq!(r.pipeline_mut().unwrap().backend.device_errors(), 0);
+}

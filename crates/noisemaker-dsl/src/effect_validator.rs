@@ -34,7 +34,6 @@ const UI_CONTROLS: &[&str] = &[
 const INPUT_TEXTURE_TYPES: &[&str] = &["surface", "volume", "geometry"];
 const UNSET_BEHAVIORS: &[&str] = &["chain", "black", "own", "named"];
 const LOOP_LEVELS: &[&str] = &["noise", "exact"];
-const TILING_MODES: &[&str] = &["exact", "overlap", "none"];
 const COOPERATING_GROUP_KEYS: &[&str] = &["group", "role", "resources"];
 const COOPERATING_GROUP_ROLES: &[&str] =
     &["owner", "writer", "modifier", "consumer", "host-filled"];

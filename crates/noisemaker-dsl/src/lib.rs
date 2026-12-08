@@ -45,6 +45,7 @@ pub mod shaders_pragma;
 pub mod strings;
 pub mod tagged;
 pub mod tags;
+pub mod tiling_spec;
 pub mod transform;
 pub mod unparser;
 pub mod validator;

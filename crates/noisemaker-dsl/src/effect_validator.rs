@@ -1891,31 +1891,15 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
         ));
     }
 
-    let tiling = source.get("tiling");
-    if !tiling.is_undefined() && !includes(TILING_MODES, &tiling) {
-        errors.push(format!(
-            "\"tiling\" must be one of: {}",
-            TILING_MODES.join(", ")
-        ));
-    }
-    let tiling_reason = source.get("tilingReason");
-    if !tiling_reason.is_undefined() && !non_empty_string(&tiling_reason) {
-        errors.push("\"tilingReason\" must be a non-empty string".into());
-    }
-    let sampling_radius = source.get("samplingRadius");
-    if !sampling_radius.is_undefined() {
-        let valid = match &sampling_radius {
-            Value::Number(n) => n.is_finite() && *n >= 0.0,
-            Value::Object(_) => true,
-            _ => false,
-        };
-        if !valid {
-            errors.push(
-                "\"samplingRadius\" must be a non-negative finite number or expression object"
-                    .into(),
-            );
+    let tiling_errors = match &source {
+        Source::Plain(v) | Source::Instance { own: v, .. } => {
+            crate::tiling_spec::validate_tiling_declaration(v)
         }
-    }
+        Source::Merged(obj) => {
+            crate::tiling_spec::validate_tiling_declaration(&Value::Object(obj.clone()))
+        }
+    };
+    errors.extend(tiling_errors);
 
     let cooperating_groups = source.get("cooperatingGroups");
     if !cooperating_groups.is_undefined() {

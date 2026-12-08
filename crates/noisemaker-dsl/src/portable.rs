@@ -199,9 +199,8 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
             }
         }
     }
-    let tiling = member("tiling");
-    if !tiling.is_undefined() && !matches!(tiling.as_str(), Some("exact" | "overlap" | "none")) {
-        return Err(fail("tiling must be 'exact', 'overlap', or 'none'"));
+    if let Some(first_err) = crate::tiling_spec::validate_tiling_declaration(definition).into_iter().next() {
+        return Err(fail(first_err));
     }
     let loop_level = member("loopLevel");
     if !loop_level.is_undefined() && !matches!(loop_level.as_str(), Some("noise" | "exact")) {

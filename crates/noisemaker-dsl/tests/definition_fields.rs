@@ -23,9 +23,8 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
             "func": "metaEffect",
             "namespace": "user",
             "starter": true,
-            "tiling": "overlap",
-            "tilingReason": "uses 3x3 neighborhood",
-            "samplingRadius": 4,
+            "tiling": "none",
+            "tilingReason": "uses shared global state",
             "loopLevel": "exact",
             "includes": ["shared/hash.wgsl"],
             "cooperatingGroups": [
@@ -79,12 +78,11 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     let entry = reg
         .register_portable_effect(&def)
         .expect("register v2 portable effect");
-    assert_eq!(entry.def.get("tiling").as_str(), Some("overlap"));
+    assert_eq!(entry.def.get("tiling").as_str(), Some("none"));
     assert_eq!(
         entry.def.get("tilingReason").as_str(),
-        Some("uses 3x3 neighborhood")
+        Some("uses shared global state")
     );
-    assert_eq!(entry.def.get("samplingRadius").as_f64(), Some(4.0));
     assert_eq!(entry.def.get("loopLevel").as_str(), Some("exact"));
     assert_eq!(entry.def.get("version").as_f64(), Some(2.0));
     assert_eq!(
@@ -98,6 +96,85 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     assert!(is_seed_param("seed", mode));
     assert!(!is_seed_param("mode", mode));
     assert_eq!(get_uniform_category(custom_seed).as_str(), Some("random"));
+
+    let overlap_def = Value::from_json(
+        r##"{
+            "format": "noisemaker-portable-effect",
+            "version": 2,
+            "name": "OverlapEffect",
+            "func": "overlapEffect",
+            "namespace": "user",
+            "tiling": "overlap",
+            "samplingRadius": { "max": [{ "px": 4, "renderScale": true }, { "param": "radius", "scale": 2, "add": 1, "min": 0, "max": 32, "abs": true }] },
+            "loopLevel": "noise",
+            "globals": {
+                "radius": { "type": "float", "default": 2.0, "uniform": "radius" }
+            },
+            "shaders": {
+                "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" }
+            },
+            "passes": [
+                { "name": "p0", "program": "main", "inputs": {}, "outputs": { "fragColor": "outputTex" } }
+            ]
+        }"##,
+    )
+    .expect("valid overlap JSON");
+    assert!(validate_errors(&overlap_def).is_empty());
+    let overlap_entry = reg
+        .register_portable_effect(&overlap_def)
+        .expect("register overlap effect");
+    assert_eq!(overlap_entry.def.get("tiling").as_str(), Some("overlap"));
+}
+
+#[test]
+fn authoritative_sampling_radius_and_tiling_contradictions() {
+    let make = |func: &str, body: &str| {
+        Value::from_json(&format!(
+            r#"{{
+                "format": "noisemaker-portable-effect",
+                "version": 2,
+                "name": "{func}",
+                "func": "{func}",
+                "namespace": "user",
+                {body}
+                "shaders": {{ "main": {{ "wgsl": "@fragment fn main() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0); }}" }} }}
+            }}"#
+        ))
+        .expect("valid JSON")
+    };
+
+    let bad_cases = [
+        ("tilingReasonNoTiling", r#""tilingReason": "x", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("radiusNoTiling", r#""samplingRadius": 2, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactNonZeroRadius", r#""tiling": "exact", "samplingRadius": 1, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactWithReason", r#""tiling": "exact", "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("overlapWithReason", r#""tiling": "overlap", "samplingRadius": 2, "tilingReason": "nope", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("overlapMissingRadius", r#""tiling": "overlap", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("noneMissingReason", r#""tiling": "none", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("noneWithRadius", r#""tiling": "none", "tilingReason": "ok", "samplingRadius": 0, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("mixedRadiusForm", r#""tiling": "overlap", "samplingRadius": {"px": 2, "param": "r"}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("unknownPxKey", r#""tiling": "overlap", "samplingRadius": {"px": 2, "extra": 1}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("unknownParam", r#""tiling": "overlap", "samplingRadius": {"param": "missing"}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("minGtMax", r#""tiling": "overlap", "samplingRadius": {"param": "r", "min": 10, "max": 5}, "globals": {"r": {"type": "float", "default": 1}}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("combineExtraKey", r#""tiling": "overlap", "samplingRadius": {"max": [{"px": 1}], "scale": 2}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("combineEmpty", r#""tiling": "overlap", "samplingRadius": {"sum": []}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactPersistent", r#""tiling": "exact", "textures": {"st": {"width": "screen", "height": "screen", "persistent": true}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactGlobal", r#""tiling": "exact", "textures": {"global_st": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactFeedback", r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","inputs":{"p":"feedback"},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactDrawPoints", r#""tiling": "exact", "globals": {}, "passes": [{"name":"p0","program":"main","drawMode":"points","inputs":{},"outputs":{"fragColor":"outputTex"}}],"#),
+        ("exactFrameHistory", r#""tiling": "exact", "textures": {"buf": {"width": "screen", "height": "screen"}}, "globals": {}, "passes": [{"name":"step","program":"main","inputs":{"p":"buf"},"outputs":{"fragColor":"buf"}},{"name":"out","program":"main","inputs":{"s":"buf"},"outputs":{"fragColor":"outputTex"}}],"#),
+    ];
+
+    for (name, body) in bad_cases {
+        let def = make(name, body);
+        let errs = validate_errors(&def);
+        assert!(!errs.is_empty(), "validate_effect_definition should reject {name}");
+        let mut reg = Registry::with_catalog();
+        assert!(
+            reg.register_portable_effect(&def).is_err(),
+            "register_portable_effect should reject {name}"
+        );
+    }
 }
 
 #[test]

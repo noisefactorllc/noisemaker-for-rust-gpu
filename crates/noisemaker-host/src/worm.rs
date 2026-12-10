@@ -77,9 +77,20 @@ impl SeededRng {
         self.next_u32() as f64 / 4294967295.0
     }
 
-    /// `int(min, max)`: `min + (next() % (max - min + 1))`.
+    /// `int(min, max)`: truncated, swapped bounds; 0 for non-finite bounds
+    /// and `lo` when the span is at most one.
     pub fn int(&mut self, min: f64, max: f64) -> f64 {
-        min + (self.next_u32() as f64 % (max - min + 1.0))
+        let draw = self.next_u32() as f64;
+        let lo = js::math_min(min, max).trunc();
+        let hi = js::math_max(min, max).trunc();
+        if !lo.is_finite() || !hi.is_finite() {
+            return 0.0;
+        }
+        let span = hi - lo + 1.0;
+        if !span.is_finite() || span <= 1.0 {
+            return lo;
+        }
+        lo + (draw % span)
     }
 
     /// `normal(mean, std)`: Box-Muller.
@@ -251,12 +262,13 @@ pub enum TraceOutcome {
     Failed,
 }
 
-/// The reference stops with a RangeError (or exhausts the page) beyond
-/// these: more worms than a JavaScript array of worm objects can hold in
-/// practice, more segments than any browser finishes.
-pub const MAX_TRACE_WORMS: f64 = 16777216.0;
-/// See [`MAX_TRACE_WORMS`].
-pub const MAX_TRACE_SEGMENTS: f64 = 4294967296.0;
+/// `MAX_FLOW_FREQ`: the reference rejects a flow frequency above this.
+pub const MAX_FLOW_FREQ: f64 = 4096.0;
+/// `MAX_WORM_COUNT`: the reference rejects a worm count above this.
+pub const MAX_TRACE_WORMS: f64 = 1_000_000.0;
+/// `MAX_WORM_ITERATIONS`: the reference rejects an iteration count above
+/// this.
+pub const MAX_WORM_ITERATIONS: f64 = 1_000_000.0;
 
 struct Worm {
     x: f64,
@@ -276,6 +288,9 @@ pub fn trace_worms<C: Canvas2d + ?Sized>(
     is_cancelled: &mut dyn FnMut() -> bool,
     on_progress: &mut dyn FnMut(&mut C),
 ) -> TraceOutcome {
+    if opts.width == 0 || opts.height == 0 {
+        return TraceOutcome::Failed;
+    }
     let width = opts.width as f64;
     let height = opts.height as f64;
     let mut rng = SeededRng::new(opts.seed);
@@ -283,19 +298,57 @@ pub fn trace_worms<C: Canvas2d + ?Sized>(
     let max_dim = js::math_max(width, height);
     let stride_scale = max_dim / 1024.0;
 
+    let safe_flow_freq = if opts.flow_freq.is_finite() && opts.flow_freq > 0.0 {
+        opts.flow_freq
+    } else {
+        0.0
+    };
+    if safe_flow_freq > MAX_FLOW_FREQ {
+        return TraceOutcome::Failed;
+    }
     let mut field_rng = SeededRng::new(opts.seed * 31337.0);
     let Some(flow_field) =
-        value_noise_field(opts.width, opts.height, opts.flow_freq, &mut field_rng)
+        value_noise_field(opts.width, opts.height, safe_flow_freq, &mut field_rng)
     else {
         return TraceOutcome::Failed;
     };
 
-    let count = js::math_max(1.0, (max_dim * opts.density).floor());
+    let safe_density = if opts.density.is_finite() && opts.density > 0.0 {
+        opts.density
+    } else {
+        0.0
+    };
+    let safe_duration = if opts.duration.is_finite() && opts.duration > 0.0 {
+        opts.duration
+    } else {
+        0.0
+    };
+    let safe_kink = if opts.kink.is_finite() {
+        opts.kink
+    } else {
+        0.0
+    };
+    let safe_stride = if opts.stride.is_finite() {
+        opts.stride
+    } else {
+        0.0
+    };
+    let safe_stride_deviation = if opts.stride_deviation.is_finite() {
+        opts.stride_deviation
+    } else {
+        0.0
+    };
+    let safe_line_width = if opts.line_width.is_finite() && opts.line_width > 0.0 {
+        opts.line_width
+    } else {
+        1.0
+    };
+    let count = js::math_max(1.0, (max_dim * safe_density).floor());
     if count > MAX_TRACE_WORMS {
         return TraceOutcome::Failed;
     }
-    let iterations = js::math_max(1.0, (min_dim.sqrt() * opts.duration).floor());
-    if count * iterations > MAX_TRACE_SEGMENTS {
+    let iterations = js::math_max(1.0, (min_dim.sqrt() * safe_duration).floor());
+    if iterations > MAX_WORM_ITERATIONS {
         return TraceOutcome::Failed;
     }
 
@@ -308,13 +361,40 @@ pub fn trace_worms<C: Canvas2d + ?Sized>(
     while i < count {
         let x = rng.float() * width;
         let y = rng.float() * height;
-        let stride = rng.normal(opts.stride, opts.stride_deviation) * stride_scale;
+        let raw_stride = rng.normal(safe_stride, safe_stride_deviation) * stride_scale;
+        let stride = if raw_stride.is_finite() {
+            raw_stride
+        } else {
+            0.0
+        };
         let rot = if obedient {
             shared_rot
         } else {
             rng.float() * TAU
         };
-        let color = (opts.color_fn)(&mut rng, worms.len());
+        let raw_color = (opts.color_fn)(&mut rng, worms.len());
+        let color = WormColor {
+            r: if raw_color.r.is_finite() {
+                raw_color.r
+            } else {
+                0.0
+            },
+            g: if raw_color.g.is_finite() {
+                raw_color.g
+            } else {
+                0.0
+            },
+            b: if raw_color.b.is_finite() {
+                raw_color.b
+            } else {
+                0.0
+            },
+            a: if raw_color.a.is_finite() {
+                raw_color.a
+            } else {
+                1.0
+            },
+        };
         worms.push(Worm {
             x,
             y,
@@ -327,7 +407,7 @@ pub fn trace_worms<C: Canvas2d + ?Sized>(
 
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
-    ctx.set_line_width(opts.line_width);
+    ctx.set_line_width(safe_line_width);
 
     for (w, worm) in worms.iter().enumerate() {
         if is_cancelled() {
@@ -356,11 +436,14 @@ pub fn trace_worms<C: Canvas2d + ?Sized>(
             let fx = (((wx % width) + width) % width).floor();
             let fy = (((wy % height) + height) % height).floor();
             let field_val = flow_field.at(fy * width + fx);
-            let mut angle = field_val * TAU * opts.kink;
+            let mut angle = field_val * TAU * safe_kink;
             angle += if obedient { shared_rot } else { worm.rot };
 
             let new_x = wx + js::sin(angle) * worm.stride;
             let new_y = wy + js::cos(angle) * worm.stride;
+            if !new_x.is_finite() || !new_y.is_finite() {
+                break;
+            }
 
             let mut style = prefix.clone();
             style.push_str(&js::number_to_string(a * exposure));
@@ -421,5 +504,142 @@ mod tests {
             assert_eq!(got, words, "seed {seed}");
             assert_eq!(rng.float(), float, "seed {seed}");
         }
+    }
+
+    struct NullCanvas {
+        strokes: usize,
+        styles: Vec<String>,
+    }
+    impl Canvas2d for NullCanvas {
+        fn width(&self) -> u32 {
+            1
+        }
+        fn height(&self) -> u32 {
+            1
+        }
+        fn clear_rect(&mut self, _: f64, _: f64, _: f64, _: f64) {}
+        fn set_line_cap(&mut self, _: &str) {}
+        fn set_line_join(&mut self, _: &str) {}
+        fn set_line_width(&mut self, _: f64) {}
+        fn set_stroke_style(&mut self, style: &str) {
+            self.styles.push(style.to_string());
+        }
+        fn begin_path(&mut self) {}
+        fn move_to(&mut self, _: f64, _: f64) {}
+        fn line_to(&mut self, _: f64, _: f64) {}
+        fn stroke(&mut self) {
+            self.strokes += 1;
+        }
+    }
+
+    fn trace(
+        width: u32,
+        height: u32,
+        flow_freq: f64,
+        density: f64,
+        duration: f64,
+    ) -> (TraceOutcome, usize) {
+        let mut color = |_: &mut SeededRng, _: usize| WormColor {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let mut canvas = NullCanvas {
+            strokes: 0,
+            styles: Vec::new(),
+        };
+        let outcome = trace_worms(
+            &mut canvas,
+            WormTraceOptions {
+                width,
+                height,
+                seed: 1.0,
+                density,
+                kink: 0.0,
+                stride: 1.0,
+                stride_deviation: 0.0,
+                duration,
+                behavior: WormBehavior::Obedient,
+                flow_freq,
+                line_width: 1.0,
+                color_fn: &mut color,
+            },
+            &mut || false,
+            &mut |_| {},
+        );
+        (outcome, canvas.strokes)
+    }
+
+    #[test]
+    fn rejects_values_above_the_reference_limits() {
+        assert_eq!(trace(16, 16, 4097.0, 0.0, 0.0).0, TraceOutcome::Failed);
+        assert_eq!(trace(2_000_000, 1, 4.0, 1.0, 0.0).0, TraceOutcome::Failed);
+        assert_eq!(
+            trace(u32::MAX, u32::MAX, 4.0, 0.0, 20.0).0,
+            TraceOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn clamps_nonpositive_flow_frequency_instead_of_rejecting_it() {
+        assert_eq!(trace(2, 2, -1.0, 0.0, 0.0).0, TraceOutcome::Completed);
+    }
+
+    #[test]
+    fn non_finite_density_still_draws_the_reference_single_worm() {
+        let (outcome, strokes) = trace(2, 2, 0.0, f64::NAN, 1.0);
+        assert_eq!(outcome, TraceOutcome::Completed);
+        assert_eq!(strokes, 1);
+    }
+
+    #[test]
+    fn nonpositive_flow_frequency_draws_the_same_worm_as_zero() {
+        assert_eq!(trace(2, 2, 0.0, 0.0, 0.0).1, trace(2, 2, -1.0, 0.0, 0.0).1);
+    }
+
+    #[test]
+    fn int_matches_the_reference_edges() {
+        assert_eq!(SeededRng::new(7.0).int(0.0, 10.0), 2.0);
+        assert_eq!(SeededRng::new(7.0).int(10.0, 0.0), 2.0);
+        assert_eq!(SeededRng::new(7.0).int(f64::NEG_INFINITY, 5.0), 0.0);
+        assert_eq!(SeededRng::new(7.0).int(5.0, 5.0), 5.0);
+        assert_eq!(SeededRng::new(7.0).int(0.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn non_finite_stride_and_color_are_clamped_like_the_reference() {
+        let mut canvas = NullCanvas {
+            strokes: 0,
+            styles: Vec::new(),
+        };
+        let mut color = |_: &mut SeededRng, _: usize| WormColor {
+            r: f64::NAN,
+            g: f64::INFINITY,
+            b: f64::NEG_INFINITY,
+            a: f64::NAN,
+        };
+        let outcome = trace_worms(
+            &mut canvas,
+            WormTraceOptions {
+                width: 2,
+                height: 2,
+                seed: 1.0,
+                density: 0.0,
+                kink: 0.0,
+                stride: f64::MAX,
+                stride_deviation: 0.0,
+                duration: 1.0,
+                behavior: WormBehavior::Obedient,
+                flow_freq: 0.0,
+                line_width: 1.0,
+                color_fn: &mut color,
+            },
+            &mut || false,
+            &mut |_| {},
+        );
+        assert_eq!(outcome, TraceOutcome::Completed);
+        assert_eq!(canvas.strokes, 1);
+        assert_eq!(canvas.styles[0], "rgba(0, 0, 0, 0)");
     }
 }

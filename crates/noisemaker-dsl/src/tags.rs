@@ -17,7 +17,6 @@ use crate::error::JsError;
 use crate::lexer::TokenType;
 use crate::lexer::is_reserved_keyword;
 use crate::registry::Registry;
-use crate::unparser::jsv::object_member;
 use crate::value::{Object, Value};
 
 /// One entry of `TAG_DEFINITIONS`.
@@ -175,19 +174,12 @@ pub fn tag_definitions_value() -> Value {
     Value::Object(o)
 }
 
-/// `getTagDefinition(tagId)`: `TAG_DEFINITIONS[tagId] || null`. A property
-/// read, so the names of `Object.prototype` members (`constructor`,
-/// `toString`, ...) return those inherited members, as in the reference.
+/// `getTagDefinition(tagId)`: look up a registered tag definition.
 pub fn get_tag_definition(tag_id: &str) -> Value {
-    let Value::Object(table) = tag_definitions_value() else {
-        unreachable!()
-    };
-    let found = object_member(&table, tag_id);
-    if found.is_truthy() {
-        found
-    } else {
-        Value::Null
-    }
+    TAG_DEFINITIONS
+        .iter()
+        .find(|tag| tag.id == tag_id)
+        .map_or(Value::Null, TagDefinition::to_value)
 }
 
 /// The result of `validateTags`.
@@ -428,7 +420,7 @@ mod tests {
             Some("Blur and softening")
         );
         assert!(get_tag_definition("nope").is_null());
-        assert!(matches!(get_tag_definition("toString"), Value::Function(_)));
+        assert!(get_tag_definition("toString").is_null());
     }
 
     #[test]

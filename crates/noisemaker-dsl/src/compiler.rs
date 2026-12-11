@@ -51,6 +51,16 @@ pub fn compile_graph(
     registry: &Registry,
     options: &CompileOptions,
 ) -> Result<Value, JsError> {
+    compile_graph_with_edition(source, registry, options).map(|(graph, _)| graph)
+}
+
+/// Compile a graph and return the isolated registry used for a legacy edition.
+/// A live host can use it to interpret edits to that program's parameters.
+pub fn compile_graph_with_edition(
+    source: &str,
+    registry: &Registry,
+    options: &CompileOptions,
+) -> Result<(Value, Option<Registry>), JsError> {
     // Stage 1: parse and validate the DSL (`compile(source)` of lang/index.js).
     let tokens = crate::lexer::lex(source)?;
     let ast = crate::parser::parse_with_registry(&tokens, registry)?;
@@ -58,15 +68,13 @@ pub fn compile_graph(
         let (legacy_registry, _resolution) =
             registry.for_legacy_edition(requested, options.legacy_edition_provider.as_deref())?;
         let compilation_result = crate::validator::validate(&ast, &legacy_registry)?;
-        return compile_graph_from_validated(
-            source,
-            &compilation_result,
-            &legacy_registry,
-            options,
-        );
+        let graph =
+            compile_graph_from_validated(source, &compilation_result, &legacy_registry, options)?;
+        return Ok((graph, Some(legacy_registry)));
     }
     let compilation_result = crate::validator::validate(&ast, registry)?;
-    compile_graph_from_validated(source, &compilation_result, registry, options)
+    let graph = compile_graph_from_validated(source, &compilation_result, registry, options)?;
+    Ok((graph, None))
 }
 
 /// `compileGraph` from its stage-1 result: `compilation_result` is the
@@ -79,6 +87,7 @@ pub fn compile_graph_from_validated(
     options: &CompileOptions,
 ) -> Result<Value, JsError> {
     check_diagnostics(compilation_result)?;
+    check_camera_plan_members(compilation_result)?;
 
     // Stage 2: expand the logical graph into render passes.
     let expansion = crate::expander::expand(
@@ -109,24 +118,80 @@ pub fn compile_graph_from_validated(
     graph.insert("textures", Value::Object(textures));
     // Which surface to present to the screen (e.g. 'o0', 'o2').
     graph.insert("renderSurface", expansion.render_surface);
+    graph.insert("camera", default_program_camera());
     // Per-step external texture bindings (e.g. imageTex_step_0).
     graph.insert("mediaSteps", Value::Array(expansion.media_steps));
-    if let Some(shaders) = compilation_result.get("shaders").as_str() {
-        graph.insert("shaders", Value::String(shaders.to_owned()));
+    for key in ["gamut", "shaders"] {
+        let value = compilation_result.get(key);
+        graph.insert(
+            key,
+            if value.is_undefined() {
+                Value::Null
+            } else {
+                value.clone()
+            },
+        );
     }
     if !expansion.element_keys.is_empty() {
         graph.insert("elementKeys", Value::Object(expansion.element_keys));
     }
-    if !expansion.step_state_keys.is_empty() {
-        graph.insert("stepStateKeys", Value::Object(expansion.step_state_keys));
+    graph.insert("stepStateKeys", Value::Object(expansion.step_state_keys));
+    Ok(Value::Object(graph))
+}
+
+// The shared camera lookup traverses plans before expansion, including when
+// the program uses the default camera.
+fn check_camera_plan_members(compilation: &Value) -> Result<(), JsError> {
+    fn items(value: &Value) -> Result<&[Value], JsError> {
+        match value {
+            Value::Array(values) => Ok(values),
+            Value::Null | Value::Undefined | Value::String(_) => Ok(&[]),
+            other => {
+                let kind = match other {
+                    Value::Number(_) => format!("number {}", js_string(other)),
+                    Value::Bool(_) => format!("boolean {}", js_string(other)),
+                    _ => "object".into(),
+                };
+                Err(JsError::type_error(format!(
+                    "{kind} is not iterable (cannot read property Symbol(Symbol.iterator))"
+                )))
+            }
+        }
     }
-    if !expansion.cooperating_bindings.is_empty() {
-        graph.insert(
-            "cooperatingBindings",
-            Value::Array(expansion.cooperating_bindings),
+    for plan in items(compilation.get("plans"))? {
+        for step in items(member(plan, "chain")?)? {
+            member(step, "op")?;
+        }
+    }
+    Ok(())
+}
+
+/// Default camera metadata for ordinary effect graphs, from the shared camera contract.
+fn default_program_camera() -> Value {
+    let mut fields = Object::new();
+    for (name, components) in [
+        ("pos", [0.0, 0.0, 5.0]),
+        ("target", [0.0, 0.0, 0.0]),
+        ("up", [0.0, 1.0, 0.0]),
+    ] {
+        fields.insert(
+            name,
+            Value::Array(components.into_iter().map(Value::Number).collect()),
         );
     }
-    Ok(Value::Object(graph))
+    for (name, value) in [
+        ("fov", 60.0),
+        ("height", 2.0),
+        ("near", 0.1),
+        ("far", 1000.0),
+    ] {
+        fields.insert(name, Value::Number(value));
+    }
+    let mut camera = Object::new();
+    camera.insert("source", Value::from("default"));
+    camera.insert("fields", Value::Object(fields));
+    camera.insert("bound", Value::Array(Vec::new()));
+    Value::Object(camera)
 }
 
 /// `compileGraph`'s handling of the validator's diagnostics: warnings are logged
@@ -218,7 +283,15 @@ pub fn extract_texture_specs(
         spec.insert("height", or_default("height", "screen"));
         spec.insert("format", or_default("format", "rgba16f"));
         // copyDst lets chain handoffs and external uploads write the texture.
-        spec.insert("usage", usage_2d());
+        let usage = effect_spec.get("usage");
+        spec.insert(
+            "usage",
+            if usage.is_truthy() {
+                usage.clone()
+            } else {
+                usage_2d()
+            },
+        );
         if effect_spec.get("is3D").is_truthy() {
             let depth = effect_spec.get("depth");
             let width = effect_spec.get("width");
@@ -267,6 +340,9 @@ pub fn extract_texture_specs(
             continue;
         }
         for tex_id in js_values(outputs) {
+            if !matches!(tex_id, Value::String(_)) {
+                continue;
+            }
             if starts_with(&tex_id, "texId", "global_")? {
                 continue;
             }
@@ -279,6 +355,43 @@ pub fn extract_texture_specs(
             spec.insert("height", Value::from("screen"));
             spec.insert("format", Value::from("rgba16f"));
             spec.insert("usage", usage_2d());
+            textures.insert(key, Value::Object(spec));
+        }
+    }
+    // Storage-only targets may be undeclared and still need physical textures.
+    for pass in passes {
+        let storage = member(pass, "storageTextures")?;
+        if !storage.is_truthy() {
+            continue;
+        }
+        for tex_id in js_values(storage) {
+            let Value::String(key) = tex_id else {
+                continue;
+            };
+            if key.starts_with("global_") {
+                continue;
+            }
+            if let Some(Value::Object(existing)) = textures.get_mut(&key) {
+                if let Some(Value::Array(usage)) = existing.get_mut("usage")
+                    && !usage.iter().any(|entry| is_str(entry, "storage"))
+                {
+                    usage.push(Value::from("storage"));
+                }
+                continue;
+            }
+            let mut spec = Object::new();
+            spec.insert("width", Value::from("screen"));
+            spec.insert("height", Value::from("screen"));
+            spec.insert("format", Value::from("rgba16f"));
+            spec.insert(
+                "usage",
+                Value::Array(
+                    ["render", "sample", "storage", "copySrc", "copyDst"]
+                        .into_iter()
+                        .map(Value::from)
+                        .collect(),
+                ),
+            );
             textures.insert(key, Value::Object(spec));
         }
     }

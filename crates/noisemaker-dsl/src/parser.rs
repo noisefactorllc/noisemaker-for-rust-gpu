@@ -1117,6 +1117,18 @@ impl<'a> Parser<'a> {
         let mut vars: Vec<Value> = Vec::new();
         let mut render = Value::Null;
         let mut trailing_comments: Vec<String> = Vec::new();
+        let mut directive_comments = Object::new();
+        let mut keep_directive_comments = |keyword: &str, comments: Vec<String>| {
+            if !comments.is_empty() {
+                let mut existing = directive_comments
+                    .get(keyword)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                existing.extend(comments.into_iter().map(Value::from));
+                directive_comments.insert(keyword, Value::Array(existing));
+            }
+        };
 
         while self.peek()?.kind != TokenType::Eof {
             if self.peek()?.kind == TokenType::Semicolon {
@@ -1143,11 +1155,13 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.parse_search_directive()?;
+                keep_directive_comments("search", leading_comments);
                 continue;
             }
             if self.is_shaders_directive_start() {
                 let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_shaders_directive(has_statements)?;
+                keep_directive_comments("shaders", leading_comments);
                 continue;
             }
             if self.peek()?.kind == TokenType::Render {
@@ -1212,6 +1226,9 @@ impl<'a> Parser<'a> {
         }
         if !trailing_comments.is_empty() {
             program.insert("trailingComments", comments_value(trailing_comments));
+        }
+        if !directive_comments.is_empty() {
+            program.define_hidden("directiveComments", Value::Object(directive_comments));
         }
 
         let search_order: Vec<Value> = program_search_order

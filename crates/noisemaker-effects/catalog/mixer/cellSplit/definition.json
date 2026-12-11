@@ -10,11 +10,14 @@
     "noise"
   ],
   "globals": {
-    "tex": {
+    "blendTex": {
       "type": "surface",
       "default": "none",
+      "unset": "black",
       "ui": {
-        "label": "source b"
+        "label": "source b",
+        "control": "surface",
+        "category": "input"
       }
     },
     "invert": {
@@ -95,12 +98,17 @@
       "program": "cellSplit",
       "inputs": {
         "inputTex": "inputTex",
-        "tex": "tex"
+        "tex": "blendTex"
       },
       "outputs": {
         "fragColor": "outputTex"
       }
     }
   ],
-  "defaultProgram": "search mixer, synth\n\nsolid(color: #000000)\n.write(o0)\n\nnoise()\n.cellSplit(invert: sourceB)\n.write(o1)\n"
+  "paramAliases": {
+    "tex": "blendTex"
+  },
+  "defaultProgram": "search mixer, synth\n\nsolid(color: #000000)\n.write(o0)\n\nnoise()\n.cellSplit(invert: sourceB)\n.write(o1)\n",
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

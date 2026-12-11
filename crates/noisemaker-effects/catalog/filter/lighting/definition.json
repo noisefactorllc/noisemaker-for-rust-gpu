@@ -79,7 +79,7 @@
       }
     },
     "shininess": {
-      "type": "float",
+      "type": "int",
       "default": 64,
       "uniform": "shininess",
       "min": 8,
@@ -162,12 +162,14 @@
         }
       }
     },
-    "heightMap": {
+    "heightTex": {
       "type": "surface",
       "default": "inputTex",
+      "unset": "chain",
       "ui": {
         "label": "height map",
-        "category": "general"
+        "category": "input",
+        "control": "surface"
       }
     }
   },
@@ -177,12 +179,18 @@
       "program": "lighting",
       "inputs": {
         "inputTex": "inputTex",
-        "heightMap": "heightMap"
+        "heightMap": "heightTex"
       },
       "outputs": {
         "fragColor": "outputTex"
       }
     }
   ],
-  "defaultProgram": "search filter, synth\n\nnoise(ridges: true)\n.lighting(normalStrength: 2)\n.write(o0)"
+  "paramAliases": {
+    "heightMap": "heightTex"
+  },
+  "defaultProgram": "search filter, synth\n\nnoise(ridges: true)\n.lighting(normalStrength: 2)\n.write(o0)",
+  "tiling": "none",
+  "tilingReason": "applies resolution-proportional refraction and reflection UV offsets",
+  "loopLevel": "exact"
 }

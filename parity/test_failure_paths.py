@@ -43,6 +43,7 @@ exports.chromium = { launch: async () => {
         self.pin = subprocess.run(git + ['rev-parse', 'HEAD'], check=True, capture_output=True,
                                   text=True).stdout.strip()
         self.write('parity/reference.json', json.dumps({'commit': self.pin}))
+        self.write('parity/fixture-routing.json', '{}')
         self.env = dict(os.environ, NM_REFERENCE_ROOT=str(self.reference))
         # A real, informative PNG with hand-selected black and white pixels.
         image = Image.new('RGBA', (2, 2))
@@ -94,6 +95,9 @@ const paths = readFileSync(args[args.indexOf('--list') + 1], 'utf8').trim().spli
 if (process.env.MINT_OUTPUT !== '0') {
   for (const path of paths) copyFileSync('pixels.png', join(args[0], basename(path, '.dsl') + '.golden.png'));
 }
+if (args.includes('--legacy-edition') && process.env.MINT_LEGACY_RC) {
+  process.exit(Number(process.env.MINT_LEGACY_RC));
+}
 process.exit(Number(process.env.MINT_RC || 0));
 ''')
 
@@ -119,6 +123,23 @@ process.exit(Number(process.env.MINT_RC || 0));
         result, rows = self.sweep(MINT_RC='7')
         self.assertEqual([r['bucket'] for r in rows], ['MISSING', 'MISSING'])
         self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_failed_legacy_mint_invalidates_the_selected_goldens(self):
+        self.fake_minter()
+        self.write('parity/programs/cnd_caustic.dsl', 'search synth\nnoise().write(o0)\nrender(o0)\n')
+        self.write('parity/fixture-routing.json', json.dumps({
+            'cnd_caustic': {'status': 'legacy-edition', 'migrationDirective': 'shaders 1'},
+        }))
+        shutil.copyfile(self.root / 'pixels.png', self.out / 'cnd_caustic.golden.png')
+        result = self.run_script(sys.executable, 'parity/sweep.py', 'first', 'cnd_caustic', MINT_LEGACY_RC='7')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('mint failed', result.stderr)
+        rows = json.loads((self.out / 'ledger.json').read_text())
+        self.assertEqual([(r['program'], r['bucket']) for r in rows],
+                         [('first', 'MISSING'), ('cnd_caustic', 'MISSING')])
+        legacy_dsl = self.out / 'legacy-inputs/cnd_caustic.dsl'
+        self.assertEqual(legacy_dsl.read_text(),
+                         'search synth\nshaders 1.5.3\nnoise().write(o0)\nrender(o0)\n')
 
     def test_failed_candidate_with_valid_output_still_fails(self):
         self.fake_minter()
@@ -154,6 +175,7 @@ export const compileGraph = () => { throw new Error('fixture compile failed'); }
 ''')
         self.write('reference/shaders/src/lang/std_enums.js', 'export const stdEnums = {};')
         self.write('reference/shaders/src/lang/effectAliases.js', 'export const registerEffectAlias = () => {};')
+        self.write('reference/shaders/src/lang/paramAliases.js', 'export const registerParamAliases = () => {};')
         self.write('reference/shaders/effects/manifest.json', '{}')
         # Only browser operations are doubled. bootstrapReference, compile
         # invocation, repair loop and filesystem cleanup execute normally.
@@ -225,6 +247,28 @@ export class BrowserSession {
         self.assertEqual(counts['strict'], 0)
         self.assertEqual(counts['missing'], 2)
         self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_summary_reports_experimental_fixture_without_executing_it(self):
+        self.fake_minter()
+        self.seed()
+        directive = 'camera(pos: [0, 0, 2], target: [0, 0, 0])'
+        self.write('parity/fixture-routing.json', json.dumps({
+            'second': {'status': 'excluded-experimental', 'migrationDirective': directive},
+        }))
+        ledger = self.root / 'kept-ledger.json'
+        result, counts = self.summary(NM_PARITY_LEDGER_KEEP=str(ledger))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((counts['executed'], counts['exact']), (1, 1))
+        self.assertEqual(counts['excluded_experimental'], 1)
+        rows = json.loads(ledger.read_text())
+        self.assertEqual(rows[1], {
+            'program': 'second', 'verdict': 'EXCLUDED-EXPERIMENTAL',
+            'migrationDirective': directive, 'bucket': 'EXCLUDED-EXPERIMENTAL',
+        })
+        mint_paths = (self.out / 'mint-list.txt').read_text().splitlines()
+        self.assertEqual([Path(path).name for path in mint_paths], ['first.dsl'])
+        render_entries = json.loads((self.out / 'render-manifest.json').read_text())
+        self.assertEqual([Path(entry['dsl']).stem for entry in render_entries], ['first'])
 
     def test_summary_excludes_pixels_from_failed_candidate_process(self):
         self.fake_minter()

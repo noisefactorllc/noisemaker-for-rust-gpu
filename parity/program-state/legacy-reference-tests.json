@@ -1,0 +1,125 @@
+{
+ "referenceEdition": "1.5.3",
+ "scenarios": [
+  {
+   "name": "define-variants:classicNoisedeck.noise",
+   "ops": [
+    {
+     "op": "effectProgram",
+     "effect": "classicNoisedeck.noise"
+    },
+    {
+     "op": "defineWalk",
+     "param": "colorMode",
+     "values": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      6
+     ]
+    },
+    {
+     "op": "defineWalk",
+     "param": "refractMode",
+     "values": [
+      0,
+      1,
+      2
+     ]
+    },
+    {
+     "op": "defineWalk",
+     "param": "loopOffset",
+     "values": [
+      10,
+      20,
+      30,
+      40,
+      50,
+      60,
+      70,
+      80,
+      90,
+      100,
+      110,
+      120,
+      200,
+      210,
+      300,
+      400,
+      410
+     ]
+    },
+    {
+     "op": "defineWalk",
+     "param": "metric",
+     "values": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    },
+    {
+     "op": "defineWalk",
+     "param": "type",
+     "values": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      10,
+      11
+     ]
+    },
+    {
+     "op": "toDsl"
+    }
+   ]
+  },
+  {
+   "name": "define-variants:classicNoisedeck.moodscape",
+   "ops": [
+    {
+     "op": "effectProgram",
+     "effect": "classicNoisedeck.moodscape"
+    },
+    {
+     "op": "defineWalk",
+     "param": "colorMode",
+     "values": [
+      0,
+      1,
+      2,
+      3
+     ]
+    },
+    {
+     "op": "defineWalk",
+     "param": "interp",
+     "values": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      10,
+      11
+     ]
+    },
+    {
+     "op": "toDsl"
+    }
+   ]
+  }
+ ]
+}

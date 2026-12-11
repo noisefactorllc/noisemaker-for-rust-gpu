@@ -119,9 +119,9 @@ pub fn test_card_png() -> &'static [u8] {
 mod tests {
     #[test]
     fn catalog_is_complete() {
-        assert_eq!(super::EFFECTS.len(), 210);
+        assert_eq!(super::EFFECTS.len(), 203);
         let programs: usize = super::EFFECTS.iter().map(|e| e.wgsl.len()).sum();
-        assert_eq!(programs, 308);
+        assert_eq!(programs, 302);
         assert!(
             super::effect("synth", "noise")
                 .unwrap()

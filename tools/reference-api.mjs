@@ -327,8 +327,13 @@ function apiCases (R) {
 
   // --- palettes.js -------------------------------------------------------
   const ts = Array.from({ length: 257 }, (_, i) => i / 256)
-  ts.push(-0, -1, 1.5, 2, 10, 0.1, 1 / 3, 2 / 3, 1e6, 1e10, 1e300, -1e300, Number.MIN_VALUE, Number.EPSILON, NaN, Infinity, -Infinity)
-  for (const name of Object.keys(R.palettes.PALETTES)) add('samplePaletteSweep', name, { name, ts })
+  ts.push(-0, -1, 1.5, 2, 10, 0.1, 1 / 3, 2 / 3, 1e6, 1e10, 1e300, -1e300, Number.MIN_VALUE, Number.EPSILON, Number.MAX_VALUE, -Number.MAX_VALUE)
+  for (const name of Object.keys(R.palettes.PALETTES)) {
+    add('samplePaletteSweep', name, { name, ts })
+    for (const t of [NaN, Infinity, -Infinity]) {
+      add('samplePalette', `${name}:${t}`, { name, t })
+    }
+  }
   for (const name of ['bogus', '', 'Grayscale', ...PROTO_NAMES]) add('samplePalette', name, { name, t: 0.5 })
 
   // --- lang/constants.js -------------------------------------------------
@@ -676,7 +681,10 @@ function portableScenarios () {
     edge({ starter: null }), edge({ starter: 0 }), edge({ starter: true }, 'edgeStarterTrue'), edge({ starter: false }, 'edgeStarterFalse')
   ])
   scenario('edge/passes', [
-    edge({ passes: {} }), edge({ passes: 'main' }), edge({ passes: [{}] }), edge({ passes: [{ program: '' }] }), edge({ passes: [{ program: 3 }] }),
+    edge({ passes: {} }),
+    edge({ version: 2, passes: { main: { program: 'main' } } }),
+    edge({ formatVersion: 2, passes: { main: { program: 'main' } } }),
+    edge({ passes: 'main' }), edge({ passes: [{}] }), edge({ passes: [{ program: '' }] }), edge({ passes: [{ program: 3 }] }),
     edge({ passes: [[]] }), edge({ passes: [{ program: 'main', inputs: [] }] }), edge({ passes: [{ program: 'main', inputs: { a: '  ' } }] }),
     edge({ passes: [{ program: 'main', inputs: null }] }), edge({ passes: [{ program: 'main', outputs: { a: 'outputTex', b: 3 } }] }),
     edge({ passes: [{ program: 'main', inputs: undefined, outputs: undefined }] }, 'edgeNoBindings'),
@@ -768,7 +776,7 @@ function probeName (def) {
 
 async function runScenario (s) {
   const R = await loadReference()
-  const renderer = i => (R.renderers[i] ??= new R.mod.CanvasRenderer())
+  const renderer = i => (R.renderers[i] ??= new R.mod.CanvasRenderer({ preferWebGPU: true }))
   renderer(0)
   for (const step of s.setup) {
     if (step.op === 'mergeIntoEnums') await R.enums.mergeIntoEnums(decode(step.source))

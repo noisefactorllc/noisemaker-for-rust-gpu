@@ -88,16 +88,40 @@ const MAX_AUTOMATION_DEPTH: i64 = 8;
 fn keep_element_id(node: &V, args: &V) -> Result<(), JsError> {
     if node.get_opt("type").is_str("String") && node.get_opt("_varRef").is_undefined() {
         let value = node.get("value")?;
-        if let Some(id) = value.as_str() {
-            let mut chars = id.chars();
-            if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                args.set("_id", value)?;
-            }
+        if value.as_str().is_some_and(is_element_id) {
+            args.set("_id", value)?;
         }
     }
     Ok(())
+}
+
+fn is_element_id(id: &str) -> bool {
+    let mut chars = id.bytes();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn collect_authored_ids(node: &Value, ids: &mut HashSet<String>) {
+    match node {
+        Value::Array(items) => {
+            for item in items {
+                collect_authored_ids(item, ids);
+            }
+        }
+        Value::Object(props) if node.get("type").as_str() != Some("PartDecl") => {
+            for id in [node.get("_id"), node.get("kwargs").get("_id")] {
+                if id.get("type").as_str() == Some("String")
+                    && let Some(value) = id.get("value").as_str().filter(|id| is_element_id(id))
+                {
+                    ids.insert(value.to_owned());
+                }
+            }
+            for (_, child) in props.iter() {
+                collect_authored_ids(child, ids);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_written_mixed(call: &V) -> Result<bool, JsError> {
@@ -122,6 +146,7 @@ fn drop_marks(node: &V) {
         V::Obj(obj) => {
             if node.get_opt("type").is_str("Call") {
                 obj.borrow_mut().remove("positionalsByIndex");
+                obj.borrow_mut().remove("_letOccurrence");
             }
             for (_, value) in obj.borrow().entries() {
                 drop_marks(&value);
@@ -614,6 +639,9 @@ pub fn validate_with_hooks(
 ) -> Result<Value, JsError> {
     let is_legacy_1x =
         crate::shaders_pragma::is_legacy_1x_edition(ast.get("shaders").get("value").as_str());
+    let mut authored_ids = HashSet::new();
+    collect_authored_ids(ast.get("plans"), &mut authored_ids);
+    collect_authored_ids(ast.get("vars"), &mut authored_ids);
     let ast = V::from_value(ast);
     let mut validator = Validator {
         registry,
@@ -630,6 +658,9 @@ pub fn validate_with_hooks(
         top_level_vars: Vec::new(),
         next_var: 0,
         seen_element_ids: HashSet::new(),
+        occurrence_counts: HashMap::new(),
+        authored_ids,
+        named_elements: HashSet::new(),
     };
     Ok(validator.validate(&ast)?.to_value())
 }
@@ -671,6 +702,9 @@ pub struct Validator<'r> {
     next_var: usize,
     /// Element `_id:` values already claimed in this program (duplicate emits S010).
     seen_element_ids: HashSet<String>,
+    occurrence_counts: HashMap<String, usize>,
+    authored_ids: HashSet<String>,
+    named_elements: HashSet<String>,
 }
 
 /// `options` of `resolveAutomationNumber`.
@@ -808,10 +842,9 @@ impl<'r> Validator<'r> {
         }
         Ok(V::str(&format!(
             "[{}]",
-            if ty.truthy() {
-                ty.to_js_string()
-            } else {
-                "unknown".to_owned()
+            match ty.as_str() {
+                Some(name) if !name.is_empty() => name.to_owned(),
+                _ => "unknown".to_owned(),
             }
         )))
     }
@@ -820,14 +853,17 @@ impl<'r> Validator<'r> {
 
     /// `ops[name]` for a qualified op name.
     fn op_spec(&self, name: &str) -> Option<&'r Value> {
-        self.registry.ops.get(name).filter(|spec| spec.is_truthy())
+        self.registry
+            .ops
+            .get(self.registry.canonical_op_name(name))
+            .filter(|spec| spec.is_truthy())
     }
 
     /// `!!ops[name]` for any name (an ordinary object: `Object.prototype`'s
     /// members are found too).
     fn ops_has(&self, name: &V) -> bool {
         let key = name.to_js_string();
-        if self.registry.ops.get(&key).is_some_and(Value::is_truthy) {
+        if self.op_spec(&key).is_some() {
             return true;
         }
         V::new_object().get_opt(&key).truthy()
@@ -957,10 +993,8 @@ impl<'r> Validator<'r> {
     fn can_resolve_op_name(&self, name: &V) -> Result<bool, JsError> {
         for ns in self.program_search_order_items()? {
             if self
-                .registry
-                .ops
-                .get(&format!("{}.{}", ns.to_js_string(), name.to_js_string()))
-                .is_some_and(Value::is_truthy)
+                .op_spec(&format!("{}.{}", ns.to_js_string(), name.to_js_string()))
+                .is_some()
             {
                 return Ok(true);
             }
@@ -1028,6 +1062,10 @@ impl<'r> Validator<'r> {
                     ("name", val.get("name")?),
                     ("args", merged_args),
                 ]);
+                let occurrence = val.get_opt("_letOccurrence");
+                if !occurrence.is_undefined() {
+                    merged.set("_letOccurrence", occurrence)?;
+                }
                 if merged_kw.is_some()
                     && merged.get("args")?.get("length")?.to_number() > 0.0
                     && !is_written_mixed(&val)?
@@ -1201,7 +1239,7 @@ impl<'r> Validator<'r> {
             ("name", c.get("name")?),
             ("args", V::array_from(mapped_args)),
         ]);
-        for key in ["loc", "positionalsByIndex"] {
+        for key in ["loc", "positionalsByIndex", "namespace", "_letOccurrence"] {
             let value = c.get(key)?;
             if value.truthy() {
                 mapped_call.set(key, value)?;
@@ -1228,6 +1266,7 @@ impl<'r> Validator<'r> {
         let v_name = v.get("name")?;
         let resolving = vec![v_name.to_js_string()];
         let expr = self.substitute(&v_expr, &resolving)?;
+        self.count_let_elements(&expr)?;
         if expr.truthy() && self.is_starter_chain(&expr)? {
             let head = first_chain_call(&expr)?;
             if head.truthy() {
@@ -1308,6 +1347,60 @@ impl<'r> Validator<'r> {
             .filter_map(|v| v.get_opt("name").as_str().map(str::to_owned))
             .collect();
         Ok(())
+    }
+
+    fn next_occurrence(&mut self, name: String) -> String {
+        let count = self.occurrence_counts.entry(name.clone()).or_default();
+        *count += 1;
+        format!("{name}_{count}")
+    }
+
+    fn count_let_elements(&mut self, expr: &V) -> Result<(), JsError> {
+        let calls = if expr.get_opt("type").is_str("Chain") {
+            expr.get_opt("chain").elements().unwrap_or_default()
+        } else {
+            vec![expr.clone()]
+        };
+        for call in calls {
+            if call.get_opt("type").is_str("Call") && call.get_opt("_letOccurrence").is_undefined()
+            {
+                let occurrence = self.next_occurrence(call.get_opt("name").to_js_string());
+                call.set("_letOccurrence", V::str(&occurrence))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn element_names(
+        &mut self,
+        call: &V,
+        original: &V,
+    ) -> Result<Option<(String, String)>, JsError> {
+        if !call.get_opt("_letOccurrence").is_undefined() {
+            return Ok(None);
+        }
+        let occurrence = self.next_occurrence(call.get_opt("name").to_js_string());
+        let id = call.get_opt("kwargs").get_opt("_id");
+        if id.get_opt("type").is_str("String")
+            && id.get_opt("_varRef").is_undefined()
+            && let Some(name) = id.get_opt("value").as_str().filter(|id| is_element_id(id))
+            && self.named_elements.insert(name.to_owned())
+        {
+            return Ok(Some((occurrence, name.to_owned())));
+        }
+        let mut key_name = occurrence.clone();
+        while self.authored_ids.contains(&key_name) || !self.named_elements.insert(key_name.clone())
+        {
+            key_name.push('\'');
+        }
+        if key_name != occurrence {
+            self.push_diag(
+                "S014",
+                original,
+                Some(format!("'{occurrence}' is another element's _id:, so this element draws as '{key_name}'")),
+            )?;
+        }
+        Ok(Some((occurrence, key_name)))
     }
 
     /// `reportReadsBeforeLet(node)`: a statement that reads a variable before
@@ -2421,7 +2514,7 @@ impl<'r> Validator<'r> {
             if !candidate.is_empty()
                 && let Some(spec) = self.op_spec(&candidate)
             {
-                found = Some((candidate, spec));
+                found = Some((self.registry.canonical_op_name(&candidate).to_owned(), spec));
                 break;
             }
         }
@@ -2463,6 +2556,7 @@ impl<'r> Validator<'r> {
             ctx.chain.push(step);
             return Ok(Some(V::num(idx)));
         }
+        let element_names = self.element_names(&call, original)?;
         let is_starter = self.registry.is_starter_op(&op_name);
         let starterless_root = current.is_null();
         let allow_passthrough_root =
@@ -2723,6 +2817,10 @@ impl<'r> Validator<'r> {
             ("from", from_input),
             ("temp", V::num(idx)),
         ]);
+        if let Some((occurrence, key_name)) = element_names {
+            step.set("occurrence", V::str(&occurrence))?;
+            step.set("keyName", V::str(&key_name))?;
+        }
         if namespace_snapshot.truthy() {
             step.set("namespace", namespace_snapshot)?;
         }
@@ -2733,6 +2831,17 @@ impl<'r> Validator<'r> {
         // Preserve raw kwargs from the original AST for automation UI extraction.
         let raw_kwargs = original.get("kwargs")?;
         if raw_kwargs.truthy() && !object_keys(&raw_kwargs)?.is_empty() {
+            let values = step.get("args")?;
+            let source_arg_values = V::object_from(Vec::new());
+            for (key, value) in object_entries(&raw_kwargs)? {
+                if value.get_opt("type").is_str("Ident") && values.has_own(&key) {
+                    let original_value = V::from_value(&values.get_opt(&key).to_value());
+                    source_arg_values.set(&key, original_value)?;
+                }
+            }
+            if !object_keys(&source_arg_values)?.is_empty() {
+                step.define_hidden("sourceArgValues", source_arg_values);
+            }
             step.set("rawKwargs", raw_kwargs)?;
         }
         // Sidecar source-form metadata for unparser round-trip.
@@ -2825,11 +2934,26 @@ impl<'r> Validator<'r> {
                 || (def_type == Some("color")
                     && callee == "vec4"
                     && matches!(def_default, Value::Array(items) if items.len() == 4));
-            if paired && args_len.strict_equals(&V::num(expected_len)) {
+            if paired
+                && !node.get_opt("kwargs").truthy()
+                && args_len.strict_equals(&V::num(expected_len))
+            {
                 let mut out = Vec::new();
+                let mut nonfinite = false;
                 for arg in iterate(&call_args, Some("node.args"))? {
                     if arg.get("type")?.is_str("Number") {
-                        out.push(arg.get("value")?);
+                        let value = arg.get("value")?;
+                        if let V::Num(number) = value
+                            && number.is_finite()
+                        {
+                            out.push(value);
+                        } else {
+                            self.push_diag(
+                                "S002", &arg,
+                                Some(format!("Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)", value.to_js_string())),
+                            )?;
+                            nonfinite = true;
+                        }
                     } else {
                         self.push_diag(
                             "S002",
@@ -2840,6 +2964,9 @@ impl<'r> Validator<'r> {
                         )?;
                         out.push(V::num(0.0));
                     }
+                }
+                if nonfinite {
+                    return Ok(Some(V::from_value(def_default)));
                 }
                 return Ok(Some(V::array_from(out)));
             }
@@ -2987,12 +3114,37 @@ impl<'r> Validator<'r> {
                         node.get("value")?
                     }
                 } else {
-                    if node.truthy() && ntype.truthy() && !ntype.is_str("Ident") {
+                    if node.truthy()
+                        && ntype.is_str("Ident")
+                        && !has_str(STATE_VALUES, &node.get("name")?)
+                    {
+                        self.push_diag("S003", node, None)?;
+                    } else if node.truthy() && ntype.truthy() {
                         self.push_diag("S002", node, Some(out_of_range()))?;
                     }
                     V::from_value(def_default)
                 };
                 Ok(Some(value))
+            }
+            Some("vec2") => {
+                let fallback = match def_default {
+                    Value::Array(_) => V::from_value(def_default),
+                    _ => V::array_from(vec![V::num(0.0), V::num(0.0)]),
+                };
+                if is_string_node {
+                    self.push_diag(
+                        "S001",
+                        node,
+                        Some(format!(
+                            "String literal not allowed for vec2 parameter '{shown_def}'"
+                        )),
+                    )?;
+                } else if ntype.is_str("Ident") && !has_str(STATE_VALUES, &node.get("name")?) {
+                    self.push_diag("S003", node, None)?;
+                } else if ntype.truthy() {
+                    self.push_diag("S002", node, Some(out_of_range()))?;
+                }
+                Ok(Some(fallback))
             }
             Some(vec @ ("vec3" | "vec4")) => {
                 let (n, zero): (usize, Vec<f64>) = if vec == "vec3" {
@@ -3043,7 +3195,12 @@ impl<'r> Validator<'r> {
                     let end = if vec == "vec3" { Some(3) } else { None };
                     node.get("value")?.slice("node.value", end)?
                 } else {
-                    if node.truthy() && ntype.truthy() && !ntype.is_str("Ident") {
+                    if node.truthy()
+                        && ntype.is_str("Ident")
+                        && !has_str(STATE_VALUES, &node.get("name")?)
+                    {
+                        self.push_diag("S003", node, None)?;
+                    } else if node.truthy() && ntype.truthy() {
                         self.push_diag("S002", node, Some(out_of_range()))?;
                     }
                     default_copy()?
@@ -3174,7 +3331,30 @@ impl<'r> Validator<'r> {
                         )?;
                         value = default_ref();
                     }
-                } else if !node.truthy() && def_default.is_truthy() {
+                } else if node.truthy() {
+                    let mut node_name = node.get("name")?;
+                    if node_name.is_nullish() {
+                        node_name = optional_join(&node.get("path")?, "node.path", ".")?;
+                    }
+                    if node_name.is_nullish() {
+                        node_name = node.get("value")?;
+                    }
+                    if node_name.is_nullish() {
+                        node_name = node.get("type")?;
+                    }
+                    if node_name.is_nullish() {
+                        node_name = V::str("invalid");
+                    }
+                    self.push_diag(
+                        "S001",
+                        node,
+                        Some(format!(
+                            "Invalid {noun} reference '{}' for '{shown_def}' - expected {prefix}0-{prefix}7 or none",
+                            node_name.to_js_string()
+                        )),
+                    )?;
+                    value = default_ref();
+                } else if def_default.is_truthy() {
                     value = default_ref();
                 }
                 Ok(Some(value))
@@ -3275,8 +3455,11 @@ impl<'r> Validator<'r> {
         };
         let prefix = normalize_member_path(enum_value);
         let mut path: Option<Vec<String>> = None;
+        let mut raw_member_path: Option<Vec<String>> = None;
+        let mut invalid_member_node = false;
         if node.truthy() && ntype.is_str("Member") {
             path = normalize_member_path_v(&node.get("path")?);
+            raw_member_path = path.clone();
         } else if node.truthy() && (ntype.is_str("Number") || ntype.is_str("Boolean")) {
             let value = node.get("value")?;
             return Ok(Some(if ntype.is_str("Boolean") {
@@ -3295,6 +3478,17 @@ impl<'r> Validator<'r> {
             )])));
         } else if node.truthy() && ntype.is_str("Ident") {
             path = Some(vec![node.get("name")?.to_js_string()]);
+        } else if node.truthy() {
+            invalid_member_node = true;
+            self.push_diag(
+                "S001",
+                node,
+                Some(format!(
+                    "Invalid enum value for '{}' in {}()",
+                    def_name.to_js_string(),
+                    call.get("name")?.to_js_string()
+                )),
+            )?;
         }
         if path.is_none() {
             path = normalize_member_path(def_default);
@@ -3318,25 +3512,47 @@ impl<'r> Validator<'r> {
             None => V::Undefined,
         };
         if !matches!(resolved, V::Num(_)) {
-            let mut prefixed = apply_enum_prefix(path.as_deref().unwrap_or(&[]), prefix.as_deref());
-            if let Some(prefix) = &prefix
-                && !path_starts_with(&prefixed, Some(prefix))
-            {
-                self.push_diag(
-                    "S001",
-                    if node.truthy() { node } else { call },
-                    Some(format!(
-                        "Invalid enum value for '{}': expected path starting with '{}'",
-                        def_name.to_js_string(),
-                        prefix.join(".")
-                    )),
-                )?;
-                prefixed = prefix.clone();
-            }
+            let prefixed = apply_enum_prefix(path.as_deref().unwrap_or(&[]), prefix.as_deref());
             path = Some(prefixed);
             resolved = unwrap(self.resolve_enum_strs(path.as_deref().unwrap_or(&[]))?)?;
         }
-        if !matches!(resolved, V::Num(_)) {
+        let resolved_from_input = matches!(resolved, V::Num(_));
+        if !resolved_from_input {
+            if node.truthy() && !invalid_member_node {
+                if ntype.is_str("Ident") {
+                    self.push_diag("S003", node, None)?;
+                } else if ntype.is_str("Member") {
+                    if let Some(prefix) = &prefix
+                        && raw_member_path.is_some()
+                        && !path_starts_with(raw_member_path.as_ref().unwrap(), Some(prefix))
+                    {
+                        self.push_diag(
+                            "S001",
+                            node,
+                            Some(format!(
+                                "Invalid enum value for '{}': expected path starting with '{}'",
+                                def_name.to_js_string(),
+                                prefix.join(".")
+                            )),
+                        )?;
+                    } else {
+                        let shown = raw_member_path
+                            .as_ref()
+                            .map(|p| p.join("."))
+                            .unwrap_or_default();
+                        self.push_diag(
+                            "S001",
+                            node,
+                            Some(format!(
+                                "Invalid enum value '{}' for '{}' in {}()",
+                                shown,
+                                def_name.to_js_string(),
+                                call.get("name")?.to_js_string()
+                            )),
+                        )?;
+                    }
+                }
+            }
             let fallback = normalize_member_path(def_default);
             let fallback_value = match &fallback {
                 Some(p) => unwrap(self.resolve_enum_strs(p)?)?,
@@ -3348,7 +3564,8 @@ impl<'r> Validator<'r> {
                 V::num(0.0)
             };
         }
-        if node.truthy()
+        if resolved_from_input
+            && node.truthy()
             && ntype.is_str("Member")
             && let Some(p) = &path
         {
@@ -3407,7 +3624,17 @@ impl<'r> Validator<'r> {
             } else {
                 node.get("value")?
             };
-            let mut value = if !self.is_legacy_1x
+            let mut value = if !self.is_legacy_1x && is_int_type && matches!(value, V::Null) {
+                self.push_diag(
+                    "S016",
+                    node,
+                    Some(format!(
+                        "Integer parameter '{shown_def}' in {shown_call}() requires a finite number (got {})",
+                        value.to_js_string()
+                    )),
+                )?;
+                return Ok(Some(V::from_value(def_default)));
+            } else if !self.is_legacy_1x
                 && is_int_type
                 && let V::Num(raw) = value
             {
@@ -3466,7 +3693,12 @@ impl<'r> Validator<'r> {
         } else if node.truthy() && ntype.is_str("Func") {
             let src = node.get("src")?;
             if compile_func(&src)? {
-                func_with_bounds(compiled_func(&src))
+                let function = if is_int_type {
+                    closure("(state) => evaluate(state, callSeed)")
+                } else {
+                    compiled_func(&src)
+                };
+                func_with_bounds(function)
             } else {
                 let shown = func_snippet(&src)?;
                 self.push_diag(
@@ -3541,8 +3773,13 @@ impl<'r> Validator<'r> {
             && has_str(STATE_VALUES, &node.get("name")?)
             && !self.is_own_choice(def, &node.get("name")?)?
         {
+            let function = if is_int_type && node.get("name")?.is_str("seed") {
+                closure("(state) => state.seed ?? callSeed")
+            } else {
+                closure("(state) => state[key]")
+            };
             V::object_from(vec![
-                ("fn", closure("(state) => state[key]")),
+                ("fn", function),
                 ("min", V::from_value(def_min)),
                 ("max", V::from_value(def_max)),
                 ("_ast", node.clone()),
@@ -3806,6 +4043,14 @@ impl<'r> Validator<'r> {
         let trailing = ast.get("trailingComments")?;
         if trailing.truthy() {
             result.set("trailingComments", trailing)?;
+        }
+        let directive_comments = ast.get("directiveComments")?;
+        if directive_comments.truthy() {
+            result.define_hidden("directiveComments", directive_comments);
+        }
+        let render_comments = render_node.get_opt("leadingComments");
+        if render_comments.truthy() {
+            result.define_hidden("renderComments", render_comments);
         }
         // The plans in source order. A let's `planIndex` points into this
         // list, so the unparser can keep statement order after hosts remove

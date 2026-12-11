@@ -113,20 +113,18 @@ fn to_dsl_round_trip() {
 }
 
 #[test]
-fn search_directive_capture() {
-    assert_eq!(
-        search_namespaces("// x\nsearch  synth ,filter,  render \nnoise()"),
-        Some(vec!["synth".into(), "filter".into(), "render ".into()])
-    );
-    assert_eq!(search_namespaces("research synth"), None);
-    assert_eq!(
-        search_namespaces("search\n\n synth"),
-        Some(vec!["synth".into()])
-    );
-    assert_eq!(
-        search_namespaces("search a,,b"),
-        Some(vec!["a".into(), "".into(), "b".into()])
-    );
+fn editing_keeps_directive_comments_and_search_order() {
+    let dsl =
+        "// Header\nsearch  synth ,filter,  render \nnoise().write(o0)\n// Output\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    let edited = state
+        .insert_step(0.0, "filter/blur")
+        .unwrap()
+        .new_dsl
+        .unwrap();
+    assert!(edited.starts_with("// Header\nsearch synth, filter, render\n"));
+    assert!(edited.ends_with("// Output\nrender(o0)"));
 }
 
 #[test]
@@ -218,10 +216,10 @@ fn batches_flush_when_the_batch_fails() {
         .unwrap_err();
     assert_eq!(err, JsError::error("stop"));
     assert_eq!(state.batch_depth(), 0);
-    assert_eq!(state.get_value("step_0", "seed"), Value::Number(7.0));
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(8.0));
     let log = log.borrow();
     assert_eq!(log.len(), 2, "{log:?}");
-    assert!(log[0].starts_with("stepchange:") && log[0].contains("\"seed\":7"));
+    assert!(log[0].starts_with("stepchange:") && log[0].contains("\"seed\":8"));
     assert_eq!(log[1], "recompileNeeded:");
 }
 

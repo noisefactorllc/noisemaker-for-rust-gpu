@@ -1,3 +1,3 @@
 search synth, points, render
-solid().pointsEmit(stateSize: 128).flow(quantize: true).pointsRender().write(o0)
+noise(seed: 1, scaleX: 50, scaleY: 50).pointsEmit(stateSize: 128).flow(quantize: true).pointsRender().write(o0)
 render(o0)

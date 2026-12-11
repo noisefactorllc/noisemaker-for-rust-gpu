@@ -13,22 +13,26 @@
       "type": "surface",
       "default": "none",
       "colorModeUniform": "fieldActive",
+      "unset": "chain",
       "ui": {
         "label": "height map",
-        "category": "agents"
+        "category": "input",
+        "control": "surface"
       }
     },
     "diffuseTex": {
       "type": "surface",
       "default": "none",
       "colorModeUniform": "diffuseActive",
+      "unset": "own",
       "ui": {
         "label": "diffuse map",
-        "category": "agents"
+        "category": "input",
+        "control": "surface"
       }
     },
     "stride": {
-      "type": "float",
+      "type": "int",
       "default": 10,
       "uniform": "stride",
       "min": 1,
@@ -61,7 +65,7 @@
       }
     },
     "inputWeight": {
-      "type": "float",
+      "type": "int",
       "default": 100,
       "uniform": "inputWeight",
       "min": 0,
@@ -71,6 +75,14 @@
         "label": "input weight",
         "control": "slider",
         "category": "agents"
+      }
+    },
+    "stateSize": {
+      "type": "int",
+      "default": 256,
+      "uniform": "stateSize",
+      "ui": {
+        "control": false
       }
     }
   },
@@ -118,15 +130,29 @@
     "global_hydraulic_base_color": {
       "width": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "height": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "format": "rgba8"
     }
-  }
+  },
+  "outputXyz": "global_xyz",
+  "outputVel": "global_vel",
+  "outputRgba": "global_rgba",
+  "cooperatingGroups": [
+    {
+      "group": "particles",
+      "role": "reader-writer",
+      "resources": {
+        "global_xyz": "read-write",
+        "global_vel": "read-write",
+        "global_rgba": "read-write"
+      }
+    }
+  ],
+  "tiling": "none",
+  "tilingReason": "reads and writes shared particle state buffers"
 }

@@ -41,6 +41,8 @@ parity/curated/sources.json); a case id is the file stem. One run:
                        early samples and statistically matching later ones
              fail   -- outside every policy
              missing-- no golden or no candidate (mint or render failure)
+             excluded-experimental -- the reference migration requires authored
+             camera syntax, recorded in fixture-routing.json without a render
              TIMED cases (the timed tier and the stateful solvers below) are
              graded on their sample series: every sample must pass.
              INFORMATIVE: a golden is parity evidence only when it shows
@@ -72,6 +74,7 @@ ids are given).
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -87,6 +90,14 @@ TIME = 0.25
 FRAMES = 8
 STRICT_TOL = 2.001
 STRICT_SSIM = 0.98
+
+# The pinned reference migration determines how to route historical fixtures.
+CASE_ROUTING = json.loads((ROOT / "parity" / "fixture-routing.json").read_text())
+LEGACY_EDITION = "1.5.3"
+LEGACY_CASES = {case_id for case_id, route in CASE_ROUTING.items() if route["status"] == "legacy-edition"}
+EXCLUDED_EXPERIMENTAL = "EXCLUDED-EXPERIMENTAL"
+EXCLUDED_CASES = {case_id: route["migrationDirective"] for case_id, route in CASE_ROUTING.items()
+                  if route["status"] == "excluded-experimental"}
 INFORMATIVE_MAX_DOMINANT = 0.99
 INFORMATIVE_MIN_LUMA_STD = 1.0
 CATALOG = ROOT / "crates" / "noisemaker-effects" / "catalog"
@@ -191,6 +202,9 @@ def discover(ids):
     for sub in ("programs", "coverage", "portable", "timed", "curated"):
         for path in sorted((ROOT / "parity" / sub).glob("*.dsl")):
             cases[path.stem] = path
+    unknown_routes = sorted(CASE_ROUTING.keys() - cases.keys())
+    if unknown_routes:
+        sys.exit("unknown fixture routing ids: " + " ".join(unknown_routes))
     if ids:
         unknown = [i for i in ids if i not in cases]
         if unknown:
@@ -287,19 +301,46 @@ def clear_candidates(cases):
             path.unlink()
 
 
+def legacy_dsl(path):
+    search, _, body = path.read_text().partition("\n")
+    if not search.startswith("search "):
+        raise ValueError(f"{path.stem}: archived fixture must start with its search directive")
+    inputs = OUT / "legacy-inputs"
+    inputs.mkdir(exist_ok=True)
+    dsl = inputs / path.name
+    dsl.write_text(f"{search}\nshaders {LEGACY_EDITION}\n{body}")
+    for suffix in (".obj", ".midi.json", ".portable.json"):
+        source = path.with_suffix(suffix)
+        dest = dsl.with_suffix(suffix)
+        if source.exists():
+            shutil.copyfile(source, dest)
+        else:
+            dest.unlink(missing_ok=True)
+    return dsl
+
+
 def mint(cases, chunk, schedules):
     # Invalidate every selected case before launching any fallible setup,
     # including cases in timed groups that have not been reached yet.
     clear_goldens(cases)
+    stable = {case_id: path for case_id, path in cases.items() if case_id not in LEGACY_CASES}
+    rc = mint_cases(stable, chunk, schedules, OUT)
+    archived = {case_id: legacy_dsl(path) for case_id, path in cases.items() if case_id in LEGACY_CASES}
+    if not archived:
+        return rc
+    return rc | mint_cases(archived, chunk, schedules, OUT / "legacy-inputs",
+                           ("--legacy-edition", LEGACY_EDITION))
+
+def mint_cases(cases, chunk, schedules, work, minter_args=()):
     single = [str(p) for i, p in cases.items() if i not in schedules]
     rc = 0
     if single:
-        listing = OUT / "mint-list.txt"
+        listing = work / "mint-list.txt"
         listing.write_text("\n".join(single) + "\n")
         rc |= subprocess.call(["node", str(ROOT / "parity" / "batch-golden.mjs"), str(OUT),
                                "--backend", GOLDEN_BACKEND,
                                "--size", str(SIZE), "--time", str(TIME), "--frames", str(FRAMES),
-                               "--chunk-size", str(chunk), "--list", str(listing)])
+                               "--chunk-size", str(chunk), "--list", str(listing), *minter_args])
     # One minter run per distinct timed schedule.
     groups = {}
     for case_id, path in cases.items():
@@ -307,11 +348,11 @@ def mint(cases, chunk, schedules):
             key = json.dumps(schedules[case_id], sort_keys=True)
             groups.setdefault(key, []).append(str(path))
     for n, (key, paths) in enumerate(sorted(groups.items())):
-        listing = OUT / f"mint-list-timed-{n}.txt"
+        listing = work / f"mint-list-timed-{n}.txt"
         listing.write_text("\n".join(paths) + "\n")
         rc |= subprocess.call(["node", str(ROOT / "parity" / "batch-golden.mjs"), str(OUT),
                                "--backend", GOLDEN_BACKEND,
-                               "--size", str(SIZE), "--chunk-size", str(chunk), "--list", str(listing)]
+                               "--size", str(SIZE), "--chunk-size", str(chunk), "--list", str(listing), *minter_args]
                               + schedule_args(json.loads(key)))
     return rc
 
@@ -332,7 +373,7 @@ def render(cases, nm_render, mode, golden_dir, schedules):
             entry["graph"] = str(golden_dir / (case_id + ".graph.json"))
             entry["hostTextures"] = host_textures(case_id, golden_dir)
         else:
-            entry["dsl"] = str(path)
+            entry["dsl"] = str(legacy_dsl(path) if case_id in LEGACY_CASES else path)
             if mode == "captured":
                 entry["hostTextures"] = host_textures(case_id, golden_dir)
         if case_id in schedules:
@@ -372,6 +413,10 @@ def verdict_of(row, policy, amplified=None):
 def grade(cases, golden_dir, schedules):
     rows = []
     for case_id in cases:
+        if case_id in EXCLUDED_CASES:
+            rows.append({"program": case_id, "verdict": EXCLUDED_EXPERIMENTAL,
+                         "migrationDirective": EXCLUDED_CASES[case_id]})
+            continue
         policy = NEAR_POLICIES.get(case_id, {"tolerance": STRICT_TOL, "ssim_min": STRICT_SSIM})
         row = {"program": case_id, "policy": {"tolerance": policy["tolerance"], "ssim_min": policy["ssim_min"]}}
         if case_id in schedules:
@@ -442,7 +487,7 @@ def effect_evidence(rows, timed_effects):
     for key, stem in catalog_effects().items():
         own = [c for c in by_case if c == stem or c.startswith(stem + "__")]
         own += [c for c, e in timed_effects.items() if e == key and c in by_case and not c.startswith("timed_osc_")]
-        informative[key] = sorted(c for c in own if by_case[c]["informative"])
+        informative[key] = sorted(c for c in own if by_case[c].get("informative"))
         evidence[key] = [c for c in informative[key] if by_case[c]["verdict"] in ("EXACT", "STRICT")]
     return evidence, informative
 
@@ -492,6 +537,7 @@ def main():
     nm_render = os.environ.get("NM_RENDER", str(ROOT / "target" / "release" / "nm-render"))
     OUT.mkdir(parents=True, exist_ok=True)
     cases = discover(args.cases)
+    runnable = {case_id: path for case_id, path in cases.items() if case_id not in EXCLUDED_CASES}
     golden_dir = Path(args.golden_dir).resolve() if args.golden_dir else OUT
     mode = "graph" if args.from_graph else ("captured" if args.captured_host_inputs else "native")
     timed_schedules, timed_effects = load_timed_manifest()
@@ -499,11 +545,11 @@ def main():
     schedules = {c: s for c, s in schedules.items() if c in cases}
 
     stage_failed = False
-    if not args.skip_mint and args.golden_dir is None:
-        print(f"[sweep] minting {len(cases)} goldens", file=sys.stderr)
+    if runnable and not args.skip_mint and args.golden_dir is None:
+        print(f"[sweep] minting {len(runnable)} goldens", file=sys.stderr)
         try:
-            rc = mint(cases, args.chunk, schedules)
-        except OSError as err:
+            rc = mint(runnable, args.chunk, schedules)
+        except (OSError, ValueError) as err:
             print(f"[sweep] mint could not run: {err}", file=sys.stderr)
             rc = 1
         if rc:
@@ -511,20 +557,20 @@ def main():
             stage_failed = True
             # A batch exit code supplies no per-case success provenance. Do
             # not award evidence to any outputs from the failed stage.
-            clear_goldens(cases)
-    if not args.skip_render:
+            clear_goldens(runnable)
+    if runnable and not args.skip_render:
         label = {"graph": "graph + captured host inputs", "captured": "dsl + captured host inputs",
                  "native": "dsl + native host inputs"}[mode]
-        print(f"[sweep] rendering {len(cases)} candidates ({label})", file=sys.stderr)
+        print(f"[sweep] rendering {len(runnable)} candidates ({label})", file=sys.stderr)
         try:
-            rc = render(cases, nm_render, mode, golden_dir, schedules)
-        except OSError as err:
+            rc = render(runnable, nm_render, mode, golden_dir, schedules)
+        except (OSError, ValueError) as err:
             print(f"[sweep] render could not run: {err}", file=sys.stderr)
             rc = 1
         if rc:
             print(f"[sweep] render failed (exit {rc})", file=sys.stderr)
             stage_failed = True
-            clear_candidates(cases)
+            clear_candidates(runnable)
     rows = grade(cases, golden_dir, schedules)
     for r in rows:
         r["bucket"] = bucket(r)
@@ -540,13 +586,16 @@ def main():
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
         buckets[r["bucket"]] = buckets.get(r["bucket"], 0) + 1
     for r in rows:
-        if r["verdict"] in ("FAIL", "MISSING", "NEAR"):
+        if r["verdict"] == EXCLUDED_EXPERIMENTAL:
+            print(f"[{EXCLUDED_EXPERIMENTAL}] {r['program']}: {r['migrationDirective']}")
+        elif r["verdict"] in ("FAIL", "MISSING", "NEAR"):
             detail = f"max={r.get('max_abs_diff', float('nan')):.3f} ssim={r.get('ssim', float('nan')):.5f}" \
                 if "max_abs_diff" in r else json.dumps({k: v for k, v in r.items() if k not in ("program", "policy", "verdict", "bucket")})
             if "first_inexact_sample" in r:
                 detail += f" first-inexact={r['first_inexact_sample']} worst={r['worst_sample']}"
             print(f"[{r['verdict']}] {r['program']}: {detail}")
-    uninformative = sorted(r["program"] for r in rows if not r.get("informative") and r["verdict"] != "MISSING")
+    uninformative = sorted(r["program"] for r in rows
+                           if not r.get("informative") and r["verdict"] not in ("MISSING", EXCLUDED_EXPERIMENTAL))
     for c in uninformative:
         r = next(x for x in rows if x["program"] == c)
         stats = r.get("golden_stats") or max((s["golden_stats"] for s in r.get("samples", [])),
@@ -569,7 +618,8 @@ def main():
                                              "missing": len(missing_effects),
                                              "uninformed": sum(1 for k in missing_effects if not informative_cases[k])},
                                             sort_keys=True))
-    ok = not stage_failed and all(r["verdict"] in ("EXACT", "STRICT") for r in rows) and not missing_effects
+    ok = not stage_failed and all(r["verdict"] in ("EXACT", "STRICT", EXCLUDED_EXPERIMENTAL) for r in rows) \
+        and not missing_effects
     return 0 if ok else 1
 
 

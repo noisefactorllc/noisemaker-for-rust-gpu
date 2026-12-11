@@ -81,6 +81,16 @@
         "synth3d.cellularAutomata3d"
       ]
     },
+    "timed_babylonjs_cell3d_lit": {
+      "effect": null,
+      "program": "parity/curated/babylonjs_cell3d_lit.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
+      ]
+    },
     "timed_babylonjs_dla": {
       "effect": null,
       "program": "parity/curated/babylonjs_dla.dsl",
@@ -115,6 +125,16 @@
         "points.flow",
         "render.pointsEmit",
         "render.pointsRender"
+      ]
+    },
+    "timed_babylonjs_fractal3d_lit": {
+      "effect": null,
+      "program": "parity/curated/babylonjs_fractal3d_lit.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
       ]
     },
     "timed_babylonjs_hydraulic": {
@@ -194,6 +214,16 @@
       ],
       "evolving": [
         "synth3d.reactionDiffusion3d"
+      ]
+    },
+    "timed_babylonjs_renderLit3d": {
+      "effect": null,
+      "program": "parity/curated/babylonjs_renderLit3d.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
       ]
     },
     "timed_babylonjs_smrticle_physarum": {
@@ -374,6 +404,16 @@
         "render.pointsRender"
       ]
     },
+    "timed_blender_renderLit3d": {
+      "effect": null,
+      "program": "parity/curated/blender_renderLit3d.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
+      ]
+    },
     "timed_cellularAutomata": {
       "effect": null,
       "program": "parity/programs/cellularAutomata.dsl",
@@ -386,24 +426,6 @@
     },
     "timed_classicNoisedeck_bitEffects": {
       "effect": "classicNoisedeck.bitEffects",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_caustic": {
-      "effect": "classicNoisedeck.caustic",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_cellNoise": {
-      "effect": "classicNoisedeck.cellNoise",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_cellRefract": {
-      "effect": "classicNoisedeck.cellRefract",
       "reasons": [
         "time"
       ]
@@ -426,32 +448,8 @@
         "time"
       ]
     },
-    "timed_classicNoisedeck_kaleido": {
-      "effect": "classicNoisedeck.kaleido",
-      "reasons": [
-        "time"
-      ]
-    },
     "timed_classicNoisedeck_lensDistortion": {
       "effect": "classicNoisedeck.lensDistortion",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_moodscape": {
-      "effect": "classicNoisedeck.moodscape",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_noise": {
-      "effect": "classicNoisedeck.noise",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_noise3d": {
-      "effect": "classicNoisedeck.noise3d",
       "reasons": [
         "time"
       ]
@@ -462,20 +460,8 @@
         "time"
       ]
     },
-    "timed_classicNoisedeck_shapes": {
-      "effect": "classicNoisedeck.shapes",
-      "reasons": [
-        "time"
-      ]
-    },
     "timed_classicNoisedeck_shapes3d": {
       "effect": "classicNoisedeck.shapes3d",
-      "reasons": [
-        "time"
-      ]
-    },
-    "timed_classicNoisedeck_splat": {
-      "effect": "classicNoisedeck.splat",
       "reasons": [
         "time"
       ]
@@ -534,6 +520,12 @@
         "time"
       ]
     },
+    "timed_filter_cellRefract": {
+      "effect": "filter.cellRefract",
+      "reasons": [
+        "time"
+      ]
+    },
     "timed_filter_clouds": {
       "effect": "filter.clouds",
       "reasons": [
@@ -579,6 +571,12 @@
     },
     "timed_filter_historicPalette": {
       "effect": "filter.historicPalette",
+      "reasons": [
+        "time"
+      ]
+    },
+    "timed_filter_kaleido": {
+      "effect": "filter.kaleido",
       "reasons": [
         "time"
       ]
@@ -727,6 +725,16 @@
         "time"
       ]
     },
+    "timed_funcHiddenFloat": {
+      "effect": null,
+      "program": "parity/programs/funcHiddenFloat.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLandscape3d"
+      ]
+    },
     "timed_funcHiddenParam": {
       "effect": null,
       "program": "parity/programs/funcHiddenParam.dsl",
@@ -737,40 +745,14 @@
         "synth.cellularAutomata"
       ]
     },
-    "timed_heightGrid_billboard": {
+    "timed_heightmap3d_landscape": {
       "effect": null,
-      "program": "parity/programs/heightGrid_billboard.dsl",
+      "program": "parity/programs/heightmap3d_landscape.dsl",
       "reasons": [
         "program"
       ],
       "evolving": [
-        "points.heightGrid",
-        "render.pointsBillboardRender",
-        "render.pointsEmit"
-      ]
-    },
-    "timed_heightGrid_billboard_alpha": {
-      "effect": null,
-      "program": "parity/programs/heightGrid_billboard_alpha.dsl",
-      "reasons": [
-        "program"
-      ],
-      "evolving": [
-        "points.heightGrid",
-        "render.pointsBillboardRender",
-        "render.pointsEmit"
-      ]
-    },
-    "timed_heightGrid_pointsRender_perspective": {
-      "effect": null,
-      "program": "parity/programs/heightGrid_pointsRender_perspective.dsl",
-      "reasons": [
-        "program"
-      ],
-      "evolving": [
-        "points.heightGrid",
-        "render.pointsEmit",
-        "render.pointsRender"
+        "render.renderLandscape3d"
       ]
     },
     "timed_hero": {
@@ -785,6 +767,26 @@
         "render.pointsEmit",
         "render.pointsRender",
         "synth.navierStokes"
+      ]
+    },
+    "timed_meshLoaderDefault": {
+      "effect": null,
+      "program": "parity/programs/meshLoaderDefault.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.meshRender"
+      ]
+    },
+    "timed_meshRenderEmpty": {
+      "effect": null,
+      "program": "parity/programs/meshRenderEmpty.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.meshRender"
       ]
     },
     "timed_mixer_cellSplit": {
@@ -1022,11 +1024,18 @@
         "sim"
       ]
     },
+    "timed_render_meshRender": {
+      "effect": "render.meshRender",
+      "reasons": [
+        "onUpdate"
+      ]
+    },
     "timed_render_pointsBillboardRender": {
       "effect": "render.pointsBillboardRender",
       "reasons": [
         "state",
-        "particles"
+        "particles",
+        "onUpdate"
       ]
     },
     "timed_render_pointsEmit": {
@@ -1041,7 +1050,8 @@
       "effect": "render.pointsRender",
       "reasons": [
         "state",
-        "particles"
+        "particles",
+        "onUpdate"
       ]
     },
     "timed_render_render3d": {
@@ -1050,10 +1060,17 @@
         "time"
       ]
     },
+    "timed_render_renderLandscape3d": {
+      "effect": "render.renderLandscape3d",
+      "reasons": [
+        "onUpdate"
+      ]
+    },
     "timed_render_renderLit3d": {
       "effect": "render.renderLit3d",
       "reasons": [
-        "time"
+        "time",
+        "onUpdate"
       ]
     },
     "timed_synth3dCellularAutomata3d": {
@@ -1359,6 +1376,16 @@
         "synth3d.cellularAutomata3d"
       ]
     },
+    "timed_threejs_synth3d_renderLit3d": {
+      "effect": null,
+      "program": "parity/curated/threejs_synth3d_renderLit3d.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
+      ]
+    },
     "timed_threejs_temporalAberration": {
       "effect": null,
       "program": "parity/curated/threejs_temporalAberration.dsl",
@@ -1401,6 +1428,16 @@
         "points.physical",
         "render.pointsEmit",
         "render.pointsRender"
+      ]
+    },
+    "timed_touchdesigner_synth3d_renderLit3d": {
+      "effect": null,
+      "program": "parity/curated/touchdesigner_synth3d_renderLit3d.dsl",
+      "reasons": [
+        "program"
+      ],
+      "evolving": [
+        "render.renderLit3d"
       ]
     }
   }

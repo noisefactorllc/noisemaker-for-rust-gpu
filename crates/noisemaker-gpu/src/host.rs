@@ -20,7 +20,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
-use noisemaker_dsl::compiler::{CompileOptions as DslCompileOptions, compile_graph};
+use noisemaker_dsl::compiler::{CompileOptions as DslCompileOptions, compile_graph_with_edition};
+use noisemaker_dsl::discrete_int::is_runtime_integer_function;
 use noisemaker_dsl::js::math_round;
 use noisemaker_dsl::legacy_edition::LegacyEditionProvider;
 use noisemaker_dsl::palette::expand_palette_value;
@@ -28,6 +29,7 @@ use noisemaker_dsl::program_state::{
     ProgramHost, convert_parameter_for_uniform, resolve_enum_value, write_uniform_aliases,
 };
 use noisemaker_dsl::registry::EffectEntry;
+use noisemaker_dsl::shaders_pragma::is_legacy_1x_edition;
 use noisemaker_dsl::strings::EffectStrings;
 use noisemaker_dsl::{JsError, Object, Registry, Value};
 use noisemaker_host::obj::{PackedMesh, decode_obj_text, pack_mesh, parse_obj};
@@ -225,8 +227,8 @@ fn compile_runtime_graph(
     source: &str,
     shader_overrides: &Object,
     legacy_edition_provider: Option<Rc<dyn LegacyEditionProvider>>,
-) -> Result<Graph, RenderError> {
-    let value = compile_graph(
+) -> Result<(Graph, Option<Registry>), RenderError> {
+    let (value, legacy_registry) = compile_graph_with_edition(
         source,
         registry,
         &DslCompileOptions {
@@ -235,7 +237,8 @@ fn compile_runtime_graph(
         },
     )
     .map_err(RenderError::Dsl)?;
-    Graph::from_value(&value).map_err(RenderError::Js)
+    let graph = Graph::from_value(&value).map_err(RenderError::Js)?;
+    Ok((graph, legacy_registry))
 }
 
 /// `createRuntime(source, options)` (`runtime/compiler.js`): compile `source`
@@ -249,12 +252,20 @@ pub fn create_runtime(
     source: &str,
     options: &RuntimeOptions,
 ) -> Result<Pipeline, RenderError> {
-    let graph = compile_runtime_graph(
+    let (graph, _) = compile_runtime_graph(
         registry,
         source,
         &options.shader_overrides,
         options.legacy_edition_provider.clone(),
     )?;
+    initialize_runtime(device, graph, options)
+}
+
+fn initialize_runtime(
+    device: &GpuDevice,
+    graph: Graph,
+    options: &RuntimeOptions,
+) -> Result<Pipeline, RenderError> {
     let mut pipeline = Pipeline::new(
         graph,
         device.backend(),
@@ -279,7 +290,7 @@ pub fn recompile<'p>(
     shader_overrides: &Object,
 ) -> Option<&'p Graph> {
     let result = (|| -> Result<(), RenderError> {
-        let graph = compile_runtime_graph(registry, source, shader_overrides, None)?;
+        let (graph, _) = compile_runtime_graph(registry, source, shader_overrides, None)?;
         pipeline.recompile_graph(graph)?;
         Ok(())
     })();
@@ -381,6 +392,7 @@ impl FrameTimes {
 pub struct CanvasRenderer {
     device: GpuDevice,
     registry: Rc<Registry>,
+    legacy_registry: Option<Rc<Registry>>,
     enums: Rc<Value>,
     effects: EffectRegistry,
     media: Rc<RefCell<MediaLifecycle>>,
@@ -430,6 +442,7 @@ impl CanvasRenderer {
             device: device.clone(),
             enums: Rc::new(Value::Object(registry.enums.clone())),
             registry,
+            legacy_registry: None,
             effects,
             media,
             texture_pooling: options.texture_pooling,
@@ -500,6 +513,10 @@ impl CanvasRenderer {
     /// The DSL registries.
     pub fn registry(&self) -> &Rc<Registry> {
         &self.registry
+    }
+
+    pub(crate) fn program_registry(&self) -> &Rc<Registry> {
+        self.legacy_registry.as_ref().unwrap_or(&self.registry)
     }
 
     /// `registerPortableEffect(definition)`: register a user-defined
@@ -699,6 +716,9 @@ impl CanvasRenderer {
     pub fn set_loop_duration(&mut self, seconds: f64) {
         self.loop_duration = seconds;
         self.loop_start = Instant::now();
+        if let Some(pipeline) = self.pipeline_mut() {
+            pipeline.set_animation_duration(seconds);
+        }
     }
 
     /// The instant the render loop's normalized time counts from.
@@ -910,25 +930,23 @@ impl CanvasRenderer {
     pub fn dispose(&mut self) -> Result<(), RenderError> {
         self.flush_program_passes();
         self.uniform_bindings.clear();
+        self.legacy_registry = None;
         match self.pipeline.take() {
             Some(mut p) => p.dispose(),
             None => Ok(()),
         }
     }
 
-    /// `createRuntime(dsl, options)`: compile and create a pipeline.
-    fn create_runtime(&self, dsl: &str, options: &CompileOptions) -> Result<Pipeline, RenderError> {
-        create_runtime(
+    fn initialize_runtime(&self, graph: Graph) -> Result<Pipeline, RenderError> {
+        initialize_runtime(
             &self.device,
-            &self.registry,
-            dsl,
+            graph,
             &RuntimeOptions {
                 width: self.width,
                 height: self.height,
-                shader_overrides: options.shader_overrides.clone(),
                 texture_pooling: self.texture_pooling,
                 effects: self.effects.clone(),
-                legacy_edition_provider: self.legacy_edition_provider.clone(),
+                ..RuntimeOptions::default()
             },
         )
     }
@@ -940,31 +958,23 @@ impl CanvasRenderer {
     /// the frame count and uniform bindings, and re-upload cached meshes.
     pub fn compile(&mut self, dsl: &str, options: &CompileOptions) -> Result<(), RenderError> {
         self.flush_program_passes();
-        let previous_dsl = self.current_dsl.clone();
-        self.current_dsl = dsl.to_owned();
-        let result = if let Some(pipeline) = self.pipeline.as_mut() {
-            compile_runtime_graph(
-                &self.registry,
-                dsl,
-                &options.shader_overrides,
-                self.legacy_edition_provider.clone(),
-            )
-            .and_then(|graph| pipeline.recompile_graph(graph))
+        let (graph, legacy_registry) = compile_runtime_graph(
+            &self.registry,
+            dsl,
+            &options.shader_overrides,
+            self.legacy_edition_provider.clone(),
+        )?;
+        if let Some(pipeline) = self.pipeline.as_mut() {
+            pipeline.recompile_graph(graph)?;
         } else {
-            match self.create_runtime(dsl, options) {
-                Ok(mut pipeline) => {
-                    pipeline.set_midi_state(self.midi_state.clone());
-                    pipeline.set_audio_state(self.audio_state.clone());
-                    self.pipeline = Some(pipeline);
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        };
-        if result.is_err() {
-            self.current_dsl = previous_dsl;
+            let mut pipeline = self.initialize_runtime(graph)?;
+            pipeline.set_midi_state(self.midi_state.clone());
+            pipeline.set_audio_state(self.audio_state.clone());
+            pipeline.set_animation_duration(self.loop_duration);
+            self.pipeline = Some(pipeline);
         }
-        result?;
+        self.legacy_registry = legacy_registry.map(Rc::new);
+        self.current_dsl = dsl.to_owned();
         self.frame_count = 0;
         self.uniform_bindings.clear();
         self.reupload_cached_meshes();
@@ -1270,9 +1280,12 @@ impl CanvasRenderer {
         parameter_values: &Object,
     ) -> Result<(), RenderError> {
         self.flush_program_passes();
-        if self.pipeline.is_none() {
+        let Some(pipeline) = self.pipeline.as_mut() else {
             return Ok(());
-        }
+        };
+        let legacy_edition =
+            is_legacy_1x_edition(pipeline.graph.extra.get_or_undefined("shaders").as_str());
+        pipeline.mark_edit();
         if self.uniform_bindings.is_empty() {
             self.build_uniform_bindings(effect);
         }
@@ -1294,7 +1307,10 @@ impl CanvasRenderer {
                 continue;
             }
             let current = parameter_values.get_or_undefined(param_name);
-            if current.is_undefined() || is_automation_controlled(current) {
+            if current.is_undefined()
+                || is_automation_controlled(current)
+                || is_runtime_integer_function(current, spec, legacy_edition)
+            {
                 continue;
             }
             let converted = self.convert_parameter_for_uniform(current, spec)?;
@@ -1315,11 +1331,14 @@ impl CanvasRenderer {
                 let Some(pass) = p.graph.passes.get_mut(binding.pass_index) else {
                     continue;
                 };
-                let inherits = pass::get(pass, "inheritsVolumeSize").is_truthy();
+                let inherits_size = (binding.uniform_name == "volumeSize"
+                    && pass::get(pass, "inheritsVolumeSize").is_truthy())
+                    || (binding.uniform_name == "stateSize"
+                        && pass::get(pass, "inheritsStateSize").is_truthy());
                 let Some(uniforms) = pass::uniforms_mut(pass) else {
                     continue;
                 };
-                if binding.uniform_name == "volumeSize" && inherits {
+                if inherits_size {
                     continue;
                 }
                 uniforms.insert(binding.uniform_name.clone(), slice_copy(&converted));
@@ -1361,11 +1380,14 @@ impl CanvasRenderer {
         step_parameter_values: &Object,
     ) -> Result<(), RenderError> {
         self.flush_program_passes();
-        let registry = self.registry.clone();
+        let registry = self.program_registry().clone();
         let enums = self.enums.clone();
         let Some(p) = self.pipeline.as_mut() else {
             return Ok(());
         };
+        let legacy_edition =
+            is_legacy_1x_edition(p.graph.extra.get_or_undefined("shaders").as_str());
+        p.mark_edit();
         let mut scoped_param_changed = false;
         for index in 0..p.graph.passes.len() {
             let pass = &p.graph.passes[index];
@@ -1411,7 +1433,10 @@ impl CanvasRenderer {
                     continue;
                 }
                 let spec = globals.get_or_undefined(param_name);
-                if !spec.is_truthy() || spec.get("type").as_str() == Some("surface") {
+                if !spec.is_truthy()
+                    || spec.get("type").as_str() == Some("surface")
+                    || is_runtime_integer_function(value, spec, legacy_edition)
+                {
                     continue;
                 }
                 let uniform = spec.get("uniform");
@@ -1435,7 +1460,10 @@ impl CanvasRenderer {
                     write_pass_uniform_aliases(pass, param_name, &uniform_name, &converted)?;
                     continue;
                 }
-                if uniform_name == "volumeSize" && pass::get(pass, "inheritsVolumeSize").is_truthy()
+                if (uniform_name == "volumeSize"
+                    && pass::get(pass, "inheritsVolumeSize").is_truthy())
+                    || (uniform_name == "stateSize"
+                        && pass::get(pass, "inheritsStateSize").is_truthy())
                 {
                     continue;
                 }
@@ -1495,6 +1523,12 @@ impl CanvasRenderer {
 }
 
 impl ProgramHost for CanvasRenderer {
+    fn mark_edit(&mut self) {
+        if let Some(pipeline) = self.pipeline.as_mut() {
+            pipeline.mark_edit();
+        }
+    }
+
     fn current_dsl(&self) -> String {
         self.current_dsl.clone()
     }
@@ -1506,7 +1540,10 @@ impl ProgramHost for CanvasRenderer {
     }
 
     fn enums(&self) -> Rc<Value> {
-        self.enums.clone()
+        self.legacy_registry
+            .as_ref()
+            .map(|registry| Rc::new(Value::Object(registry.enums.clone())))
+            .unwrap_or_else(|| self.enums.clone())
     }
 
     fn graph_passes(&mut self) -> Option<&mut Vec<Value>> {
@@ -1537,7 +1574,7 @@ impl ProgramHost for CanvasRenderer {
         effect_key: &Value,
         step_values: &Object,
     ) -> Result<(), JsError> {
-        // Touches the pipeline's overlay cache only, never the passes.
+        self.flush_program_passes();
         if let Some(p) = self.pipeline.as_mut() {
             p.check_async_regen(
                 &to_js_string(node_id),
@@ -1563,6 +1600,15 @@ impl ProgramHost for CanvasRenderer {
             Some(p) => p.recreate_textures(&uniforms).map_err(render_to_js),
             None => Ok(()),
         }
+    }
+
+    fn state_id_of(&mut self, node_id: &str) -> Option<String> {
+        self.graph_passes()?
+            .iter()
+            .find(|pass| pass.get("nodeId").as_str() == Some(node_id))?
+            .get("stateId")
+            .as_str()
+            .map(str::to_owned)
     }
 
     fn set_uniform(&mut self, name: &str, value: &Value) -> Result<(), JsError> {

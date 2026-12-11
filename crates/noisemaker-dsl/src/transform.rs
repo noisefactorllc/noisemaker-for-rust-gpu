@@ -15,9 +15,9 @@ use crate::error::JsError;
 use crate::js::math_round;
 use crate::registry::{EffectEntry, Registry};
 use crate::unparser::jsv::{
-    self, cannot_read, entries, entries_strict, get, get_opt, in_operator, iterate, iterate_anon,
-    keys, member, not_a_function, object_member, same_value_zero, set_plain, strict_equals,
-    to_number, to_property_key, to_string, values,
+    self, cannot_read, entries, entries_strict, get, get_opt, iterate, iterate_anon, keys, member,
+    not_a_function, object_member, same_value_zero, set_plain, strict_equals, to_number,
+    to_property_key, to_string, values,
 };
 use crate::value::{Object, Value};
 
@@ -47,10 +47,10 @@ fn or(a: Value, b: impl FnOnce() -> Value) -> Value {
 
 /// `options = {}` default.
 fn default_object(v: &Value) -> Value {
-    if v.is_undefined() {
-        Value::Object(Object::new())
-    } else {
-        v.clone()
+    // `x && typeof x === 'object' ? x : {}`
+    match v {
+        Value::Object(_) | Value::Array(_) => v.clone(),
+        _ => Value::Object(Object::new()),
     }
 }
 
@@ -68,9 +68,13 @@ fn length_positive(x: &Value) -> Result<bool, JsError> {
     Ok(to_number(&member(x, "length"))? > 0.0)
 }
 
-/// `ops[name]` (own members, else `Object.prototype` members).
+/// The registry's own operation with this name.
 fn op_spec(registry: &Registry, name: &Value) -> Result<Value, JsError> {
-    Ok(object_member(&registry.ops, &to_property_key(name)?))
+    Ok(registry
+        .ops
+        .get(&to_property_key(name)?)
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 /// `getEffect(name)`: the registered effect. Map keys compare with
@@ -147,6 +151,10 @@ fn find_step_by_index(
             let mut chain_index = 0usize;
             while (chain_index as f64) < chain_len {
                 let step = member(&chain, &chain_index.to_string());
+                if !matches!(step, Value::Object(_)) {
+                    chain_index += 1;
+                    continue;
+                }
                 if !get(&step, "builtin")?.is_truthy()
                     && strict_equals(&get(&step, "temp")?, step_index)
                 {
@@ -176,6 +184,10 @@ fn check_is_starter(
     effect_name: &Value,
     search_order: &Value,
 ) -> Result<bool, JsError> {
+    // A non-string name is never a starter.
+    if !matches!(effect_name, Value::String(_)) {
+        return Ok(false);
+    }
     // Direct check
     if is_starter_op(registry, effect_name) {
         return Ok(true);
@@ -225,8 +237,27 @@ fn type_matches(value: &Value, declared: &Value) -> bool {
         return true;
     }
     match declared.as_str() {
-        Some("float" | "int" | "number") => matches!(value, Value::Number(_)),
-        Some("color") => matches!(value, Value::String(s) if s.starts_with('#')),
+        // `typeMatches`: an int argument is a finite integer.
+        Some("int") => matches!(value, Value::Number(n) if n.is_finite() && n.fract() == 0.0),
+        Some("float" | "number") => crate::js::is_finite_number(value),
+        Some("vec2" | "vec3" | "vec4") => {
+            let dimensions = match declared.as_str() {
+                Some("vec2") => 2,
+                Some("vec3") => 3,
+                _ => 4,
+            };
+            matches!(value, Value::Array(items) if items.len() == dimensions && items.iter().all(crate::js::is_finite_number))
+        }
+        Some("color") => match value {
+            Value::String(text) => text.strip_prefix('#').is_some_and(|hex| {
+                matches!(hex.len(), 3 | 4 | 6 | 8)
+                    && hex.bytes().all(|digit| digit.is_ascii_hexdigit())
+            }),
+            Value::Array(items) => {
+                matches!(items.len(), 3 | 4) && items.iter().all(crate::js::is_finite_number)
+            }
+            _ => false,
+        },
         Some("bool" | "boolean") => matches!(value, Value::Bool(_)),
         Some("surface" | "tex") => matches!(value, Value::String(_)),
         _ => true,
@@ -325,7 +356,11 @@ fn predict_backend_support(
             continue;
         }
         let key = format!("{}/{}", to_string(&namespace)?, to_string(display_name)?);
-        let found = member(manifest, &key);
+        // `Object.hasOwn(manifest, manifestKey) && manifest[manifestKey]`
+        let found = match manifest {
+            Value::Object(map) => map.get(&key).cloned().unwrap_or(Value::Undefined),
+            _ => Value::Undefined,
+        };
         if found.is_truthy() {
             entry = found;
             break;
@@ -347,12 +382,22 @@ fn predict_backend_support(
         if !table.is_truthy() {
             return Ok(false.into());
         }
+        let own = |key: &Value| -> bool {
+            let Value::String(key) = key else {
+                return false;
+            };
+            match table {
+                Value::Object(map) => map.contains_key(key),
+                Value::Array(items) => key.parse::<usize>().is_ok_and(|i| i < items.len()),
+                _ => false,
+            }
+        };
         if programs.is_empty() {
             return Ok(Value::Undefined);
         }
         let mut hits = 0usize;
         for p in &programs {
-            if in_operator(p, table)? {
+            if own(p) {
                 hits += 1;
             }
         }
@@ -558,12 +603,14 @@ pub fn predict_replacement(
         };
         if !type_matches(&value, &declared_type) {
             types.push(obj([
-                ("arg", key.as_str().into()),
+                ("arg", key.clone().into()),
                 ("expected", declared_type.clone()),
                 ("actual", value.type_of().into()),
             ]));
         }
-        if let Value::Number(n) = value {
+        if let Value::Number(n) = value
+            && n.is_finite()
+        {
             let min = get(&def, "min")?;
             if !min.is_undefined() && n < to_number(&min)? {
                 ranges.push(obj([
@@ -682,15 +729,23 @@ pub fn predict_replacement(
     ]))
 }
 
-/// `options.searchOrder || compiled.searchNamespaces || []`.
+fn legacy_1x_program(compiled: &Value) -> bool {
+    match get_opt(compiled, "shaders") {
+        Value::Number(number) => number == 1.0,
+        Value::String(version) => crate::shaders_pragma::is_legacy_1x_edition(Some(&version)),
+        _ => false,
+    }
+}
+
 fn search_order_of(options: &Value, compiled: &Value) -> Result<Value, JsError> {
     let order = get(options, "searchOrder")?;
-    if order.is_truthy() {
+    if matches!(order, Value::Array(_)) {
         return Ok(order);
     }
-    Ok(or(get(compiled, "searchNamespaces")?, || {
-        Value::Array(Vec::new())
-    }))
+    Ok(match get_opt(compiled, "searchNamespaces") {
+        namespaces @ Value::Array(_) => namespaces,
+        _ => Value::Array(Vec::new()),
+    })
 }
 
 /// `step.from === null || step.from === undefined`.
@@ -710,8 +765,8 @@ fn builtin_replacement_failure(op: &Value) -> Result<Value, JsError> {
 }
 
 /// `replaceEffect(compiled, stepIndex, newEffectName, newArgs, options)`: replace
-/// the effect of the step whose `temp` is `stepIndex`, like for like (a starter
-/// position takes only starters, any other position only non-starters).
+/// the effect of the step whose `temp` is `stepIndex`, respecting starter
+/// positions and the program's shader edition.
 ///
 /// Returns `{success, program?, prediction?, error?}`; the input program is not
 /// modified. `options`: `searchOrder`, `preflight` (refuse candidates with
@@ -726,8 +781,13 @@ pub fn replace_effect(
 ) -> Result<Value, JsError> {
     let new_args = default_object(new_args);
     let options = default_object(options);
-    if !get_opt(compiled, "plans").is_truthy() {
+    if !matches!(get_opt(compiled, "plans"), Value::Array(_)) {
         return Ok(failure("Invalid compiled program: missing plans".into()));
+    }
+    if !matches!(new_effect_name, Value::String(s) if !s.is_empty()) {
+        return Ok(failure(
+            "Invalid replacement effect name: expected a non-empty string".into(),
+        ));
     }
 
     let search_order = search_order_of(&options, compiled)?;
@@ -767,7 +827,10 @@ pub fn replace_effect(
         )));
     }
 
-    // Enforce like-for-like replacement
+    // Enforce starter placement rules: starter positions require a starter;
+    // elsewhere a starter is an inline starter on 2.x and refused under
+    // `shaders 1*`.
+    let legacy_1x = legacy_1x_program(compiled);
     if is_starter_position && !new_is_starter {
         return Ok(failure(format!(
             "Cannot replace starter effect '{}' with non-starter effect '{}'. The first effect in a chain must be a starting effect.",
@@ -775,7 +838,7 @@ pub fn replace_effect(
             to_string(new_effect_name)?
         )));
     }
-    if !is_starter_position && new_is_starter {
+    if !is_starter_position && new_is_starter && legacy_1x {
         return Ok(failure(format!(
             "Cannot replace non-starter effect '{}' with starter effect '{}'. Starting effects can only appear at the beginning of a chain.",
             to_string(&old_effect_name)?,
@@ -800,17 +863,6 @@ pub fn replace_effect(
         }
     }
 
-    // Apply provided args (with rounding for floats - max 3 decimal places)
-    for (key, value) in entries_strict(&new_args)? {
-        let value = match value {
-            Value::Number(n) if !Value::Number(n).is_integer() => {
-                Value::Number(math_round(n * 1000.0) / 1000.0)
-            }
-            other => other,
-        };
-        set_plain(&mut final_args, &key, value);
-    }
-
     // Get the resolved effect name (with namespace if needed)
     let mut resolved_new_name = new_effect_name.clone();
     let mut effect_namespace = Value::Null;
@@ -833,7 +885,7 @@ pub fn replace_effect(
             }
         }
         // If not found in search order, try all registered ops
-        if !effect_namespace.is_truthy() {
+        if !effect_namespace.is_truthy() && !registry.ops.contains_key(name) {
             let suffix = format!(".{name}");
             for op_name in registry.ops.keys() {
                 if op_name.ends_with(&suffix) {
@@ -875,21 +927,55 @@ pub fn replace_effect(
         ]));
     }
 
+    let aliases = alias_map_for(registry, &resolved_new_name)?;
+    let provided = entries_strict(&new_args)?;
+    let round_arg = |value: &Value| match value {
+        Value::Number(number) if !value.is_integer() => {
+            Value::Number(math_round(number * 1000.0) / 1000.0)
+        }
+        _ => value.clone(),
+    };
+    for (key, value) in &provided {
+        if let Some((_, canonical)) = aliases.iter().find(|(old, _)| old == key)
+            && !provided.iter().any(|(name, _)| name == canonical)
+        {
+            final_args.insert(canonical, round_arg(value));
+        }
+    }
+    for (key, value) in &provided {
+        if !aliases.iter().any(|(old, _)| old == key) {
+            final_args.insert(key, round_arg(value));
+        }
+    }
+    let mut authored_inputs = Vec::new();
+    if !is_starter_position && new_is_starter && !legacy_1x {
+        let authored: Vec<Value> = provided
+            .iter()
+            .map(|(key, _)| canonical_arg(&aliases, key))
+            .collect();
+        for def in iterate(&spec_args, "specArgs")? {
+            let name = get(&def, "name")?;
+            let ty = get_opt(&def, "type");
+            if matches!(ty.as_str(), Some("surface" | "volume" | "geometry"))
+                && authored.iter().any(|key| strict_equals(key, &name))
+            {
+                authored_inputs.push(name);
+            }
+        }
+    }
+
     // Ensure the namespace is in searchNamespaces so unparser can strip it
     if effect_namespace.is_truthy() {
-        let namespaces = get(&new_program, "searchNamespaces")?;
-        let includes = match &namespaces {
-            Value::Array(items) => items.iter().any(|n| same_value_zero(n, &effect_namespace)),
-            Value::String(s) => s.contains(to_string(&effect_namespace)?.as_str()),
-            Value::Undefined | Value::Null => return Err(cannot_read(&namespaces, "includes")),
-            _ => {
-                return Err(not_a_function("newProgram.searchNamespaces.includes"));
-            }
+        let mut namespaces = match get_opt(&new_program, "searchNamespaces") {
+            Value::Array(items) => items,
+            _ => Vec::new(),
         };
-        if !includes {
-            let mut extended = iterate(&namespaces, "newProgram.searchNamespaces")?;
-            extended.push(effect_namespace.clone());
-            new_program.set("searchNamespaces", Value::Array(extended));
+        if !namespaces
+            .iter()
+            .any(|name| same_value_zero(name, &effect_namespace))
+        {
+            namespaces.push(effect_namespace.clone());
+            new_program.set("searchNamespaces", Value::Array(namespaces));
         }
     }
 
@@ -905,8 +991,44 @@ pub fn replace_effect(
         .and_then(|chain| index_mut(chain, &chain_index.to_string()));
     match new_step {
         Some(Value::Object(step)) => {
+            // Reference drops the compiler sidecars a rebuilt step must not
+            // carry, including the old step's occurrence and key name.
+            for stale in [
+                "randomSources",
+                "inheritedSeeds",
+                "authoredSeeds",
+                "argSources",
+                "rawKwargs",
+                "sourceCall",
+                "sourceArgValues",
+                "sourcePositionalParams",
+                "letCall",
+                "letCallOp",
+                "letCallArgs",
+                "letCallKeys",
+                "letCallIdFromLet",
+                "letCallDrawOpFromLet",
+                "letSkips",
+                "pinnedSeeds",
+                "occurrence",
+                "keyName",
+                "inlineStarter",
+                "authoredInputs",
+            ] {
+                step.remove(stale);
+            }
             set_plain(step, "op", resolved_new_name);
             set_plain(step, "args", Value::Object(final_args));
+            if !is_starter_position && new_is_starter && !legacy_1x {
+                set_plain(step, "inlineStarter", true.into());
+                if !authored_inputs.is_empty() {
+                    set_plain(
+                        step,
+                        "authoredInputs",
+                        Value::Array(authored_inputs.clone()),
+                    );
+                }
+            }
             set_plain(step, "namespace", namespace);
         }
         // Arrays and functions take the members as properties no Value can hold.
@@ -951,12 +1073,17 @@ pub fn list_steps(
             let mut chain_index = 0usize;
             while (chain_index as f64) < chain_len {
                 let step = member(&chain, &chain_index.to_string());
+                if !matches!(step, Value::Object(_)) {
+                    chain_index += 1;
+                    continue;
+                }
                 {
                     let op = get(&step, "op")?;
                     let builtin = is_builtin_op(&op);
                     let is_starter = check_is_starter(registry, &op, &search_order)?;
                     let is_starter_position =
                         chain_index == 0 || (is_starter && has_no_predecessor(&step)?);
+                    let allow_inline_starters = !legacy_1x_program(compiled);
                     steps.push(obj([
                         ("stepIndex", get(&step, "temp")?),
                         ("planIndex", Value::from(plan_index)),
@@ -970,7 +1097,7 @@ pub fn list_steps(
                         ("isStarterPosition", is_starter_position.into()),
                         (
                             "canReplaceWithStarter",
-                            (!builtin && is_starter_position).into(),
+                            (!builtin && (is_starter_position || allow_inline_starters)).into(),
                         ),
                         (
                             "canReplaceWithNonStarter",
@@ -1064,6 +1191,10 @@ pub fn get_compatible_replacements(
         };
         let (compatible, incompatible) = if is_starter_position {
             (filter_issues(&starters)?, non_starters)
+        } else if !legacy_1x_program(compiled) {
+            let mut names = non_starters.clone();
+            names.extend(starters.iter().cloned());
+            (filter_issues(&names)?, Vec::new())
         } else {
             (filter_issues(&non_starters)?, starters)
         };
@@ -1078,6 +1209,10 @@ pub fn get_compatible_replacements(
 
     let (compatible, incompatible) = if is_starter_position {
         (starters, non_starters)
+    } else if !legacy_1x_program(compiled) {
+        let mut names = non_starters.clone();
+        names.extend(starters.iter().cloned());
+        (names, Vec::new())
     } else {
         (non_starters, starters)
     };
@@ -1265,11 +1400,11 @@ mod tests {
                 .unwrap();
         assert_eq!(
             result.get("compatible"),
-            &Value::from_json(r#"["filter.kaleid","filter.bloom"]"#).unwrap()
+            &Value::from_json(r#"["filter.kaleid","filter.bloom","synth.noise"]"#).unwrap()
         );
         assert_eq!(
             result.get("incompatible"),
-            &Value::from_json(r#"["synth.noise"]"#).unwrap()
+            &Value::from_json(r#"[]"#).unwrap()
         );
         // No effect instances are registered: availability is unknown.
         let prediction = result.get("predictions").get("filter.bloom");

@@ -1,7 +1,6 @@
 //! Port of `lang/constants.js`: the block categories of the visual program
 //! editor, which of them begin a chain, and the DSL block type of each.
 
-use crate::unparser::jsv::object_member;
 use crate::value::{Object, Value};
 
 /// `STARTER_BLOCK_CATEGORIES`: the categories whose blocks begin a chain.
@@ -52,22 +51,14 @@ pub fn block_category_type(category: &str) -> Option<&'static str> {
 
 /// `getBlockCategoryType(category)`: the category's block type, or
 /// [`DEFAULT_BLOCK_CATEGORY_TYPE`] for anything else (non-strings, the empty
-/// string, unknown categories). A property read, so the names of
-/// `Object.prototype` members (`constructor`, `toString`, ...) return those
-/// inherited members, as in the reference.
+/// string, unknown categories).
 pub fn get_block_category_type(category: &Value) -> Value {
-    let Some(category) = category.as_str().filter(|c| !c.is_empty()) else {
-        return Value::from(DEFAULT_BLOCK_CATEGORY_TYPE);
-    };
-    let Value::Object(table) = block_category_types_value() else {
-        unreachable!()
-    };
-    let found = object_member(&table, category);
-    if found.is_truthy() {
-        found
-    } else {
-        Value::from(DEFAULT_BLOCK_CATEGORY_TYPE)
-    }
+    Value::from(
+        category
+            .as_str()
+            .and_then(block_category_type)
+            .unwrap_or(DEFAULT_BLOCK_CATEGORY_TYPE),
+    )
 }
 
 #[cfg(test)]

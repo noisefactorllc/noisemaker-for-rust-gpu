@@ -51,5 +51,7 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

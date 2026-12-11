@@ -225,6 +225,22 @@ fn build_options<'a>(registry: &'a Registry, enums: &Enums, spec: &Value) -> Unp
             "indent" => options.indent = Rc::new(decode(value)),
             "specs" => options.specs = Rc::new(decode(value)),
             "schemaSpecs" => options.schema_specs = Rc::new(decode(value)),
+            "visibleLets" => {
+                if let Value::Array(names) = decode(value) {
+                    options.visible_lets = Rc::new(
+                        names
+                            .into_iter()
+                            .filter_map(|name| {
+                                if let Value::String(name) = name {
+                                    Some(name)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
             _ => {}
         }
     }

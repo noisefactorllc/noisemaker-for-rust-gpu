@@ -64,6 +64,9 @@ pub trait ProgramHost {
     /// pipeline, the pipeline no graph, or the graph no passes.
     fn graph_passes(&mut self) -> Option<&mut Vec<Value>>;
 
+    /// Notify a paused simulation that its parameters were edited.
+    fn mark_edit(&mut self) {}
+
     /// Whether the pipeline has `broadcastChainScopedParam` (the reference calls
     /// it unconditionally, so a pipeline without it throws a `TypeError`).
     fn has_broadcast_chain_scoped_param(&self) -> bool {
@@ -110,6 +113,11 @@ pub trait ProgramHost {
     /// `pipeline.recreateTextures(uniforms)`.
     fn recreate_textures(&mut self, uniforms: Object) -> Result<(), JsError>;
 
+    /// Resolve a node's explicit state key when the pipeline provides one.
+    fn state_id_of(&mut self, _node_id: &str) -> Option<String> {
+        None
+    }
+
     /// Whether the pipeline has `setUniform`.
     fn has_set_uniform(&self) -> bool {
         true
@@ -120,6 +128,10 @@ pub trait ProgramHost {
 }
 
 impl<H: ProgramHost + ?Sized> ProgramHost for Box<H> {
+    fn mark_edit(&mut self) {
+        (**self).mark_edit();
+    }
+
     fn current_dsl(&self) -> String {
         (**self).current_dsl()
     }
@@ -175,6 +187,9 @@ impl<H: ProgramHost + ?Sized> ProgramHost for Box<H> {
     fn recreate_textures(&mut self, uniforms: Object) -> Result<(), JsError> {
         (**self).recreate_textures(uniforms)
     }
+    fn state_id_of(&mut self, node_id: &str) -> Option<String> {
+        (**self).state_id_of(node_id)
+    }
     fn has_set_uniform(&self) -> bool {
         (**self).has_set_uniform()
     }
@@ -194,6 +209,31 @@ pub(crate) fn parse_float_value(value: &Value) -> Result<f64, JsError> {
         }
         other => crate::js::parse_float(&to_string(other)?),
     })
+}
+
+pub(crate) fn parse_float_safely(value: &Value) -> f64 {
+    match value {
+        Value::Number(number) => *number,
+        other => parse_float_value(other).unwrap_or(f64::NAN),
+    }
+}
+
+pub(crate) fn discrete_int_input(value: &Value) -> f64 {
+    match value {
+        Value::Bool(value) => f64::from(*value as u8),
+        Value::Number(number) => *number,
+        Value::String(text) if !crate::js::trim(text).is_empty() => crate::js::to_number(value),
+        _ => f64::NAN,
+    }
+}
+
+pub(crate) fn discrete_int_bounds(spec: &Value) -> (Option<f64>, Option<f64>) {
+    let bound = |key| {
+        member(spec, key)
+            .as_f64()
+            .filter(|number| number.is_finite())
+    };
+    (bound("min"), bound("max"))
 }
 
 /// `parseInt(value, radix)` (`ToString` first).
@@ -246,23 +286,27 @@ pub fn resolve_enum_value(path: &Value, enums: &Value) -> Value {
     }
 }
 
-/// `hex.slice(start, end)` by UTF-16 code units, then `parseInt(_, 16) / 255`.
-fn hex_channel(units: &[u16], start: usize) -> f64 {
-    let end = (start + 2).min(units.len());
-    let start = start.min(units.len());
-    let part = String::from_utf16_lossy(&units[start..end]);
-    crate::js::parse_int(&part, 16) / 255.0
-}
-
-/// `[r, g, b]` of a `#rrggbb` string (`value.slice(1)` split in two-unit
-/// channels, each `parseInt(_, 16) / 255`).
-pub(crate) fn hex_to_rgb(value: &str) -> Value {
-    let units: Vec<u16> = value.encode_utf16().skip(1).collect();
-    Value::Array(vec![
-        Value::Number(hex_channel(&units, 0)),
-        Value::Number(hex_channel(&units, 2)),
-        Value::Number(hex_channel(&units, 4)),
-    ])
+/// Decode the RGB channels of a hex color. Short alpha is accepted by the
+/// renderer but only long alpha is accepted when validating stored state.
+pub(crate) fn parse_hex_rgb(value: &str, short_alpha: bool) -> Option<Value> {
+    let digits = value.strip_prefix('#')?;
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let width = match digits.len() {
+        3 => 1,
+        4 if short_alpha => 1,
+        6 | 8 => 2,
+        _ => return None,
+    };
+    let mut rgb = Vec::with_capacity(3);
+    for index in 0..3 {
+        let start = index * width;
+        let channel = u8::from_str_radix(&digits[start..start + width], 16).ok()?;
+        let channel = if width == 1 { channel * 17 } else { channel };
+        rgb.push(Value::Number(f64::from(channel) / 255.0));
+    }
+    Some(Value::Array(rgb))
 }
 
 /// `convertParameterForUniform(value, spec)` of CanvasRenderer, with the
@@ -313,33 +357,8 @@ pub fn convert_parameter_for_uniform(
                     other => parse_int_value(other, 10)?,
                 }));
             }
-            let raw = match value {
-                Value::Bool(b) => {
-                    if *b {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                Value::Number(n) => *n,
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        f64::NAN
-                    } else {
-                        trimmed.parse::<f64>().unwrap_or(f64::NAN)
-                    }
-                }
-                _ => f64::NAN,
-            };
-            let min_bound = match member(spec, "min") {
-                Value::Number(n) if n.is_finite() => Some(n),
-                _ => None,
-            };
-            let max_bound = match member(spec, "max") {
-                Value::Number(n) if n.is_finite() => Some(n),
-                _ => None,
-            };
+            let raw = discrete_int_input(value);
+            let (min_bound, max_bound) = discrete_int_bounds(spec);
             let coerced = coerce_discrete_int(raw, min_bound, max_bound).map_err(|_| {
                 JsError::range_error(format!(
                     "Integer parameter must be a finite number with |round(value)| < {} (got {})",
@@ -349,20 +368,12 @@ pub fn convert_parameter_for_uniform(
             })?;
             return Ok(Value::Number(coerced.value));
         }
-        Some("float") => {
-            return Ok(match value {
-                Value::Number(_) => value.clone(),
-                other => Value::Number(parse_float_value(other)?),
-            });
-        }
+        Some("float") => return Ok(Value::Number(parse_float_safely(value))),
         Some("color") => {
             if let Value::Array(items) = value {
                 let mut result = Vec::with_capacity(3);
                 for component in items.iter().take(3) {
-                    result.push(match component {
-                        Value::Number(_) => component.clone(),
-                        other => Value::Number(parse_float_value(other)?),
-                    });
+                    result.push(Value::Number(parse_float_safely(component)));
                 }
                 while result.len() < 3 {
                     result.push(Value::Number(0.0));
@@ -372,17 +383,27 @@ pub fn convert_parameter_for_uniform(
             if let Value::String(s) = value
                 && s.starts_with('#')
             {
-                return Ok(hex_to_rgb(s));
+                if let Some(rgb) = parse_hex_rgb(s, true) {
+                    return Ok(rgb);
+                }
+                let default = member(spec, "default");
+                if let Value::Array(items) = &default
+                    && items.len() >= 3
+                    && items[..3].iter().all(crate::js::is_finite_number)
+                {
+                    return Ok(Value::Array(items[..3].to_vec()));
+                }
+                return Ok(default
+                    .as_str()
+                    .and_then(|color| parse_hex_rgb(color, true))
+                    .unwrap_or_else(|| Value::Array(vec![Value::Number(0.0); 3])));
             }
         }
         Some("vec3" | "vec4") => {
             if let Value::Array(items) = value {
                 let mut result = Vec::with_capacity(items.len());
                 for component in items {
-                    result.push(match component {
-                        Value::Number(_) => component.clone(),
-                        other => Value::Number(parse_float_value(other)?),
-                    });
+                    result.push(Value::Number(parse_float_safely(component)));
                 }
                 return Ok(Value::Array(result));
             }

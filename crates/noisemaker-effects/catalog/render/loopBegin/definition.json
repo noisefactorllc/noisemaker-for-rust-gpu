@@ -45,5 +45,16 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "cooperatingGroups": [
+    {
+      "group": "loop",
+      "role": "reader",
+      "resources": {
+        "global_accum": "read"
+      }
+    }
+  ],
+  "tiling": "none",
+  "tilingReason": "reads shared cross-frame loop accumulator state (global_accum)"
 }

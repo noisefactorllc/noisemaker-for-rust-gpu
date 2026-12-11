@@ -100,6 +100,11 @@ pub trait AsyncInitContext {
 /// worker thread; returning an error is the reference's rejected promise
 /// (logged, never thrown into the render loop).
 pub trait AsyncInitEffect: Send + Sync {
+    /// Whether the compiled pass needs this hook's textures.
+    fn applies_to_pass(&self, _pass: &Object) -> bool {
+        true
+    }
+
     fn async_init(&self, context: &mut dyn AsyncInitContext) -> Result<(), String>;
 }
 

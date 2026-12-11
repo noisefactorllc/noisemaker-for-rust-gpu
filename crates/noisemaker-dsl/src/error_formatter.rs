@@ -9,7 +9,7 @@
 
 use crate::error::JsError;
 use crate::js::{is_js_whitespace, math_max, math_min, number_to_string, trim};
-use crate::unparser::jsv::{self, get, get_opt, pad_start, repeat, to_number, to_string};
+use crate::unparser::jsv::{get, get_opt, pad_start, repeat, to_string};
 use crate::value::Value;
 
 /// `parseLocation(message)`: the first `at line N col M` (or `column M`).
@@ -105,18 +105,6 @@ fn extract_message(message: &str) -> String {
     trim(stripped.unwrap_or(message)).to_owned()
 }
 
-/// `a + b` where `a` is a number: string concatenation when `b` is (or converts
-/// to) a string, numeric addition otherwise.
-fn add(a: f64, b: &Value) -> Result<Value, JsError> {
-    Ok(match b {
-        Value::String(s) => Value::String(format!("{}{s}", number_to_string(a))),
-        Value::Array(_) | Value::Object(_) | Value::Function(_) => {
-            Value::String(format!("{}{}", number_to_string(a), to_string(b)?))
-        }
-        other => Value::Number(a + to_number(other)?),
-    })
-}
-
 /// `lines[index]` for a numeric index (`undefined` outside the array or for a
 /// non-integral index).
 fn line_at(lines: &[&str], index: f64) -> Value {
@@ -145,16 +133,14 @@ pub fn format_dsl_error(
     error: &JsError,
     options: &Value,
 ) -> Result<String, JsError> {
-    let context_lines = match options {
-        Value::Undefined => Value::Number(2.0),
-        _ => {
-            let v = get(options, "contextLines")?;
-            if v.is_undefined() {
-                Value::Number(2.0)
-            } else {
-                v
-            }
-        }
+    let raw_context = match options {
+        Value::Object(_) => get(options, "contextLines")?,
+        _ => Value::Undefined,
+    };
+    // `typeof rawContextLines === 'number' && Number.isFinite(...)`
+    let context_lines = match raw_context {
+        Value::Number(n) if n.is_finite() => math_max(0.0, n.floor()),
+        _ => 2.0,
     };
 
     let message = match error {
@@ -165,28 +151,24 @@ pub fn format_dsl_error(
             }
             match get_opt(value, "message") {
                 Value::String(m) => m,
-                _ => return to_string(value),
+                // `safeErrorString`: an unstringifiable thrown value falls back
+                // to `Object.prototype.toString`.
+                _ => return to_string(value).or_else(|_| Ok("[object Object]".to_owned())),
             }
         }
     };
 
     let loc = parse_location(&message);
     let core_message = extract_message(&message);
-    let (Some((error_line, error_col)), true) = (loc, source.is_truthy()) else {
-        // No location info, just return the message without stack
+    // `!loc || typeof source !== 'string' || !source`
+    let (Some((error_line, error_col)), Value::String(source)) = (loc, source) else {
         return Ok(format!("SyntaxError: {core_message}"));
     };
-
-    let source = match source {
-        Value::String(s) => s.as_str(),
-        _ => return Err(jsv::not_a_function("source.split")),
-    };
+    if source.is_empty() {
+        return Ok(format!("SyntaxError: {core_message}"));
+    }
     let lines: Vec<&str> = source.split('\n').collect();
     let line_count = lines.len() as f64;
-
-    // Calculate line number width for padding
-    let last_line_num = math_min(to_number(&add(error_line, &context_lines)?)?, line_count);
-    let line_num_width = number_to_string(last_line_num).len();
 
     let mut parts = vec![
         format!("SyntaxError: {core_message}"),
@@ -195,11 +177,45 @@ pub fn format_dsl_error(
             number_to_string(error_line),
             number_to_string(error_col)
         ),
-        String::new(),
     ];
 
+    // A line before the program has no source to show.
+    if error_line < 1.0 {
+        return Ok(parts.join("\n"));
+    }
+
+    let marker = |width: usize, text: &str| -> Result<String, JsError> {
+        let pointer_padding = repeat(" ", (width + 5) as f64)?;
+        let col_padding = repeat(" ", math_max(0.0, error_col - 1.0))?;
+        Ok(format!("{pointer_padding}{col_padding}^-- {text}"))
+    };
+
+    // A line past the end shows the last lines and marks the program end.
+    if error_line > line_count {
+        let first_line = math_max(1.0, line_count - math_max(1.0, context_lines) + 1.0);
+        let width = number_to_string(line_count).len();
+        parts.push(String::new());
+        let mut i = first_line;
+        while i <= line_count {
+            parts.push(format!(
+                "  {} | {}",
+                line_number(i, width),
+                to_string(&line_at(&lines, i - 1.0))?
+            ));
+            i += 1.0;
+        }
+        parts.push(marker(width, "end of program")?);
+        return Ok(parts.join("\n"));
+    }
+
+    // Calculate line number width for padding
+    let start_line = math_max(1.0, error_line - context_lines);
+    let end_line = math_min(line_count, error_line + context_lines);
+    let line_num_width = number_to_string(end_line).len();
+
+    parts.push(String::new());
+
     // Context lines before
-    let start_line = math_max(1.0, error_line - to_number(&context_lines)?);
     let mut i = start_line;
     while i < error_line {
         parts.push(format!(
@@ -211,22 +227,16 @@ pub fn format_dsl_error(
     }
 
     // Error line
-    let error_line_content = match line_at(&lines, error_line - 1.0) {
-        Value::String(s) if !s.is_empty() => s,
-        _ => String::new(),
-    };
     parts.push(format!(
-        "  {} | {error_line_content}",
-        line_number(error_line, line_num_width)
+        "  {} | {}",
+        line_number(error_line, line_num_width),
+        to_string(&line_at(&lines, error_line - 1.0))?
     ));
 
     // Pointer line
-    let pointer_padding = repeat(" ", (line_num_width + 3) as f64)?; // "  N | " prefix
-    let col_padding = repeat(" ", math_max(0.0, error_col - 1.0))?;
-    parts.push(format!("{pointer_padding}{col_padding}^-- error here"));
+    parts.push(marker(line_num_width, "error here")?);
 
     // Context lines after
-    let end_line = math_min(line_count, to_number(&add(error_line, &context_lines)?)?);
     let mut i = error_line + 1.0;
     while i <= end_line {
         parts.push(format!(
@@ -305,7 +315,7 @@ mod tests {
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
         assert_eq!(
             out,
-            "SyntaxError: Unexpected token DOT\n  --> line 3, column 3\n\n  1 | search synth\n  2 | noise(\n  3 |   .write(o0)\n      ^-- error here\n  4 | render(o0)"
+            "SyntaxError: Unexpected token DOT\n  --> line 3, column 3\n\n  1 | search synth\n  2 | noise(\n  3 |   .write(o0)\n        ^-- error here\n  4 | render(o0)"
         );
         assert!(is_dsl_syntax_error(&err));
         assert_eq!(
@@ -328,7 +338,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "SyntaxError: x\n  --> line 3, column 1\n\n  1 | a\n  2 | undefined\n  3 | \n    ^-- error here"
+            "SyntaxError: x\n  --> line 3, column 1\n\n  1 | a\n      ^-- end of program"
         );
     }
 }

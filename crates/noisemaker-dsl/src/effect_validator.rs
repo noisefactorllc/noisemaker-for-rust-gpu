@@ -16,10 +16,11 @@
 
 use std::sync::OnceLock;
 
+use crate::discrete_int::{DISCRETE_INT_LIMIT, is_valid_discrete_int_bound};
 use crate::error::JsError;
-use crate::js::{is_finite_number, number_to_string, parse_float};
+use crate::js::{is_finite_number, number_to_string, parse_float, value_to_property_key};
 use crate::registry::Registry;
-use crate::unparser::jsv::{entries, keys, member, same_value_zero, strict_equals, to_string};
+use crate::unparser::jsv::{entries, keys, member, same_value_zero, strict_equals};
 use crate::value::{Object, Value};
 
 const GLOBAL_TYPES: &[&str] = &[
@@ -36,8 +37,8 @@ const UNSET_BEHAVIORS: &[&str] = &["chain", "black", "own", "named"];
 const LOOP_LEVELS: &[&str] = &["noise", "exact"];
 const COOPERATING_GROUP_KEYS: &[&str] = &["group", "role", "resources"];
 const COOPERATING_GROUP_ROLES: &[&str] =
-    &["owner", "writer", "modifier", "consumer", "host-filled"];
-const COOPERATING_RESOURCE_ROLES: &[&str] = &["read", "write", "rw"];
+    &["owner", "writer", "reader", "reader-writer", "host-filled"];
+const COOPERATING_RESOURCE_ROLES: &[&str] = &["read", "write", "read-write", "host-filled"];
 
 const UI_KEYS: &[&str] = &[
     "label",
@@ -358,22 +359,7 @@ fn resolve_std_enum(path: &Value) -> Option<StdEnum> {
     if i == parts.len() {
         return classify_std_enum(node);
     }
-    // An inherited member: continue on owned values.
-    let mut owned = member(node, parts[i]);
-    if owned.is_undefined() {
-        return None;
-    }
-    for part in &parts[i + 1..] {
-        if !walkable(&owned) {
-            return None;
-        }
-        let next = member(&owned, part);
-        if next.is_undefined() {
-            return None;
-        }
-        owned = next;
-    }
-    classify_std_enum(&owned)
+    None
 }
 
 fn classify_std_enum(node: &Value) -> Option<StdEnum> {
@@ -406,6 +392,15 @@ impl Context {
 
 type Errors = Vec<String>;
 
+/// `PERCENT_PATTERN`: digits, optionally a fraction, before the percent sign.
+fn percent_body(body: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    match body.split_once('.') {
+        None => digits(body),
+        Some((whole, fraction)) => digits(fraction) && (whole.is_empty() || digits(whole)),
+    }
+}
+
 /// `validateDimSpec(spec, errors, label)`: a dimension expression consumed by
 /// `pipeline.resolveDimension()`.
 fn validate_dim_spec(spec: &Value, errors: &mut Errors, label: &str) {
@@ -422,8 +417,7 @@ fn validate_dim_spec(spec: &Value, errors: &mut Errors, label: &str) {
                 return;
             }
             if let Some(body) = s.strip_suffix('%')
-                && !body.is_empty()
-                && body.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && percent_body(body)
             {
                 let percent = parse_float(s);
                 if !percent.is_finite() || percent <= 0.0 {
@@ -471,12 +465,20 @@ fn validate_dim_spec(spec: &Value, errors: &mut Errors, label: &str) {
                         "{label}: \"screenDivide\" must be a non-empty string"
                     ));
                 }
-                finite_or_absent("default", errors);
+                let dflt = at(spec, "default");
+                if !dflt.is_undefined() && (!is_finite_number(&dflt) || num(&dflt) <= 0.0) {
+                    errors.push(format!(
+                        "{label}: \"default\" must be a positive finite number"
+                    ));
+                }
                 return;
             }
-            if !at(spec, "scale").is_undefined() {
-                if !is_finite_number(&at(spec, "scale")) {
-                    errors.push(format!("{label}: \"scale\" must be a finite number"));
+            let scale = at(spec, "scale");
+            if !scale.is_undefined() {
+                if !is_finite_number(&scale) || num(&scale) <= 0.0 {
+                    errors.push(format!(
+                        "{label}: \"scale\" must be a positive finite number"
+                    ));
                 }
                 let clamp = at(spec, "clamp");
                 if !clamp.is_undefined() {
@@ -485,11 +487,19 @@ fn validate_dim_spec(spec: &Value, errors: &mut Errors, label: &str) {
                     } else {
                         for field in ["min", "max"] {
                             let v = at(&clamp, field);
-                            if !v.is_undefined() && !is_finite_number(&v) {
+                            if !v.is_undefined() && (!is_finite_number(&v) || num(&v) <= 0.0) {
                                 errors.push(format!(
-                                    "{label}: \"clamp.{field}\" must be a finite number"
+                                    "{label}: \"clamp.{field}\" must be a positive finite number"
                                 ));
                             }
+                        }
+                        let min = at(&clamp, "min");
+                        let max = at(&clamp, "max");
+                        if is_finite_number(&min) && is_finite_number(&max) && num(&min) > num(&max)
+                        {
+                            errors.push(format!(
+                                "{label}: \"clamp.min\" must not exceed \"clamp.max\""
+                            ));
                         }
                         for key in keys(&clamp) {
                             if key != "min" && key != "max" {
@@ -728,16 +738,16 @@ fn check_layout_conflicts(
             if ac == bc {
                 errors.push(format!(
                     "{label}: duplicate layout entries '{}' and '{}' claim slot {} components '{ac}'",
-                    to_string(&a.name)?,
-                    to_string(&b.name)?,
+                    value_to_property_key(&a.name),
+                    value_to_property_key(&b.name),
                     number_to_string(num(&a.slot))
                 ));
             } else if overlap {
                 errors.push(format!(
                     "{label}: layout conflict at slot {}: '{}' ({ac}) overlaps '{}' ({bc})",
                     number_to_string(num(&a.slot)),
-                    to_string(&a.name)?,
-                    to_string(&b.name)?
+                    value_to_property_key(&a.name),
+                    value_to_property_key(&b.name)
                 ));
             }
         }
@@ -858,7 +868,7 @@ fn validate_ui(
     {
         errors.push(format!(
             "{label}: unknown control '{}'",
-            to_string(&control)?
+            value_to_property_key(&control)
         ));
     }
     let category = at(ui, "category");
@@ -905,8 +915,10 @@ fn validate_default(spec: &Value, errors: &mut Errors, label: &str) {
             }
         }
         Some("int") => {
-            if !is_finite_number(&value) || !is_integer(&value) {
-                errors.push(format!("{label}: \"default\" must be a finite integer"));
+            if !value.as_f64().is_some_and(is_valid_discrete_int_bound) {
+                errors.push(format!(
+                    "{label}: \"default\" must be a finite integer with |value| < 16777216"
+                ));
             }
         }
         Some("boolean") => {
@@ -986,9 +998,23 @@ fn validate_range_bounds(spec: &Value, errors: &mut Errors, label: &str) {
             continue;
         }
         let bound = match &value {
-            Value::Number(n) if n.is_finite() => Some(vec![*n]),
-            Value::Array(a) if a.len() == dims && a.iter().all(is_finite_number) => {
+            Value::Number(n) if n.is_finite() => {
+                if ty.as_deref() == Some("int") && !is_valid_discrete_int_bound(*n) {
+                    errors.push(format!(
+                        "{label}: \"{field}\" must be a finite integer with |value| < 16777216 for type 'int'"
+                    ));
+                }
+                Some(vec![*n])
+            }
+            Value::Array(a) if dims > 1 && a.len() == dims && a.iter().all(is_finite_number) => {
                 Some(a.iter().map(num).collect())
+            }
+            Value::Array(_) if dims == 1 => {
+                errors.push(format!(
+                    "{label}: \"{field}\" must be a finite number for scalar type '{}'",
+                    ty.as_deref().unwrap_or("unknown")
+                ));
+                None
             }
             Value::Array(_) => {
                 errors.push(format!(
@@ -999,7 +1025,12 @@ fn validate_range_bounds(spec: &Value, errors: &mut Errors, label: &str) {
             }
             _ => {
                 errors.push(format!(
-                    "{label}: \"{field}\" must be a finite number or an array of {dims} finite numbers"
+                    "{label}: \"{field}\" must be a finite number{}",
+                    if dims > 1 {
+                        format!(" or an array of {dims} finite numbers")
+                    } else {
+                        String::new()
+                    }
                 ));
                 None
             }
@@ -1093,7 +1124,10 @@ fn validate_globals(
         if !ty.is_truthy() {
             errors.push(format!("{label}: Missing \"type\""));
         } else if !includes(GLOBAL_TYPES, &ty) {
-            errors.push(format!("{label}: Unknown type '{}'", to_string(&ty)?));
+            errors.push(format!(
+                "{label}: Unknown type '{}'",
+                value_to_property_key(&ty)
+            ));
         }
 
         if !at(&spec, "default").is_undefined() {
@@ -1109,6 +1143,12 @@ fn validate_globals(
             if !v.is_undefined() && !is_finite_number(&v) {
                 errors.push(format!("{label}: \"{field}\" must be a finite number"));
             }
+        }
+        if ty.as_str() == Some("int")
+            && let Some(step) = at(&spec, "step").as_f64().filter(|value| value.is_finite())
+            && (!is_valid_discrete_int_bound(step) || step <= 0.0)
+        {
+            errors.push(format!("{label}: \"step\" must be a positive integer with value < {DISCRETE_INT_LIMIT} for type 'int'"));
         }
         let rand_choices = at(&spec, "randChoices");
         if !rand_choices.is_undefined()
@@ -1215,17 +1255,49 @@ fn validate_globals(
         }
 
         let unset = at(&spec, "unset");
+        let texture_input = includes(INPUT_TEXTURE_TYPES, &at(&spec, "type"));
         if !unset.is_undefined() {
-            if !includes(INPUT_TEXTURE_TYPES, &at(&spec, "type")) {
+            if !texture_input {
                 errors.push(format!(
-                    "{label}: \"unset\" is only valid on surface, volume, or geometry parameters"
+                    "{label}: \"unset\" is only valid for surface, volume, or geometry globals"
                 ));
             } else if !includes(UNSET_BEHAVIORS, &unset) {
                 errors.push(format!(
-                    "{label}: \"unset\" must be one of: {}",
+                    "{label}: \"unset\" must be one of {}",
                     UNSET_BEHAVIORS.join(", ")
                 ));
+            } else {
+                let default = at(&spec, "default");
+                match unset.as_str() {
+                    Some("named")
+                        if !non_empty_string(&default)
+                            || matches!(default.as_str(), Some("none" | "inputTex")) =>
+                    {
+                        errors.push(format!("{label}: unset \"named\" requires a named default resource (not \"none\" or \"inputTex\")"));
+                    }
+                    Some(mode @ ("black" | "own"))
+                        if !default.is_undefined() && default.as_str() != Some("none") =>
+                    {
+                        errors.push(format!(
+                            "{label}: unset \"{mode}\" requires default \"none\" (got '{}')",
+                            value_to_property_key(&default)
+                        ));
+                    }
+                    Some("chain") => {
+                        let direct = default.as_str() == Some("inputTex");
+                        let flags_input = (default.is_undefined()
+                            || default.as_str() == Some("none"))
+                            && non_empty_string(&at(&spec, "colorModeUniform"));
+                        if !direct && !flags_input {
+                            errors.push(format!("{label}: unset \"chain\" requires default \"inputTex\" or default \"none\" with colorModeUniform"));
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        if at(&at(&spec, "ui"), "control").as_str() == Some("surface") && !texture_input {
+            errors.push(format!("{label}: ui.control \"surface\" is only valid for surface, volume, or geometry globals"));
         }
 
         let display_order = at(&spec, "displayOrder");
@@ -1299,7 +1371,10 @@ fn validate_texture_map(
         }
         let format = at(&spec, "format");
         if !format.is_undefined() && !includes(FORMATS, &format) {
-            errors.push(format!("{label}: unknown format '{}'", to_string(&format)?));
+            errors.push(format!(
+                "{label}: unknown format '{}'",
+                value_to_property_key(&format)
+            ));
         }
         let is3d = at(&spec, "is3D");
         if !is3d.is_undefined() && !matches!(is3d, Value::Bool(_)) {
@@ -1314,7 +1389,7 @@ fn validate_texture_map(
             } else if !includes(TEXTURE_FILTERS, &filter) {
                 errors.push(format!(
                     "{label}: unknown filter '{}' (expected 'nearest' or 'linear')",
-                    to_string(&filter)?
+                    value_to_property_key(&filter)
                 ));
             }
         }
@@ -1376,14 +1451,14 @@ fn validate_pass(
     if !pass_type.is_undefined() && !includes(PASS_TYPES, &pass_type) {
         errors.push(format!(
             "{label}: unknown pass type '{}'",
-            to_string(&pass_type)?
+            value_to_property_key(&pass_type)
         ));
     }
     let draw_mode = at(pass, "drawMode");
     if !draw_mode.is_undefined() && !includes(DRAW_MODES, &draw_mode) {
         errors.push(format!(
             "{label}: unknown drawMode '{}'",
-            to_string(&draw_mode)?
+            value_to_property_key(&draw_mode)
         ));
     }
     let draw_buffers = at(pass, "drawBuffers");
@@ -1466,10 +1541,10 @@ fn validate_pass(
     let workgroups = at(pass, "workgroups");
     if !workgroups.is_undefined() {
         let ok = matches!(&workgroups, Value::Array(a)
-            if (1..=3).contains(&a.len()) && a.iter().all(|v| is_finite_number(v) || non_empty_string(v)));
+            if (1..=3).contains(&a.len()) && a.iter().all(|v| (is_integer(v) && num(v) >= 1.0) || non_empty_string(v)));
         if !ok {
             errors.push(format!(
-                "{label}: \"workgroups\" must be an array of 1-3 numbers or uniform names"
+                "{label}: \"workgroups\" must be an array of 1-3 positive integers or uniform names"
             ));
         }
     }
@@ -1582,15 +1657,14 @@ fn validate_pass(
         }
     }
 
-    let or_empty = |v: Value| {
-        if v.is_truthy() {
-            v
-        } else {
-            Value::Object(Object::new())
-        }
+    // `Object.keys(textures)`: only an object has texture names.
+    let mut declared_textures: Vec<String> = match source.get("textures") {
+        Value::Object(map) => keys(&Value::Object(map.clone())),
+        _ => Vec::new(),
     };
-    let mut declared_textures = keys(&or_empty(source.get("textures")));
-    declared_textures.extend(keys(&or_empty(source.get("textures3d"))));
+    if let Value::Object(map) = source.get("textures3d") {
+        declared_textures.extend(keys(&Value::Object(map.clone())));
+    }
     let external_texture = source.get("externalTexture");
 
     let inputs = at(pass, "inputs");
@@ -1857,7 +1931,7 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
     if !format.is_undefined() && format.as_str() != Some(crate::portable::PORTABLE_FORMAT) {
         errors.push(format!(
             "Unsupported Portable format '{}'; expected '{}'",
-            to_string(&format)?,
+            value_to_property_key(&format),
             crate::portable::PORTABLE_FORMAT
         ));
     }
@@ -1875,7 +1949,7 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
             if !ok {
                 errors.push(format!(
                     "Unsupported Portable \"{version_field}\" '{}'; maximum supported version is {}",
-                    to_string(&v)?,
+                    value_to_property_key(&v),
                     crate::portable::PORTABLE_VERSION
                 ));
             }
@@ -1904,6 +1978,7 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
     if !cooperating_groups.is_undefined() {
         match &cooperating_groups {
             Value::Array(groups) if !groups.is_empty() => {
+                let mut seen_groups = std::collections::HashSet::new();
                 for (i, entry) in groups.iter().enumerate() {
                     let label = format!("cooperatingGroups[{i}]");
                     if !is_obj(entry) {
@@ -1915,12 +1990,21 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
                             errors.push(format!("{label}: unknown field '{key}'"));
                         }
                     }
-                    if !non_empty_string(&at(entry, "group")) {
-                        errors.push(format!("{label}: \"group\" must be a non-empty string"));
+                    let group = at(entry, "group");
+                    let group = group.as_str().unwrap_or_default();
+                    let mut bytes = group.bytes();
+                    let valid = bytes
+                        .next()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                    if !valid {
+                        errors.push(format!("{label}: \"group\" must be a DSL identifier"));
+                    } else if !seen_groups.insert(group.to_owned()) {
+                        errors.push(format!("{label}: duplicate group '{group}'"));
                     }
                     if !includes(COOPERATING_GROUP_ROLES, &at(entry, "role")) {
                         errors.push(format!(
-                            "{label}: \"role\" must be one of: {}",
+                            "{label}: \"role\" must be one of {}",
                             COOPERATING_GROUP_ROLES.join(", ")
                         ));
                     }
@@ -1929,14 +2013,18 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
                         errors.push(format!("{label}: \"resources\" must be a non-empty object"));
                     } else {
                         for (res_name, res_role) in entries(&resources) {
-                            if !res_name.starts_with("global_") {
+                            if !res_name
+                                .strip_prefix("global_")
+                                .is_some_and(|name| !name.is_empty())
+                            {
                                 errors.push(format!(
-                                    "{label}: resource '{res_name}' must start with 'global_'"
+                                    "{label}: resource '{res_name}' must be a global_* texture name"
                                 ));
                             }
                             if !includes(COOPERATING_RESOURCE_ROLES, &res_role) {
                                 errors.push(format!(
-                                    "{label}: resource '{res_name}' role must be one of: {}",
+                                    "{label}: resource '{res_name}' role '{}' must be one of {}",
+                                    res_role.as_str().unwrap_or(""),
                                     COOPERATING_RESOURCE_ROLES.join(", ")
                                 ));
                             }
@@ -2023,7 +2111,7 @@ pub fn validate_definition(definition: Definition<'_>) -> Result<Vec<String>, Js
                     if !context.has_global(&target) {
                         errors.push(format!(
                             "paramAliases['{alias}'] references unknown global '{}'",
-                            to_string(&target)?
+                            value_to_property_key(&target)
                         ));
                     }
                 } else {
@@ -2174,7 +2262,7 @@ mod tests {
         );
         assert_eq!(resolve_std_enum(&"palette".into()), Some(StdEnum::Table));
         assert_eq!(resolve_std_enum(&"noSuchTable".into()), None);
-        assert_eq!(resolve_std_enum(&"__proto__".into()), Some(StdEnum::Table));
+        assert_eq!(resolve_std_enum(&"__proto__".into()), None);
         assert_eq!(resolve_std_enum(&"constructor".into()), None);
     }
 

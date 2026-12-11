@@ -155,6 +155,11 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
     let shaders = member("shaders");
     let globals = member("globals");
     let starter = member("starter");
+    if matches!(passes, Value::Object(_)) && member("format").is_undefined() {
+        return Err(fail(
+            "passes is keyed by name, the version 2 form, but the package has no format marker; add \"format\": \"noisemaker-portable-effect\" and \"version\": 2 (format)",
+        ));
+    }
     let func = match member("func") {
         Value::Undefined | Value::Null => member("name"),
         func => func,
@@ -230,6 +235,12 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
     if !starter.is_undefined() && !matches!(starter, Value::Bool(_)) {
         return Err(fail("starter must be boolean"));
     }
+    for field in ["onInit", "onUpdate", "onDestroy", "asyncInit"] {
+        let value = member(field);
+        if !value.is_undefined() && !matches!(value, Value::Function(_)) {
+            return Err(fail(format!("{field} must be a function")));
+        }
+    }
     let passes = match &passes {
         Value::Array(p) if !p.is_empty() => p,
         _ => return Err(fail("passes must be a nonempty array")),
@@ -251,6 +262,9 @@ fn check_definition(registry: &Registry, definition: &Value) -> Result<String, J
                     "pass {field} must map names to nonempty texture references"
                 )));
             }
+        }
+        if PORTABLE_RESERVED_KEYS.contains(&program.as_str()) {
+            return Err(fail(format!("reserved program name {program}")));
         }
         let source = get_opt(&shaders, &program);
         if !is_record(&source)
@@ -386,7 +400,11 @@ impl Registry {
         let mut instance = effect_instance(&config);
         instance.insert("shaders", get_opt(definition, "shaders"));
         let starter = infer_starter(definition);
-        instance.insert("starter", Value::Bool(starter));
+        if matches!(get_opt(definition, "starter"), Value::Bool(_)) {
+            instance.define_hidden("starter", Value::Bool(starter));
+        } else {
+            instance.insert("starter", Value::Bool(starter));
+        }
         let entry = Rc::new(EffectEntry {
             namespace: PORTABLE_NAMESPACE.to_owned(),
             name: func.clone(),

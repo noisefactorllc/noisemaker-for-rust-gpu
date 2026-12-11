@@ -13,6 +13,42 @@ fn validate_errors(def: &Value) -> Vec<String> {
 }
 
 #[test]
+fn moved_catalog_effects_keep_legacy_call_sites_on_the_same_passes() {
+    let registry = Registry::with_catalog();
+    let options = CompileOptions::default();
+    let program = |namespace, func, args| {
+        format!(
+            "search synth, {namespace}\nnoise(seed: 1).write(o0)\ngradient(seed: 1).{func}({args}).write(o1)\nrender(o1)\n"
+        )
+    };
+    for (func, namespace, old_args, new_args) in [
+        ("cellRefract", "filter", "", ""),
+        ("coalesce", "mixer", "tex: o0", "blendTex: o0"),
+        ("composite", "mixer", "tex: o0", "blendTex: o0"),
+        ("kaleido", "filter", "", ""),
+        ("refract", "filter", "", ""),
+    ] {
+        let old_key = format!("classicNoisedeck/{func}");
+        let new_key = format!("{namespace}/{func}");
+        assert!(registry.get_effect(&old_key).is_none());
+        assert_eq!(registry.get_effect(&new_key).unwrap().id(), new_key);
+        let canonical = compile_graph(&program(namespace, func, new_args), &registry, &options)
+            .unwrap_or_else(|error| panic!("{new_key}: {error:?}"));
+        let legacy = compile_graph(
+            &program("classicNoisedeck", func, old_args),
+            &registry,
+            &options,
+        )
+        .unwrap_or_else(|error| panic!("{old_key}: {error:?}"));
+        assert_eq!(
+            legacy.get("passes").to_json(),
+            canonical.get("passes").to_json(),
+            "{old_key}"
+        );
+    }
+}
+
+#[test]
 fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
     let mut reg = Registry::with_catalog();
     let def = Value::from_json(
@@ -28,7 +64,7 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
             "loopLevel": "exact",
             "includes": ["shared/hash.wgsl"],
             "cooperatingGroups": [
-                { "group": "customGroup", "role": "owner", "resources": { "global_custom": "rw" } }
+                { "group": "customGroup", "role": "owner", "resources": { "global_custom": "read-write" } }
             ],
             "textures": {
                 "global_custom": { "width": 64, "height": 64, "format": "rgba16f" }
@@ -43,7 +79,7 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
                 },
                 "heightTex": {
                     "type": "surface",
-                    "default": "none",
+                    "default": "inputTex",
                     "unset": "chain",
                     "ui": { "category": "inputs", "control": "surface" }
                 },
@@ -302,3 +338,4 @@ fn portable_refuses_unsupported_format_version_and_invalid_2x_fields() {
     assert!(errs.iter().any(|e| e.contains("inheritsSeed")), "{errs:?}");
     assert!(errs.iter().any(|e| e.contains("unset")), "{errs:?}");
 }
+use noisemaker_dsl::compiler::{CompileOptions, compile_graph};

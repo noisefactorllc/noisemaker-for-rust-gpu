@@ -152,7 +152,7 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
     DiagnosticInfo {
         code: "S009",
         stage: "semantic",
-        severity: "warning",
+        severity: "error",
         message: "Too many positional arguments",
     },
     DiagnosticInfo {
@@ -160,6 +160,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         stage: "semantic",
         severity: "warning",
         message: "Duplicate element _id",
+    },
+    DiagnosticInfo {
+        code: "S014",
+        stage: "semantic",
+        severity: "warning",
+        message: "Key name taken by an _id",
     },
     DiagnosticInfo {
         code: "S016",

@@ -17,9 +17,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use crate::error::JsError;
-use crate::js::{
-    is_finite_number, parse_int, same_value_zero, strict_equals, value_to_property_key,
-};
+use crate::js::{is_finite_number, same_value_zero, strict_equals, value_to_property_key};
 use crate::palette::expand_palette;
 use crate::registry::Registry;
 use crate::shaders_pragma::is_legacy_1x_edition;
@@ -387,6 +385,9 @@ fn collect_global_texture_users(
 ) -> Result<HashMap<String, HashSet<usize>>, JsError> {
     let mut users: HashMap<String, HashSet<usize>> = HashMap::new();
     for step in chain {
+        if !is_object_type(step) {
+            continue;
+        }
         if member(step, "builtin")?.is_truthy() {
             continue;
         }
@@ -543,6 +544,9 @@ fn collect_chain_cooperating_groups(
 ) -> Result<HashMap<String, ChainCooperatingGroup>, JsError> {
     let mut groups: HashMap<String, ChainCooperatingGroup> = HashMap::new();
     for step in chain {
+        if !is_object_type(step) {
+            continue;
+        }
         if member(step, "builtin")?.is_truthy()
             || is_true(opt_member(opt_member(step, "args"), "_skip"))
             || opt_member(step, "scene").is_truthy()
@@ -746,12 +750,10 @@ fn scoped_param_map_set(map: &mut ScopedParamMap, key: Value, scoped: String) {
 
 /// The scope a texture's sizing params are scoped to (`scopeDimSpec`'s closure).
 struct DimScope<'a> {
-    tex_name: &'a str,
     particle_pipeline_id: Option<&'a str>,
     scope_suffix: &'a str,
     volume_size_param: &'a str,
     state_key: Option<&'a str>,
-    legacy_1x: bool,
     creates_particle_textures: bool,
     should_scope_as_particle: bool,
     is_private_tex: bool,
@@ -774,16 +776,11 @@ fn scope_dim_spec(
         let original_param = member(dim_spec, "param")?;
         if !original_param.is_undefined() {
             let inherit = member(dim_spec, "inherit")?.is_truthy();
+            // Downstream particle effects always inherit stateSize from the
+            // upstream emitter while keeping their private textures.
             let inherits_emitter_state_size = is_str(original_param, "stateSize")
                 && scope.particle_pipeline_id.is_some()
-                && if scope.legacy_1x {
-                    !scope.tex_name.starts_with("global_")
-                } else {
-                    !scope.creates_particle_textures
-                        && (inherit
-                            || !scope.tex_name.starts_with("global_")
-                            || scope.tex_name == "global_life_data")
-                };
+                && !scope.creates_particle_textures;
             let scoped_param = if is_str(original_param, "volumeSize") {
                 scope.volume_size_param.to_owned()
             } else if inherits_emitter_state_size {
@@ -820,10 +817,10 @@ fn scope_dim_spec(
                     }
             };
             tracker.record_state(&js_string(original_param), &scoped_param, owns_this_param);
-            // Track this mapping so we can copy uniform values later. An
-            // inherited dimension reads the scope's value and never writes
-            // this effect's own value over it.
-            if !inherit {
+            // Track this mapping so we can copy uniform values later. Downstream
+            // particle effects always inherit stateSize from the emitter and
+            // never write their own default over it.
+            if !inherits_emitter_state_size {
                 scoped_param_map_set(
                     scoped_param_map,
                     original_param.clone(),
@@ -938,18 +935,12 @@ impl Expansion {
         out.insert("textureSpecs", Value::Object(self.texture_specs.clone()));
         out.insert("renderSurface", self.render_surface.clone());
         out.insert("mediaSteps", Value::Array(self.media_steps.clone()));
-        if !self.element_keys.is_empty() {
-            out.insert("elementKeys", Value::Object(self.element_keys.clone()));
-        }
-        if !self.step_state_keys.is_empty() {
-            out.insert("stepStateKeys", Value::Object(self.step_state_keys.clone()));
-        }
-        if !self.cooperating_bindings.is_empty() {
-            out.insert(
-                "cooperatingBindings",
-                Value::Array(self.cooperating_bindings.clone()),
-            );
-        }
+        out.insert("elementKeys", Value::Object(self.element_keys.clone()));
+        out.insert("stepStateKeys", Value::Object(self.step_state_keys.clone()));
+        out.insert(
+            "cooperatingBindings",
+            Value::Array(self.cooperating_bindings.clone()),
+        );
         Value::Object(out)
     }
 }
@@ -1218,9 +1209,10 @@ struct StepContext<'a> {
     effect_def: &'a Value,
     node_id: &'a str,
     std_enums: &'a Value,
-    inline_bound_inputs: &'a HashMap<String, Value>,
+    inline_bound_inputs: &'a IndexMap<String, Value>,
     inherited_particle_surfaces: &'a HashMap<String, Value>,
     inherits_upstream_volume_size: bool,
+    inherits_upstream_state_size: bool,
     step_color_mode_uniforms: &'a Object,
 }
 
@@ -1250,11 +1242,29 @@ pub fn expand(
     let mut last_written_surface = Value::Null;
 
     // 1. Expand each plan into passes.
-    let plans = iterate(
-        member(compilation_result, "plans")?,
-        "compilationResult.plans",
-    )?;
+    if !is_object_type(compilation_result) {
+        errors.push(crate::js!({"message": "Invalid compilation result: expected an object"}));
+        return Ok(Expansion {
+            passes,
+            errors,
+            programs,
+            texture_specs,
+            render_surface: last_written_surface,
+            media_steps,
+            element_keys,
+            step_state_keys,
+            cooperating_bindings,
+        });
+    }
+    let plans = compilation_result
+        .get("plans")
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     for (plan_index, plan) in plans.iter().enumerate() {
+        if !is_object_type(plan) {
+            errors.push(crate::js!({"message": "Invalid plan entry: expected an object"}));
+            continue;
+        }
         let mut lanes = Lanes::new();
         // The last inline write target ({kind, name}), to avoid a redundant final blit.
         let mut last_inline_write_target: Option<(Value, Value)> = None;
@@ -1313,6 +1323,9 @@ pub fn expand(
         // Chain-scoped sizing param -> first node that sizes from it.
         let mut size_param_owners: HashMap<String, String> = HashMap::new();
         for (step_position, step) in chain.iter().enumerate() {
+            if !is_object_type(step) {
+                continue;
+            }
             let builtin = member(step, "builtin")?.is_truthy();
             let op = member(step, "op")?;
 
@@ -1357,6 +1370,8 @@ pub fn expand(
                 // expanded: readers may precede writers to consume the previous frame.
                 let volume = get_by_value(&written_volumes, &lanes.input3d).cloned();
                 if lanes.input3d.is_truthy() {
+                    // A read restarts the chain's volumeSize scope at the chain param.
+                    current_volume_size_param = volume_size_param.clone();
                     // Preserve the writer visible at this read.
                     let size = match &volume {
                         Some(v) if !v.value.is_nullish() => v.value.clone(),
@@ -1502,6 +1517,8 @@ pub fn expand(
                         blit.insert("nodeId", Value::String(node_id.clone()));
                         blit.insert("stepIndex", member(step, "temp")?.clone());
                         passes.push(Value::Object(blit));
+
+                        ensure_blit_program(&mut programs);
                     }
                 }
 
@@ -1649,6 +1666,12 @@ pub fn expand(
                     .is_undefined();
             let owns_volume_size =
                 !legacy_1x && declares_volume_size && !inherits_upstream_volume_size;
+            // Downstream particle effects inherit stateSize from the upstream emitter.
+            let inherits_upstream_state_size = current_particle_pipeline_id.is_some()
+                && !creates_particle_textures
+                && !pipeline_uniforms
+                    .get_or_undefined("stateSize")
+                    .is_undefined();
             let mut step_volume_size_param = current_volume_size_param.clone();
             if owns_volume_size {
                 step_volume_size_param = if let Some(ref sk) = state_key {
@@ -1800,12 +1823,10 @@ pub fn expand(
                         let is_private_tex = !tex_name.starts_with("global_")
                             || tracker.is_private_global(&tex_name);
                         let scope = DimScope {
-                            tex_name: &tex_name,
                             particle_pipeline_id,
                             scope_suffix,
                             volume_size_param: &step_volume_size_param,
                             state_key: state_key.as_deref(),
-                            legacy_1x,
                             creates_particle_textures,
                             should_scope_as_particle,
                             is_private_tex,
@@ -1861,7 +1882,7 @@ pub fn expand(
             // to its first unset input of matching kind in definition order
             // without overwriting authored arguments.
             let from = member(step, "from")?;
-            let mut inline_bound_inputs: HashMap<String, Value> = HashMap::new();
+            let mut inline_bound_inputs = IndexMap::new();
             if !legacy_1x && is_inline_starter && !from.is_null() {
                 let prev_node_id = format!("node_{}", js_string(from));
                 let upstream_2d = texture_map
@@ -2159,6 +2180,9 @@ pub fn expand(
                     if is_str(&uniform_name, "volumeSize") && inherits_upstream_volume_size {
                         continue;
                     }
+                    if is_str(&uniform_name, "stateSize") && inherits_upstream_state_size {
+                        continue;
+                    }
                     let resolved_value = if is_object_arg && !arg.get("value").is_undefined() {
                         arg.get("value").clone()
                     } else {
@@ -2198,6 +2222,7 @@ pub fn expand(
                 inline_bound_inputs: &inline_bound_inputs,
                 inherited_particle_surfaces: &inherited_particle_surfaces,
                 inherits_upstream_volume_size,
+                inherits_upstream_state_size,
                 step_color_mode_uniforms: &step_color_mode_uniforms,
             };
             // `for (let i = 0; i < effectPasses.length; i++)` indexes the passes
@@ -2388,6 +2413,7 @@ pub fn expand(
                 blit.insert("outputs", Value::Object(outputs));
                 blit.insert("uniforms", Value::object());
                 passes.push(Value::Object(blit));
+                ensure_blit_program(&mut programs);
             }
         }
     }
@@ -2501,6 +2527,36 @@ fn write_target_surface(write: &Value) -> Result<(Value, String), JsError> {
     Ok((out_name, surface))
 }
 
+/// `vec3UniformRange(def)`: a bound vec3 component selects within its own
+/// component's range — a scalar bound applies to all three, an array gives one
+/// per component.
+fn vec3_uniform_range(def: &Value) -> Result<Option<Object>, JsError> {
+    fn components(bound: &Value) -> Option<Vec<Value>> {
+        if is_finite_number(bound) {
+            return Some(vec![bound.clone(), bound.clone(), bound.clone()]);
+        }
+        if let Value::Array(array) = bound
+            && array.len() == 3
+            && array.iter().all(is_finite_number)
+        {
+            return Some(array.clone());
+        }
+        None
+    }
+    let min = components(member(def, "min")?);
+    let max = components(member(def, "max")?);
+    match (min, max) {
+        (Some(min), Some(max)) => {
+            let mut range = Object::new();
+            range.insert("type", Value::from("vec3"));
+            range.insert("min", Value::Array(min));
+            range.insert("max", Value::Array(max));
+            Ok(Some(range))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The uniform an arg sets: `effectDef.globals[argName].uniform` when the global
 /// declares one, else the arg name.
 fn arg_uniform_name(globals: &Value, arg_name: &str) -> Result<Value, JsError> {
@@ -2574,9 +2630,6 @@ fn expand_pass(
     let mut pass = Object::new();
     pass.insert("id", Value::String(pass_id));
     pass.insert("program", Value::String(program_name));
-    if let Some(ref sk) = tracker.state_key {
-        pass.insert("stateId", Value::String(sk.clone()));
-    }
     for key in [
         "entryPoint",
         "drawMode",
@@ -2617,6 +2670,9 @@ fn expand_pass(
         },
     );
     pass.insert("nodeId", Value::String(node_id.to_owned()));
+    if let Some(ref sk) = tracker.state_key {
+        pass.insert("stateId", Value::String(sk.clone()));
+    }
     pass.insert("stepIndex", member(step, "temp")?.clone());
 
     // Consumer passes that inherit volumeSize from upstream.
@@ -2630,6 +2686,9 @@ fn expand_pass(
     };
     if pass_inherits_volume_size {
         pass.insert("inheritsVolumeSize", Value::Bool(true));
+    }
+    if ctx.inherits_upstream_state_size {
+        pass.insert("inheritsStateSize", Value::Bool(true));
     }
 
     // Start with the pipeline uniforms inherited from upstream effects plus per-step colorMode overrides.
@@ -2662,6 +2721,7 @@ fn expand_pass(
             let choices = member(&def, "choices")?;
             if (is_str(def_type, "float") || is_str(def_type, "int")) && !choices.is_truthy() {
                 let mut range = Object::new();
+                range.insert("type", def_type.clone());
                 let min = member(&def, "min")?;
                 let max = member(&def, "max")?;
                 range.insert(
@@ -2681,21 +2741,26 @@ fn expand_pass(
                     },
                 );
                 uniform_specs.insert(js_string(&uniform_name), Value::Object(range));
-            } else if is_str(def_type, "int")
-                && choices.is_truthy()
-                && set_has(conditional_uniforms, &uniform_name)
-            {
-                // A conditional selector uses the same integer in every shader
-                // pass and in CPU-side pass selection.
-                let mut spec = Object::new();
-                spec.insert("type", Value::from("int"));
-                let min = member(&def, "min")?;
-                let max = member(&def, "max")?;
-                if is_finite_number(min) && is_finite_number(max) {
-                    spec.insert("min", min.clone());
-                    spec.insert("max", max.clone());
+            } else if is_str(def_type, "int") && choices.is_truthy() {
+                let is_conditional = set_has(conditional_uniforms, &uniform_name);
+                if !tracker.legacy_1x || is_conditional {
+                    let mut spec = Object::new();
+                    spec.insert("type", Value::from("int"));
+                    if is_conditional {
+                        spec.insert("legacyRound", Value::Bool(true));
+                    }
+                    let min = member(&def, "min")?;
+                    let max = member(&def, "max")?;
+                    if is_finite_number(min) && is_finite_number(max) {
+                        spec.insert("min", min.clone());
+                        spec.insert("max", max.clone());
+                    }
+                    uniform_specs.insert(js_string(&uniform_name), Value::Object(spec));
                 }
-                uniform_specs.insert(js_string(&uniform_name), Value::Object(spec));
+            } else if is_str(def_type, "vec3") {
+                if let Some(range) = vec3_uniform_range(&def)? {
+                    uniform_specs.insert(js_string(&uniform_name), Value::Object(range));
+                }
             }
         }
         pass.insert("uniformSpecs", Value::Object(uniform_specs));
@@ -2727,6 +2792,9 @@ fn expand_pass(
                 }
             }
             // A 3D input from upstream dictates volumeSize unless this step owns its own.
+            if is_str(&uniform_name, "stateSize") && ctx.inherits_upstream_state_size {
+                continue;
+            }
             if is_str(&uniform_name, "volumeSize") && pass_inherits_volume_size {
                 continue;
             }
@@ -2756,6 +2824,38 @@ fn expand_pass(
                 uniform_aliases
                     .get_or_insert_with(Object::new)
                     .insert(uniform_name.clone(), global_ref.clone());
+                // A renamed vec3 uniform keeps its parameter's component ranges,
+                // and an int alias takes the parameter's spec when it has none.
+                if globals.is_truthy() {
+                    let global_key = js_string(&global_ref);
+                    let global_def = globals.get(&global_key);
+                    if global_def.is_truthy() {
+                        let uniform_of = member(global_def, "uniform")?;
+                        let spec_key = if uniform_of.is_truthy() {
+                            js_string(uniform_of)
+                        } else {
+                            global_key.clone()
+                        };
+                        let existing = pass.get("uniformSpecs").and_then(|specs| {
+                            let spec = specs.get(&spec_key);
+                            (!spec.is_undefined()).then(|| spec.clone())
+                        });
+                        if let Some(existing_spec) = existing.filter(|v| v.is_truthy()) {
+                            let def_type = js_string(member(global_def, "type")?);
+                            let is_vec3 = def_type == "vec3";
+                            let is_int = def_type == "int";
+                            let already = pass
+                                .get("uniformSpecs")
+                                .map(|specs| !specs.get(&uniform_name).is_undefined())
+                                .unwrap_or(false);
+                            if is_vec3 || (is_int && !already) {
+                                if let Some(Value::Object(specs)) = pass.get_mut("uniformSpecs") {
+                                    specs.insert(uniform_name.clone(), existing_spec);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let by_uniform = pipeline_uniforms.get_or_undefined(&uniform_name);
             let by_ref = pipeline_uniforms.get_or_undefined(&js_string(&global_ref));
@@ -2831,6 +2931,10 @@ fn expand_pass(
     if !tracker.legacy_1x && pass_storage_textures.is_truthy() {
         let mut scoped_storage = Object::new();
         for (binding, tex_ref) in js_entries(pass_storage_textures) {
+            match &tex_ref {
+                Value::String(id) if !id.is_empty() => {}
+                _ => continue,
+            }
             let scoped = if starts_with(&tex_ref, "texRef", "global_")? {
                 Value::String(tracker.scope_chain_tex(&js_string(&tex_ref)))
             } else if is_str(&tex_ref, "outputTex") {
@@ -2850,6 +2954,10 @@ fn expand_pass(
     let pass_outputs = member(pass_def, "outputs")?;
     if pass_outputs.is_truthy() {
         for (attachment, tex_ref) in js_entries(pass_outputs) {
+            match &tex_ref {
+                Value::String(id) if !id.is_empty() => {}
+                _ => continue,
+            }
             let virtual_tex = if is_str(&tex_ref, "outputTex") {
                 // The main 2D output: the last pass of the last step writes the
                 // chain's target surface directly.
@@ -2930,6 +3038,14 @@ fn expand_pass(
             .collect();
         pass.insert("scopedParams", Value::Object(scoped));
     }
+    if !ctx.inline_bound_inputs.is_empty() {
+        let inputs = ctx
+            .inline_bound_inputs
+            .iter()
+            .map(|(name, texture)| (name.clone(), texture.clone()))
+            .collect();
+        pass.insert("inlineInputs", Value::Object(inputs));
+    }
 
     Ok(Value::Object(pass))
 }
@@ -2959,7 +3075,9 @@ fn map_input(
             let Value::String(s) = tex_ref else {
                 unreachable!()
             };
-            !parse_int(&s[1..], 0).is_nan()
+            // `SURFACE_REF_PATTERN`: `o0`..`o7` only.
+            let bytes = s.as_bytes();
+            bytes.len() == 2 && (b'0'..=b'7').contains(&bytes[1])
         });
 
     if is_pipeline_input {

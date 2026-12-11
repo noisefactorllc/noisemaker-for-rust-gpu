@@ -77,8 +77,8 @@ const OSC_KINDS = ['sine', 'tri', 'saw', 'sawInv', 'square', 'noise']
 const CURATED_BASES = {
   // The mixers' second input defaults to none (black): multiply, darken,
   // burn, subtract and similar modes rendered uniform black.
-  'classicNoisedeck.coalesce': { file: 'parity/programs/coalesce.dsl' },
-  'classicNoisedeck.composite': { file: 'parity/programs/composite.dsl' },
+  'mixer.coalesce': { file: 'parity/programs/coalesce.dsl' },
+  'mixer.composite': { file: 'parity/programs/composite.dsl' },
   'classicNoisedeck.shapeMixer': { file: 'parity/programs/shapeMixer.dsl' },
   'mixer.focusBlur': { file: 'parity/programs/focusBlur.dsl' },
   'mixer.thresholdMix': { file: 'parity/programs/thresholdMix.dsl' },
@@ -89,20 +89,24 @@ const CURATED_BASES = {
   'synth.solid': { defaultProgramOf: 'filter.texture' },
   // The source* = brightness/darkness/... branches read the input texture,
   // which the generated program left empty.
-  'synth.reactionDiffusion': { text: 'search synth\nnoise(seed: 3, scaleX: 30, scaleY: 30).write(o1)\nreactionDiffusion(tex: read(o1)).write(o0)\nrender(o0)\n' },
+  'synth.reactionDiffusion': { text: 'search synth\nnoise(seed: 3, scaleX: 30, scaleY: 30).write(o1)\nreactionDiffusion(seedTex: read(o1)).write(o0)\nrender(o0)\n' },
   // The piano roll scrolls by speed * deltaTime: at the default speed the
   // shift stays under a texel and the held notes never leave the left edge.
   'synth.roll': { text: 'search synth\nroll(speed: 2.5).write(o0)\nrender(o0)\n' },
   // 128 x 128 particles leave the attractors at fewer than 1% of the pixels.
-  'points.attractor': { text: 'search synth, points, render\nsolid().pointsEmit(stateSize: 512).attractor().pointsRender().write(o0)\nrender(o0)\n' }
+  'points.attractor': { text: 'search synth, points, render\nsolid().pointsEmit(stateSize: 512).attractor().pointsRender().write(o0)\nrender(o0)\n' },
+  // Exercise these stable effects with the default camera.
+  'points.heightGrid': { defaultCamera: true },
+  'render.meshRender': { defaultCamera: true },
+  'render.renderLandscape3d': { defaultCamera: true }
 }
 
-// Variant fixture -> what makes its branch visible: `program` replaces the
-// generated program (with the branch's argument already in place), `args`
-// adds arguments to named calls of the generated program.
+// Make a fixture's effect visible by replacing its program or tuning named calls.
 const PERSPECTIVE_PARTICLES = (render) =>
   `search synth, points, render\nsolid().pointsEmit(stateSize: 512).attractor().${render}(viewMode: perspective).write(o0)\nrender(o0)\n`
-const VARIANT_FIXES = {
+const FIXTURE_FIXES = {
+  // The default camera places most of the grid beyond the original fade distances.
+  'points_heightGrid.dsl': { args: { pointsBillboardRender: [['sizeDistance', '10'], ['brightnessDistance', '10']] } },
   // shapeB (scale 27) sits inside shapeA's hollow: the shapes never meet.
   'classicNoisedeck_shapes3d__blendMode_intersect.dsl': { args: { shapes3d: [['shapeBScale', '70']] } },
   'classicNoisedeck_shapes3d__blendMode_smoothAMinusB.dsl': { args: { shapes3d: [['shapeBScale', '70']] } },
@@ -116,7 +120,7 @@ const VARIANT_FIXES = {
   // A full-stride clamped wormhole smears the edge colour over the image.
   'filter_wormhole__wrap_clamp.dsl': { args: { wormhole: [['stride', '0.25']] } },
   // Texture sprites need a texture.
-  'render_pointsBillboardRender__shapeMode_texture.dsl': { program: 'search synth, render\nshape(seed: 1).write(o1)\nsolid().pointsEmit(stateSize: 128).pointsBillboardRender(shapeMode: texture, tex: read(o1)).write(o0)\nrender(o0)\n' },
+  'render_pointsBillboardRender__shapeMode_texture.dsl': { program: 'search synth, render\nshape(seed: 1).write(o1)\nsolid().pointsEmit(stateSize: 128).pointsBillboardRender(shapeMode: texture, spriteTex: read(o1)).write(o0)\nrender(o0)\n' },
   // A flat particle layout seen in perspective collapses to a point.
   'render_pointsBillboardRender__viewMode_perspective.dsl': { program: PERSPECTIVE_PARTICLES('pointsBillboardRender') },
   'render_pointsRender__viewMode_perspective.dsl': { program: PERSPECTIVE_PARTICLES('pointsRender') },
@@ -143,8 +147,8 @@ function heldNotes () {
 }
 const MIDI_SIDECARS = { 'synth.roll': heldNotes }
 
-function applyVariantFix (fname, src) {
-  const fix = VARIANT_FIXES[fname]
+function applyFixtureFix (fname, src) {
+  const fix = FIXTURE_FIXES[fname]
   if (!fix) return src
   if (fix.program) return fix.program
   let out = src
@@ -208,7 +212,8 @@ function baseProgram (ns, func, def) {
     return { search: ['synth', 'filter', 'render'], text: `noise(seed: 1, scaleX: 50, scaleY: 50).loopBegin().blur().loopEnd(@ARGS@).write(o0)` }
   }
   if (ns === 'points') {
-    return { search: ['synth', 'points', 'render'], text: `solid().pointsEmit(stateSize: 128).${func}(@ARGS@).pointsRender().write(o0)` }
+    const input = func === 'flow' ? 'noise(seed: 1, scaleX: 50, scaleY: 50)' : 'solid()'
+    return { search: ['synth', 'points', 'render'], text: `${input}.pointsEmit(stateSize: 128).${func}(@ARGS@).pointsRender().write(o0)` }
   }
   if (needsSurface.length > 0) {
     const surfaceArgs = needsSurface.map(([k]) => `${k}: o0`).join(', ')
@@ -373,6 +378,9 @@ async function main () {
         const other = JSON.parse(readFileSync(join(CATALOG, cns, cfunc, 'definition.json'), 'utf8'))
         baseText = other.defaultProgram.trim() + '\n'
       }
+      if (curated?.defaultCamera && baseText) {
+        baseText = baseText.replace(/^migration \d+\n^camera\([^\n]*\)\n/m, '')
+      }
       const tpl = baseText ? null : baseProgram(ns, func, def)
       const build = (args) => {
         if (tpl) return templateSource(tpl, args)
@@ -396,13 +404,14 @@ async function main () {
           return { error: msg }
         }
       }
-      const base = build([])
+      const stem = `${ns}_${func}`
+      const baseSource = build([])
+      const base = baseSource && applyFixtureFix(`${stem}.dsl`, baseSource)
       const baseResult = base && compiles(base)
       if (!base || baseResult.error) {
         uncovered.push(`${effectKey}: base program does not compile: ${base ? baseResult.error : 'no call site in defaultProgram'}`)
         continue
       }
-      const stem = `${ns}_${func}`
       files.set(`${stem}.dsl`, base)
       const midi = MIDI_SIDECARS[effectKey]?.()
       if (midi) files.set(`${stem}.midi.json`, midi)
@@ -430,7 +439,7 @@ async function main () {
         for (const v of variants) {
           const fname = `${stem}__${fileToken(param)}_${fileToken(v.label)}.dsl`
           const built = build([[param, v.token]])
-          const src = built && applyVariantFix(fname, built)
+          const src = built && applyFixtureFix(fname, built)
           if (!src) { dropped.push(`${fname}: cannot place the argument in defaultProgram`); continue }
           const result = compiles(src)
           if (result.error) { dropped.push(`${fname}: reference compile failed: ${result.error.slice(0, 200)}`); continue }

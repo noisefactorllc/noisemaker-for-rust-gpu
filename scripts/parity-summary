@@ -5,7 +5,7 @@
 # by the reference engine's WebGPU backend in the same run (its WebGL2 backend
 # with NM_GOLDEN_BACKEND=webgl2), then prints one line:
 #
-#   PARITY-SUMMARY {"expected":N,"executed":N,"exact":N,"strict":N,"near":N,"defer":N,"skip":N,"fail":N,"missing":N,"uninformative":N,"effects":N,"effects_evidenced":N}
+#   PARITY-SUMMARY {"expected":N,"executed":N,"exact":N,"strict":N,"near":N,"defer":N,"skip":N,"fail":N,"missing":N,"uninformative":N,"excluded_experimental":N,"effects":N,"effects_evidenced":N}
 #
 # Cases: with case-id arguments, only those cases are expected; without, every
 # parity/programs/*.dsl, parity/coverage/*.dsl, parity/portable/*.dsl (user
@@ -27,6 +27,7 @@
 #   skip    -- the case could not execute here (infrastructure failure)
 #   fail    -- rendered and graded outside every policy
 #   missing -- no golden or no candidate was produced for the case
+#   excluded_experimental -- a reference migration requires authored camera syntax
 #   uninformative -- exact or strict on a golden that shows no structure
 #              (uniform, more than 99% one colour, or luminance standard
 #              deviation below one 8-bit level; parity/sweep.py): not parity
@@ -138,13 +139,16 @@ rows = json.load(open(sys.argv[1]))
 only = set(sys.argv[2:])
 rows = [r for r in rows if not only or r["program"] in only]
 c = dict(expected=len(rows), executed=0, exact=0, strict=0, near=0, defer=0, skip=0, fail=0, missing=0,
-         uninformative=0)
+         uninformative=0, excluded_experimental=0)
 outside = []
 uninformative = []
 for r in rows:
     b = r.get("bucket", r["verdict"])
     if b == "MISSING":
         c["missing"] += 1; outside.append(r["program"]); continue
+    if b == "EXCLUDED-EXPERIMENTAL":
+        c["excluded_experimental"] += 1
+        continue
     c["executed"] += 1
     if b == "EXACT": c["exact"] += 1
     elif b == "STRICT": c["strict"] += 1
@@ -167,7 +171,8 @@ if uninformative:
 if missing_effects:
     print("parity-summary: effects without informative exact or strict evidence: " + " ".join(missing_effects),
           file=sys.stderr)
-ok = c["executed"] == c["expected"] and c["near"] + c["fail"] + c["missing"] + c["skip"] == 0 \
+ok = c["executed"] + c["excluded_experimental"] == c["expected"] \
+    and c["near"] + c["fail"] + c["missing"] + c["skip"] == 0 \
     and not missing_effects
 sys.exit(0 if ok else 1)
 EOF

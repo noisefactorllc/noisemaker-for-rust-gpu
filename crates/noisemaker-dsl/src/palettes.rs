@@ -10,8 +10,8 @@
 use std::sync::OnceLock;
 
 use crate::error::JsError;
+use crate::js::number_to_string;
 use crate::jsmath::js_cos;
-use crate::unparser::jsv::{cannot_read, get_opt, object_member};
 use crate::value::{Object, Value};
 
 /// `Math.PI * 2`.
@@ -71,7 +71,14 @@ pub fn palette(name: &str) -> Option<CosinePalette> {
 
 /// One channel of `samplePalette`, in the reference's evaluation order.
 fn channel(offset: f64, amp: f64, freq: f64, phase: f64, t: f64) -> f64 {
-    offset + amp * js_cos(TAU * (freq * t * 0.875 + 0.0625 + phase))
+    let angle = TAU * (freq * t * 0.875 + 0.0625 + phase);
+    let angle = if angle.is_finite() {
+        angle
+    } else {
+        let frequency = freq * 0.875;
+        TAU * (frequency * (t % (1.0 / frequency)) + 0.0625 + phase)
+    };
+    offset + amp * js_cos(angle)
 }
 
 impl CosinePalette {
@@ -82,20 +89,16 @@ impl CosinePalette {
 }
 
 /// `samplePalette(name, t)`: the RGB (or the palette's color space) values of
-/// palette `name` at position `t` (0..1). An unknown name throws
-/// `Error: Unknown palette <name>`; the names of `Object.prototype` members
-/// (`constructor`, `toString`, ...) read an inherited member that has no
-/// channel arrays, and throw the reference's `TypeError`.
+/// palette `name` at a finite position `t`.
 pub fn sample_palette(name: &str, t: f64) -> Result<[f64; 3], JsError> {
-    if let Some(p) = palette(name) {
-        return Ok(p.sample(t));
+    let palette = palette(name).ok_or_else(|| JsError::error(format!("Unknown palette {name}")))?;
+    if !t.is_finite() {
+        return Err(JsError::range_error(format!(
+            "Palette sample position t must be a finite number, got {}",
+            number_to_string(t)
+        )));
     }
-    let p = object_member(palettes(), name);
-    if !p.is_truthy() {
-        return Err(JsError::error(format!("Unknown palette {name}")));
-    }
-    // `p.offset[i]` on an inherited member: `p.offset` is undefined.
-    Err(cannot_read(&get_opt(&p, "offset"), "0"))
+    Ok(palette.sample(t))
 }
 
 #[cfg(test)]
@@ -123,7 +126,7 @@ mod tests {
             sample_palette("constructor", 0.0)
                 .unwrap_err()
                 .to_string()
-                .contains("reading '0'")
+                .contains("Unknown palette constructor")
         );
         assert_eq!(palette_names().len(), palettes().len());
     }

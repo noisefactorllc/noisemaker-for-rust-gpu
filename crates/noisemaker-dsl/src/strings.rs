@@ -66,14 +66,14 @@ impl EffectStrings {
 
     /// `localize(id, fallback)`: the active locale's string for `id`, else the
     /// English catalog's, else `fallback`. Empty strings count as missing.
-    /// Catalog lookups are property reads (the names of `Object.prototype`
-    /// members find those members, as in the reference).
     pub fn localize(&self, id: &str, fallback: Value) -> Value {
         if let Some(locale) = &self.locale {
             let lookup = |l: &str| {
                 self.catalogs
                     .get(l)
-                    .map_or(Value::Undefined, |c| object_member(c, id))
+                    .and_then(|catalog| catalog.get(id))
+                    .cloned()
+                    .unwrap_or_default()
             };
             let hit = lookup(locale);
             if hit.is_truthy() {

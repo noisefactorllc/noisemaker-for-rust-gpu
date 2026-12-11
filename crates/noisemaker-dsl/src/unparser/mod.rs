@@ -19,13 +19,14 @@
 pub mod jsv;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::error::JsError;
 use crate::registry::Registry;
 use crate::value::{Object, Value};
 
-use crate::js::{is_js_whitespace, math_round};
+use crate::js::math_round;
 use jsv::{
     DepthGuard, cannot_read, entries, get, get_opt, get_v, is_finite_number, is_object_like,
     iterate, iterate_anon, join, keys, member, not_a_function, number_to_hex, object_member,
@@ -101,6 +102,8 @@ pub struct UnparseOptions<'a> {
     /// `formatTemp`.
     pub format_temp: Option<FormatTemp<'a>>,
     pub let_arguments: bool,
+    /// Let bindings already written in enclosing scopes.
+    pub visible_lets: Rc<HashSet<String>>,
 }
 
 impl std::fmt::Debug for UnparseOptions<'_> {
@@ -117,16 +120,18 @@ impl std::fmt::Debug for UnparseOptions<'_> {
     }
 }
 
-/// `oscKindNames` / `midiModeNames` / `audioBandNames` as a JavaScript array, so
-/// that indexing with an arbitrary value behaves like `names[value]`.
-fn names_array(names: &[&str]) -> Value {
-    Value::Array(names.iter().map(|n| Value::from(*n)).collect())
-}
-
 /// `names[key] || fallback`.
 fn name_or(names: &[&str], key: &Value, fallback: &str) -> Result<Value, JsError> {
-    let v = get_v(&names_array(names), key)?;
-    Ok(if v.is_truthy() { v } else { fallback.into() })
+    // `indexedName`: only an integer inside the list selects a name.
+    if let Value::Number(n) = key
+        && n.is_finite()
+        && n.fract() == 0.0
+        && *n >= 0.0
+        && (*n as usize) < names.len()
+    {
+        return Ok(Value::from(names[*n as usize]));
+    }
+    Ok(fallback.into())
 }
 
 /// `a || b`.
@@ -326,13 +331,10 @@ fn is_enum_path(s: &str) -> bool {
 
 /// `(n) => Math.max(0, Math.min(255, Math.round(n * 255))).toString(16).padStart(2, '0')`.
 fn to_hex_clamped(n: &Value) -> Result<String, JsError> {
-    let rounded = math_round(to_number(n)? * 255.0);
-    // Math.min/Math.max propagate NaN.
-    let clamped = if rounded.is_nan() {
-        f64::NAN
-    } else {
-        rounded.clamp(0.0, 255.0)
-    };
+    // `formatColorLiteral`: a non-finite component counts as zero.
+    let component = n.as_f64().filter(|value| value.is_finite()).unwrap_or(0.0);
+    let rounded = math_round(component * 255.0);
+    let clamped = rounded.clamp(0.0, 255.0);
     Ok(pad_start(&number_to_hex(clamped), 2, '0'))
 }
 
@@ -390,6 +392,12 @@ fn decode_json_string_literal_content(raw: &Value) -> Result<Vec<u16>, JsError> 
             "0" => "\0",
             _ => return None,
         })
+    }
+    // `typeof raw !== 'string'` throws before any decode.
+    if !matches!(raw, Value::String(_)) {
+        return Err(crate::error::JsError::type_error(
+            "decodeJsonStringLiteralContent requires a string",
+        ));
     }
     let backslash = b'\\' as u16;
     let mut decoded: Vec<u16> = Vec::new();
@@ -736,6 +744,14 @@ pub fn format_value(
         return Ok(if *b { "true" } else { "false" }.into());
     }
 
+    // A Color value node writes as its hex literal.
+    if strict_equals(&get_opt(value, "type"), &"Color".into()) {
+        let components = get_opt(value, "value");
+        if matches!(components, Value::Array(_)) {
+            return format_color_literal(&components);
+        }
+    }
+
     // Handle inline choices - look up enum name from numeric value
     let choices = get_opt(spec, "choices");
     if choices.is_truthy() && matches!(value, Value::Number(_)) {
@@ -810,8 +826,9 @@ pub fn format_value(
     }
 
     if let Value::String(s) = value {
-        // Colors (hex strings like #ffffff) must NOT be quoted even though they're strings
-        if s.starts_with('#') {
+        // A literal hex colour stays unquoted unless the parameter free text
+        // requires a quoted string.
+        if !strict_equals(&spec_type, &"string".into()) && is_hex_color_literal(s) {
             return Ok(value.clone());
         }
         let needs_quoting =
@@ -892,33 +909,21 @@ fn format_reference_type(
     Ok(None)
 }
 
-/// `formatValue`'s array branch: `vec2(...)`/`vec3(...)` or a hex color.
-#[inline(never)]
+/// `/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/`.
+fn is_hex_color_literal(text: &str) -> bool {
+    let Some(digits) = text.strip_prefix('#') else {
+        return false;
+    };
+    matches!(digits.len(), 3 | 6 | 8) && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn format_array(
     arr: &[Value],
     spec_type: &Value,
     options: &UnparseOptions<'_>,
 ) -> Result<Value, JsError> {
     let all_numbers = arr.iter().all(|v| matches!(v, Value::Number(_)));
-    let is_type_named = |t: &str| strict_equals(spec_type, &Value::from(t));
-    // Handle vec2 explicitly if spec says so
-    if is_type_named("vec2") && arr.len() == 2 && all_numbers {
-        return Ok(format!("vec2({})", format_list(arr, options)?).into());
-    }
-    // Check if this is a color param (should format as hex regardless of vec3/vec4 type)
-    let is_color_control = is_type_named("color");
-    // Handle vec3 explicitly if spec says so
-    if is_type_named("vec3") && arr.len() == 3 && all_numbers {
-        if is_color_control {
-            return hex_color(arr, 3, true);
-        }
-        return Ok(format!("vec3({})", format_list(arr, options)?).into());
-    }
-    // Handle vec4 explicitly if spec says so - format as hex color
-    if is_type_named("vec4") && arr.len() == 4 && all_numbers {
-        return hex_color(arr, 4, false);
-    }
-    // Infer type from array length for numeric arrays
+    let is_color_control = spec_type.as_str() == Some("color");
     if all_numbers {
         if arr.len() == 2 {
             return Ok(format!("vec2({})", format_list(arr, options)?).into());
@@ -930,6 +935,14 @@ fn format_array(
             return Ok(format!("vec3({})", format_list(arr, options)?).into());
         }
         if arr.len() == 4 {
+            let finite = |value: &Value| value.as_f64().is_some_and(f64::is_finite);
+            if arr.iter().all(finite)
+                && arr
+                    .iter()
+                    .any(|value| !value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+            {
+                return Ok(format!("vec4({})", format_list(arr, options)?).into());
+            }
             return hex_color(arr, 4, true);
         }
     }
@@ -1271,140 +1284,26 @@ fn format_color_literal(value: &Value) -> Result<Value, JsError> {
     )
 }
 
-/// `parseFloat(n.toPrecision(10))` for a finite, nonintegral number. JavaScript
-/// rounds exact decimal ties away from zero; Rust's precision formatter uses
-/// ties to even. Expand the binary fraction exactly before selecting digits so
-/// neither ties nor their adjacent floats undergo double rounding.
-fn literal_number_precision(n: f64) -> f64 {
-    let exponent = ((n.abs().to_bits() >> 52) & 0x7ff) as i32;
-    let fraction_digits = if exponent == 0 {
-        1074
-    } else {
-        (1075 - exponent).max(0) as usize
+fn call_has_let_expression(call: &Value) -> Result<bool, JsError> {
+    if !is_type(call, "Call") {
+        return Ok(false);
+    }
+    let is_expression = |value: &Value| {
+        matches!(
+            value.get("type").as_str(),
+            Some("Call" | "Chain" | "Ident" | "Random" | "Binary" | "Unary" | "ArrayLiteral")
+        )
     };
-    let exact = format!("{:.*}", fraction_digits, n.abs());
-    let decimal_at = exact.find('.').unwrap_or(exact.len());
-    let digits: String = exact.chars().filter(|c| *c != '.').collect();
-    let significant = digits.trim_start_matches('0').trim_end_matches('0');
-    if significant.len() <= 10 {
-        return n;
-    }
-    let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
-    let mut rounded: u64 = significant[..10].parse().expect("decimal digits");
-    if significant.as_bytes()[10] >= b'5' {
-        rounded += 1;
-    }
-    let power = decimal_at as i32 - leading_zeros as i32 - 10;
-    let sign = if n.is_sign_negative() { "-" } else { "" };
-    format!("{sign}{rounded}e{power}")
-        .parse()
-        .expect("rounded decimal number")
-}
-
-fn format_literal_ast(node: &Value) -> Result<String, JsError> {
-    let _depth = DepthGuard::enter()?;
-    if node.is_nullish() {
-        return Ok("null".into());
-    }
-    if let Value::String(name) = get_opt(node, "_varRef") {
-        return Ok(name);
-    }
-    let ty = get_opt(node, "type");
-    let text = match ty.as_str().unwrap_or("") {
-        "Call" => {
-            let mut parts = Vec::new();
-            if let Value::Array(args) = get_opt(node, "args") {
-                for arg in args {
-                    parts.push(format_literal_ast(&arg)?);
-                }
-            }
-            for (key, value) in entries(&get_opt(node, "kwargs")) {
-                parts.push(format!("{key}: {}", format_literal_ast(&value)?));
-            }
-            format!(
-                "{}({})",
-                to_string(&get_opt(node, "name"))?,
-                parts.join(", ")
-            )
-        }
-        "Chain" | "ArrayLiteral" => {
-            let array = ty.as_str() == Some("ArrayLiteral");
-            let elements = get_opt(node, if array { "elements" } else { "chain" });
-            let mut parts = Vec::new();
-            if let Value::Array(elements) = elements {
-                for element in elements {
-                    parts.push(format_literal_ast(&element)?);
-                }
-            }
-            if array {
-                format!("[{}]", parts.join(", "))
-            } else {
-                parts.join(".")
-            }
-        }
-        "Oscillator" | "Audio" | "Midi" => {
-            let (name, fields): (&str, &[&str]) = match ty.as_str().unwrap() {
-                "Oscillator" => ("osc", &["oscType", "min", "max", "speed", "offset", "seed"]),
-                "Audio" => ("audio", &["band", "min", "max", "channel", "name", "id"]),
-                _ => (
-                    "midi",
-                    &[
-                        "channel",
-                        "mode",
-                        "min",
-                        "max",
-                        "sensitivity",
-                        "cc",
-                        "nrpn",
-                        "zone",
-                        "members",
-                        "name",
-                        "id",
-                    ],
-                ),
-            };
-            let mut parts = Vec::new();
-            for key in fields {
-                let value = get_opt(node, key);
-                if !value.is_undefined() {
-                    parts.push(format!(
-                        "{}: {}",
-                        if *key == "oscType" { "type" } else { key },
-                        format_literal_ast(&value)?
-                    ));
-                }
-            }
-            format!("{name}({})", parts.join(", "))
-        }
-        "Member" => array_join(&get_opt(node, "path"), ".", "node.path")?,
-        "Ident" | "OutputRef" | "VolRef" | "GeoRef" | "SourceRef" | "MeshRef" | "RgbaRef"
-        | "VelRef" | "XyzRef" => to_string(&get_opt(node, "name"))?,
-        "String" => format!("\"{}\"", to_string(&get_opt(node, "value"))?),
-        "Boolean" => if get_opt(node, "value").is_truthy() {
-            "true"
-        } else {
-            "false"
-        }
-        .into(),
-        "Number" => {
-            let n = to_number(&get_opt(node, "value"))?;
-            if !n.is_finite() {
-                "0".into()
-            } else if n.fract() == 0.0 {
-                format_lossless_number(n)
-            } else {
-                format_lossless_number(literal_number_precision(n))
-            }
-        }
-        "Color" => to_string(&format_color_literal(&get_opt(node, "value"))?)?,
-        _ => {
-            return Err(JsError::error(format!(
-                "unparse: no scene emitter for AST node type '{}'",
-                to_string(&ty)?
-            )));
-        }
+    let args = get_opt(call, "args");
+    let positional = match args {
+        Value::Undefined | Value::Null => false,
+        Value::Array(args) => args.iter().any(is_expression),
+        _ => return Err(JsError::type_error("call.args?.some is not a function")),
     };
-    Ok(text)
+    Ok(positional
+        || entries(&get_opt(call, "kwargs"))
+            .iter()
+            .any(|(_, value)| is_expression(value)))
 }
 
 fn format_let_binding(expr: &Value, options: &UnparseOptions<'_>) -> Result<Value, JsError> {
@@ -1418,25 +1317,9 @@ fn format_let_binding(expr: &Value, options: &UnparseOptions<'_>) -> Result<Valu
         Value::Undefined | Value::Null => return Err(cannot_read(&calls, "some")),
         _ => return Err(JsError::type_error("calls.some is not a function")),
     };
-    let is_expression = |value: &Value| {
-        ["Call", "Chain", "Ident"]
-            .iter()
-            .any(|ty| is_type(value, ty))
-    };
     let mut has_expression = false;
     for call in calls {
-        if !is_type(call, "Call") {
-            continue;
-        }
-        let args = get_opt(call, "args");
-        has_expression = match args {
-            Value::Undefined | Value::Null => false,
-            Value::Array(args) => args.iter().any(is_expression),
-            _ => return Err(JsError::type_error("call.args?.some is not a function")),
-        };
-        has_expression |= entries(&get_opt(call, "kwargs"))
-            .iter()
-            .any(|(_, value)| is_expression(value));
+        has_expression = call_has_let_expression(call)?;
         if has_expression {
             break;
         }
@@ -1567,10 +1450,25 @@ pub fn unparse_chain(chain: &Value, options: &UnparseOptions<'_>) -> Result<Stri
     for (idx, call) in items.iter().enumerate() {
         let mut call_options = options.clone();
         call_options.indent = Rc::new(Value::Number(if idx == 0 { 0.0 } else { 2.0 }));
-        parts.push(unparse_call(call, &call_options)?);
+        parts.push(wrap_from(call, unparse_call(call, &call_options)?)?);
     }
     // Join with line break after closing paren, 2-space indent on next line
     Ok(parts.join("\n  ."))
+}
+
+fn wrap_from(call: &Value, rendered: String) -> Result<String, JsError> {
+    let namespace = get_opt(call, "namespace");
+    if !get_opt(&namespace, "fromOverride").is_truthy() {
+        return Ok(rendered);
+    }
+    let name = or(get_opt(&namespace, "resolved"), || {
+        get_opt(&namespace, "name")
+    });
+    if name.is_truthy() {
+        Ok(format!("from({}, {rendered})", to_string(&name)?))
+    } else {
+        Ok(rendered)
+    }
 }
 
 /// `formatLetExpr(expr, options)`: a `let` right-hand side (an AST expression
@@ -1612,15 +1510,121 @@ pub fn format_let_expr(expr: &Value, options: &UnparseOptions<'_>) -> Result<Val
         .into()),
         "Ident" => Ok(get_opt(expr, "name")),
         "Member" => Ok(array_join(&get_opt(expr, "path"), ".", "expr.path")?.into()),
-        "ArrayLiteral" => Ok(format_literal_ast(expr)?.into()),
+        "ArrayLiteral" => {
+            let items = or(get_opt(expr, "elements"), || Value::Array(Vec::new()));
+            let mut parts = Vec::new();
+            for item in iterate(&items, "expr.elements")? {
+                parts.push(to_string(&format_let_expr(&item, options)?)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")).into())
+        }
+        "Random" => {
+            let args = or(get_opt(expr, "args"), || Value::Array(Vec::new()));
+            let mut parts = Vec::new();
+            for arg in iterate(&args, "expr.args")? {
+                parts.push(to_string(&format_let_expr(&arg, options)?)?);
+            }
+            for (key, value) in entries(&get_opt(expr, "kwargs")) {
+                parts.push(format!(
+                    "{key}: {}",
+                    to_string(&format_let_expr(&value, options)?)?
+                ));
+            }
+            Ok(format!("{}({})", to_string(&get_opt(expr, "fn"))?, parts.join(", ")).into())
+        }
+        "Binary" => {
+            let precedence = |op: &Value| match op.as_str() {
+                Some("+" | "-") => Some(1),
+                Some("*" | "/") => Some(2),
+                _ => None,
+            };
+            let operator = get_opt(expr, "op");
+            let side = |key, right| -> Result<String, JsError> {
+                let operand = get_opt(expr, key);
+                let text = to_string(&format_let_expr(&operand, options)?)?;
+                if is_type(&operand, "Binary")
+                    && !get_opt(&operand, "_varRef").is_truthy()
+                    && let (Some(inner), Some(outer)) =
+                        (precedence(&get_opt(&operand, "op")), precedence(&operator))
+                    && (inner < outer || right && inner == outer)
+                {
+                    return Ok(format!("({text})"));
+                }
+                Ok(text)
+            };
+            Ok(format!(
+                "{} {} {}",
+                side("left", false)?,
+                to_string(&operator)?,
+                side("right", true)?
+            )
+            .into())
+        }
+        "Unary" => {
+            let argument = get_opt(expr, "arg");
+            let text = to_string(&format_let_expr(&argument, options)?)?;
+            if is_type(&argument, "Binary") && !get_opt(&argument, "_varRef").is_truthy() {
+                Ok(format!("-({text})").into())
+            } else {
+                Ok(format!("-{text}").into())
+            }
+        }
         "Oscillator" => format_let_oscillator(expr, options),
         "Midi" => format_let_midi(expr, options),
         "Audio" => format_let_audio(expr, options),
-        "Call" => Ok(unparse_call(expr, options)?.into()),
+        "Call" => {
+            let mut call_options = options.clone();
+            call_options.let_arguments |= call_has_let_expression(expr)?;
+            Ok(wrap_from(expr, unparse_call(expr, &call_options)?)?.into())
+        }
+        "Color" => {
+            let value = get_opt(expr, "value");
+            if matches!(value, Value::Array(_)) {
+                format_color_literal(&value)
+            } else {
+                format_value(expr, &Value::Null, options, &Value::Undefined)
+            }
+        }
         "Chain" => Ok(unparse_chain(&get_opt(expr, "chain"), options)?.into()),
         // The parser keeps the arrow-function body as source text.
         "Func" => Ok(format!("() => {}", to_string(&get_opt(expr, "src"))?).into()),
         _ => format_value(expr, &Value::Null, options, &Value::Undefined),
+    }
+}
+
+/// Compare compiled arguments as the reference's `argValueKey` does, keeping
+/// non-finite numbers and signed zero distinct from ordinary numbers.
+fn same_arg_value(original: &Value, current: &Value) -> bool {
+    fn is_omitted(value: &Value) -> bool {
+        matches!(value, Value::Undefined | Value::Function(_))
+    }
+    match (original, current) {
+        (Value::Number(a), Value::Number(b)) => {
+            (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    let a = if is_omitted(a) { &Value::Null } else { a };
+                    let b = if is_omitted(b) { &Value::Null } else { b };
+                    same_arg_value(a, b)
+                })
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let own_values = |object: &Object| {
+                object
+                    .iter()
+                    .filter(|(_, value)| !is_omitted(value))
+                    .count()
+            };
+            own_values(a) == own_values(b)
+                && a.iter()
+                    .filter(|(_, value)| !is_omitted(value))
+                    .all(|(key, value)| {
+                        b.get(key).is_some_and(|other| same_arg_value(value, other))
+                    })
+        }
+        _ => original == current || original.is_nullish() && current.is_nullish(),
     }
 }
 
@@ -1675,6 +1679,8 @@ fn format_let_oscillator(expr: &Value, options: &UnparseOptions<'_>) -> Result<V
     {
         let index = type_value.as_f64().unwrap_or(0.0) as usize;
         type_str = format!("oscKind.{}", OSC_KIND_NAMES[index]).into();
+    } else if osc_type.is_truthy() {
+        type_str = format_let_expr(&osc_type, options)?;
     }
     let mut parts = vec![format!("type: {}", to_string(&type_str)?)];
     push_if_non_default(&mut parts, "min", &get_opt(expr, "min"), Some(0.0), options)?;
@@ -1726,6 +1732,9 @@ fn format_let_midi(expr: &Value, options: &UnparseOptions<'_>) -> Result<Value, 
         && !strict_equals(&get_opt(&mode, "value"), &Value::Number(4.0))
     {
         mode_str = to_string(&get_opt(&mode, "value"))?.into();
+    } else if let Value::Number(n) = mode {
+        // A descriptor carries the mode as a plain number; write it back.
+        mode_str = format_lossless_number(n).into();
     }
     if mode_str.is_truthy() {
         parts.push(format!("mode: {}", to_string(&mode_str)?));
@@ -2105,7 +2114,7 @@ fn emit_vars_group(
     group: Option<&Vec<Value>>,
     at: f64,
     plans_len: f64,
-    options: &UnparseOptions<'_>,
+    options: &mut UnparseOptions<'_>,
 ) -> Result<(), JsError> {
     let Some(group) = group else {
         return Ok(());
@@ -2123,11 +2132,15 @@ fn emit_vars_group(
             }
         }
         let expr_str = format_let_binding(&get(&v, "expr")?, options)?;
+        let name = get(v, "name")?;
         lines.push(format!(
             "let {} = {}",
-            to_string(&get(&v, "name")?)?,
+            to_string(&name)?,
             to_string(&expr_str)?
         ));
+        if let Value::String(name) = name {
+            Rc::make_mut(&mut options.visible_lets).insert(name);
+        }
     }
     // Blank line separator after a let block that comes before a plan
     if at < plans_len || plans_len == 0.0 {
@@ -2151,24 +2164,38 @@ pub fn unparse(
     options: &UnparseOptions<'_>,
     registry: &Registry,
 ) -> Result<String, JsError> {
+    if !matches!(compiled, Value::Object(_) | Value::Array(_)) {
+        return Ok(String::new());
+    }
     let _depth = DepthGuard::enter()?;
     let empty_overrides = Value::Object(Object::new());
-    let overrides = if overrides.is_undefined() {
-        &empty_overrides
-    } else {
-        overrides
+    // `safeOverrides`: only an object carries updates; null and primitives do
+    // not.
+    let overrides = match overrides {
+        Value::Object(_) | Value::Array(_) => overrides,
+        _ => &empty_overrides,
     };
     // Ensure enum definitions are available for formatting
     let mut options = options.clone();
     if !options.enums.is_truthy() {
         options.enums = Rc::new(Value::Object(registry.std_enums()));
     }
-    let options = options;
     let mut lines: Vec<String> = Vec::new();
     let get_effect_def = options.get_effect_def.clone();
     let search_namespaces = or(get(compiled, "searchNamespaces")?, || {
         Value::Array(Vec::new())
     });
+    let directive_comments = get_opt(compiled, "directiveComments");
+    let mut write_directive = |keyword, text| -> Result<(), JsError> {
+        let comments = get_opt(&directive_comments, keyword);
+        if !comments.is_nullish() {
+            for comment in iterate(&comments, "directive comments")? {
+                lines.push(join_elem(&comment)?);
+            }
+        }
+        lines.push(text);
+        Ok(())
+    };
 
     // Add search directive (and optional shaders pragma) if present
     let shaders_val = get(compiled, "shaders")?;
@@ -2176,22 +2203,25 @@ pub fn unparse(
     if greater_than_zero(&member(&search_namespaces, "length"))?
         && !options.omit_search_directive.is_truthy()
     {
-        lines.push(format!(
-            "search {}",
-            array_join(&search_namespaces, ", ", "searchNamespaces")?
-        ));
+        write_directive(
+            "search",
+            format!(
+                "search {}",
+                array_join(&search_namespaces, ", ", "searchNamespaces")?
+            ),
+        )?;
         if has_shaders {
-            lines.push(format!(
-                "shaders {}",
-                shaders_val.as_str().unwrap_or_default()
-            ));
+            write_directive(
+                "shaders",
+                format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
+            )?;
         }
         lines.push(String::new()); // First blank line after header directives
     } else if has_shaders {
-        lines.push(format!(
-            "shaders {}",
-            shaders_val.as_str().unwrap_or_default()
-        ));
+        write_directive(
+            "shaders",
+            format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
+        )?;
         lines.push(String::new());
     }
 
@@ -2203,11 +2233,8 @@ pub fn unparse(
     let plans = or(get(compiled, "plans")?, || Value::Array(Vec::new()));
     // `const remaining = new Set(plans)`: a truthy non-iterable plans throws
     // before the lets are read.
-    let plan_items: Vec<Value> = if plans.is_truthy() {
-        iterate_anon(&plans)?
-    } else {
-        Vec::new()
-    };
+    // `const plans = Array.isArray(compiled.plans) ? compiled.plans : []`
+    let plan_items: Vec<Value> = plans.as_array().cloned().unwrap_or_default();
     let plans_len = plan_items.len() as f64;
     // `const planOrder = compiled.planOrder || plans`: a truthy planOrder that
     // is not an array has no usable `.length`, so no scan finds a plan.
@@ -2242,13 +2269,12 @@ pub fn unparse(
         None => Vec::new(),
     };
     let mut vars_before: Vec<Vec<Value>> = vec![Vec::new(); plan_items.len() + 1];
-    if vars.is_truthy() {
-        // `for (const v of compiled.vars || [])`: a truthy non-iterable vars
-        // throws here, after the plans are read.
-        for v in iterate_anon(&vars)? {
+    // `for (const v of Array.isArray(compiled.vars) ? compiled.vars : [])`.
+    if let Some(var_items) = vars.as_array() {
+        for v in var_items {
             // `v.planIndex ?? 0`: the hidden member is gone after a host
             // serializes the compiled program, so the let lands first.
-            let var_plan_index = match get_opt(&v, "planIndex") {
+            let var_plan_index = match get_opt(v, "planIndex") {
                 Value::Number(n) if n.is_finite() => n,
                 _ => 0.0,
             };
@@ -2277,16 +2303,16 @@ pub fn unparse(
             if plans_len == 0.0 {
                 at = 0.0;
             }
-            vars_before[at as usize].push(v);
+            vars_before[at as usize].push(v.clone());
         }
     }
-    let emit_vars = |lines: &mut Vec<String>, at: f64| -> Result<(), JsError> {
+    let emit_vars = |lines: &mut Vec<String>, at: f64, options: &mut UnparseOptions<'_>| {
         let group = vars_before.get(at as usize);
-        emit_vars_group(lines, group, at, plans_len, &options)
+        emit_vars_group(lines, group, at, plans_len, options)
     };
 
     // Emit the let declarations written before the first plan
-    emit_vars(&mut lines, 0.0)?;
+    emit_vars(&mut lines, 0.0, &mut options)?;
 
     // Track global step index across all plans
     let mut global_step_index = 0.0;
@@ -2296,16 +2322,25 @@ pub fn unparse(
     while plan_index < plan_count {
         let plan = get_v(&plans, &Value::Number(plan_index))?;
         if plan_index > 0.0 {
-            emit_vars(&mut lines, plan_index)?;
+            emit_vars(&mut lines, plan_index, &mut options)?;
+        }
+        if !matches!(plan, Value::Object(_) | Value::Array(_)) {
+            plan_index += 1.0;
+            continue;
         }
         let chain = get(&plan, "chain")?;
-        if !chain.is_truthy() {
+        if !matches!(chain, Value::Array(_)) {
             // Branch, Break, Continue and Return plans have no chain. The
             // parser and validator accept them; unparseControlFlow writes
             // them back as statements.
             let statement = unparse_control_flow(&plan, &search_namespaces, &options, registry)?;
             if statement.is_truthy() {
                 lines.push(to_string(&statement)?);
+                if is_type(&plan, "VarAssign")
+                    && let Value::String(name) = get_opt(&plan, "name")
+                {
+                    Rc::make_mut(&mut options.visible_lets).insert(name);
+                }
                 if plan_index < plan_count - 1.0 {
                     lines.push(String::new());
                 }
@@ -2326,6 +2361,9 @@ pub fn unparse(
         };
         let mut steps_by_temp: TempMap = Vec::new();
         for (index, step) in steps.iter().enumerate() {
+            if !matches!(step, Value::Object(_) | Value::Array(_)) {
+                continue;
+            }
             let temp = get(step, "temp")?;
             let override_ = or(
                 override_at(overrides, global_step_index + index as f64)?,
@@ -2412,6 +2450,10 @@ pub fn unparse(
         let mut in_subchain = false;
 
         for step in &steps {
+            if !matches!(step, Value::Object(_) | Value::Array(_)) {
+                global_step_index += 1.0;
+                continue;
+            }
             if set_has(&inline_temps, &get(step, "temp")?) {
                 global_step_index += 1.0;
                 continue;
@@ -2575,6 +2617,8 @@ pub fn unparse(
             }
 
             let mut kwargs = Object::new();
+            let raw_kwargs = get_opt(step, "rawKwargs");
+            let source_values = get_opt(step, "sourceArgValues");
             // Start with original args (already keyed by param names)
             if args.is_truthy() {
                 for (key, value) in entries(&args) {
@@ -2593,6 +2637,16 @@ pub fn unparse(
                         && !strict_equals(&kind, &"temp".into())
                     {
                         set_plain(&mut kwargs, &key, get_opt(&value, "name"));
+                    } else if !strict_equals(&kind, &"temp".into())
+                        && let source = raw_kwargs.get(&key)
+                        && is_type(source, "Ident")
+                        && let Some(name) = source.get("name").as_str()
+                        && options.visible_lets.contains(name)
+                        && matches!(&source_values, Value::Object(values) if values.get(&key).is_some_and(|original| same_arg_value(original, &value)))
+                    {
+                        let mut binding = Object::new();
+                        binding.insert("_varRef", Value::from(name));
+                        set_plain(&mut kwargs, &key, Value::Object(binding));
                     } else {
                         set_plain(&mut kwargs, &key, value);
                     }
@@ -2624,11 +2678,30 @@ pub fn unparse(
 
             // Apply overrides - with an effect definition, only keys defined in
             // its globals; internal _ prefixed args (e.g. _skip) always.
+            let plain_options = UnparseOptions::default();
             for (key, value) in entries(&step_overrides) {
+                // An unchanged copy must not erase an authored let reference.
+                if get_opt(&object_member(&kwargs, &key), "_varRef").is_truthy() {
+                    let override_text =
+                        format_value(&value, &Value::Null, &plain_options, &Value::Undefined)?;
+                    let step_arg = match get_v(&args, &Value::String(key.clone())) {
+                        Ok(v) => v,
+                        Err(_) => Value::Undefined,
+                    };
+                    let step_text =
+                        format_value(&step_arg, &Value::Null, &plain_options, &Value::Undefined)?;
+                    if strict_equals(&override_text, &step_text) {
+                        continue;
+                    }
+                }
                 if key.starts_with('_') {
                     set_plain(&mut kwargs, &key, value);
                 } else if effect_def.is_truthy() {
-                    if !member(&specs, &key).is_undefined() {
+                    // Only a parameter the effect definition defines
+                    // (`Object.hasOwn(globals, key)`), never an
+                    // `Object.prototype` member name.
+                    let defined = matches!(&specs, Value::Object(o) if o.contains_key(&key));
+                    if defined {
                         set_plain(&mut kwargs, &key, value);
                     }
                 } else {
@@ -2726,13 +2799,19 @@ pub fn unparse(
 
     // Emit the let declarations written after the last plan
     if plan_count > 0.0 {
-        emit_vars(&mut lines, plan_count)?;
+        emit_vars(&mut lines, plan_count, &mut options)?;
     }
 
     // Add render directive if present (surface name: o0-o7)
     let render = get(compiled, "render")?;
     if render.is_truthy() {
         lines.push(String::new());
+        let render_comments = get_opt(compiled, "renderComments");
+        if render_comments.is_truthy() {
+            for comment in iterate(&render_comments, "compiled.renderComments")? {
+                lines.push(join_elem(&comment)?);
+            }
+        }
         lines.push(format!("render({})", to_string(&render)?));
     }
 
@@ -2747,75 +2826,8 @@ pub fn unparse(
     Ok(lines.join("\n"))
 }
 
-/// JavaScript LineTerminator (what `.` does not match and where `^`/`$` anchor in
-/// multiline mode).
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// `originalDsl.match(/^search\s+(\S.*?)$/m)?.[1]`.
-fn match_search_directive(src: &str) -> Option<String> {
-    let chars: Vec<char> = src.chars().collect();
-    let pattern: Vec<char> = "search".chars().collect();
-    let mut starts = vec![0];
-    for (i, c) in chars.iter().enumerate() {
-        if is_line_terminator(*c) {
-            starts.push(i + 1);
-        }
-    }
-    for start in starts {
-        if chars.len() < start + pattern.len() || chars[start..start + pattern.len()] != pattern[..]
-        {
-            continue;
-        }
-        let mut i = start + pattern.len();
-        let ws_start = i;
-        while i < chars.len() && is_js_whitespace(chars[i]) {
-            i += 1;
-        }
-        // `\s+` needs one whitespace; `\S` then needs a following non-space.
-        if i == ws_start || i >= chars.len() {
-            continue;
-        }
-        let mut j = i + 1;
-        while j < chars.len() && !is_line_terminator(chars[j]) {
-            j += 1;
-        }
-        return Some(chars[i..j].iter().collect());
-    }
-    None
-}
-
-/// `s.split(/\s*,\s*/)`.
-fn split_comma_list(s: &str) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut piece_start = 0;
-    let mut p = 0;
-    while p < chars.len() {
-        // A match starting exactly at p: greedy whitespace, then a comma.
-        let mut q = p;
-        while q < chars.len() && is_js_whitespace(chars[q]) {
-            q += 1;
-        }
-        if q < chars.len() && chars[q] == ',' {
-            let mut end = q + 1;
-            while end < chars.len() && is_js_whitespace(chars[end]) {
-                end += 1;
-            }
-            out.push(chars[piece_start..p].iter().collect());
-            piece_start = end;
-            p = end;
-        } else {
-            p += 1;
-        }
-    }
-    out.push(chars[piece_start..].iter().collect());
-    out
-}
-
 /// `applyParameterUpdates(originalDsl, compileFn, parameterUpdates)`: compile
-/// the source, take its `search` namespaces from the source text, and regenerate
+/// the source, use the parser's search namespaces, and regenerate
 /// it with the overrides applied. A compile result without `plans` returns the
 /// source unchanged.
 pub fn apply_parameter_updates(
@@ -2825,20 +2837,9 @@ pub fn apply_parameter_updates(
     registry: &Registry,
 ) -> Result<String, JsError> {
     // Parse the original DSL
-    let mut compiled = compile_fn(original_dsl)?;
+    let compiled = compile_fn(original_dsl)?;
     if !compiled.is_truthy() || !get(&compiled, "plans")?.is_truthy() {
         return Ok(original_dsl.to_owned());
-    }
-
-    // Extract search namespaces from original source
-    if let Some(list) = match_search_directive(original_dsl)
-        && let Value::Object(o) = &mut compiled
-    {
-        let namespaces = split_comma_list(&list)
-            .into_iter()
-            .map(Value::from)
-            .collect();
-        set_plain(o, "searchNamespaces", Value::Array(namespaces));
     }
 
     // Generate new source with overrides
@@ -2853,6 +2854,23 @@ pub fn apply_parameter_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_keeps_outer_and_local_let_references() {
+        let source = "search synth\nlet tone = #ff0000\nif (true) {\nlet accent = #009900\nsolid(color: tone).write(o0)\nsolid(color: accent).write(o1)\n}\nrender(o0)";
+        let registry = Registry::with_catalog();
+        let compiled = crate::compile(source, &registry).unwrap();
+        let rewritten = unparse(
+            &compiled,
+            &Value::Undefined,
+            &UnparseOptions::default(),
+            &registry,
+        )
+        .unwrap();
+        assert!(rewritten.contains("solid(color: tone)"));
+        assert!(rewritten.contains("solid(color: accent)"));
+        assert!(crate::compile(&rewritten, &registry).is_ok());
+    }
     use crate::js;
 
     #[test]
@@ -2901,7 +2919,7 @@ mod tests {
                 Value::from_json("[2, -0.5, 0, 1]").unwrap(),
                 js!({"type": "vec4"})
             ),
-            Value::from("#1fe-7f00ff")
+            Value::from("vec4(2, -0.5, 0, 1)")
         );
         assert_eq!(
             f(
@@ -2945,7 +2963,7 @@ mod tests {
         );
         assert_eq!(
             f("#ff0000", js!({"type": "string"})),
-            Value::from("#ff0000")
+            Value::from("\"#ff0000\"")
         );
         assert_eq!(
             f("plain", js!({"type": "string"})),
@@ -2970,27 +2988,6 @@ mod tests {
             stringify_decoded(&Value::from(r"\ud800")).unwrap(),
             r#""\ud800""#
         );
-    }
-
-    #[test]
-    fn search_directive_extraction() {
-        assert_eq!(
-            match_search_directive("search synth, filter\nnoise()").as_deref(),
-            Some("synth, filter")
-        );
-        assert_eq!(
-            match_search_directive("// x\nsearch  a ,b , c // tail\n").as_deref(),
-            Some("a ,b , c // tail")
-        );
-        assert_eq!(
-            match_search_directive("search\n\nsynth\nx").as_deref(),
-            Some("synth")
-        );
-        assert_eq!(match_search_directive("search   \n"), None);
-        assert_eq!(match_search_directive("  search synth"), None);
-        assert_eq!(split_comma_list("a , , b"), vec!["a", "", "b"]);
-        assert_eq!(split_comma_list("synth, filter "), vec!["synth", "filter "]);
-        assert_eq!(split_comma_list("a,"), vec!["a", ""]);
     }
 
     #[test]

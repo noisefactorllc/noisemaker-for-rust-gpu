@@ -6,9 +6,6 @@ use indexmap::IndexMap;
 use std::collections::HashSet;
 
 use crate::error::JsError;
-use crate::expander::{js_values, member, starts_with};
-use crate::js::same_value_zero;
-use crate::unparser::jsv::to_string;
 use crate::value::{Object, Value};
 
 /// The pass interval during which a virtual texture is live:
@@ -19,133 +16,100 @@ pub struct Lifetime {
     pub end: usize,
 }
 
-fn build_input_aliases(passes: &[Value]) -> Result<IndexMap<String, String>, JsError> {
-    let mut written = HashSet::new();
-    for pass in passes {
-        let outputs = member(pass, "outputs")?;
-        if outputs.is_truthy() {
-            for texture in js_values(outputs) {
-                if let Value::String(id) = texture {
-                    written.insert(id);
-                }
-            }
-        }
-    }
+fn texture_ids(bindings: &Value) -> impl Iterator<Item = &str> {
+    bindings
+        .as_object()
+        .into_iter()
+        .flat_map(|bindings| bindings.iter())
+        .filter_map(|(_, value)| value.as_str().filter(|id| !id.is_empty()))
+}
+
+fn written_textures(pass: &Value) -> impl Iterator<Item = &str> {
+    texture_ids(pass.get("outputs")).chain(texture_ids(pass.get("storageTextures")))
+}
+
+fn build_input_aliases(passes: &[Value]) -> IndexMap<&str, &str> {
+    let written: HashSet<&str> = passes.iter().flat_map(written_textures).collect();
     let mut aliases = IndexMap::new();
     for (index, pass) in passes.iter().enumerate() {
-        let inputs = member(pass, "inputs")?;
-        let node = member(pass, "nodeId")?;
-        if !inputs.is_truthy() || !node.is_truthy() {
+        let Some(node) = pass.get("nodeId").as_str().filter(|id| !id.is_empty()) else {
             continue;
-        }
-        let node = to_string(node)?;
+        };
+        let state_id = pass.get("stateId");
+        let own_id = if state_id.is_nullish() {
+            Some(node)
+        } else {
+            state_id.as_str()
+        };
+        let Some(own_id) = own_id.filter(|id| !id.is_empty()) else {
+            continue;
+        };
         let own_output = format!("{node}_out");
-        for texture in js_values(inputs) {
-            let Value::String(id) = texture else { continue };
-            if written.contains(&id)
-                || aliases.contains_key(&id)
+        for id in texture_ids(pass.get("inputs")) {
+            if written.contains(id)
+                || aliases.contains_key(id)
                 || !["inputTex", "inputColor"]
                     .iter()
-                    .any(|name| id == format!("{node}_{name}"))
+                    .any(|name| id == format!("{own_id}_{name}"))
             {
                 continue;
             }
-            let mut upstream = None;
-            for previous in passes[..index].iter().rev() {
-                let outputs = member(previous, "outputs")?;
-                if !outputs.is_truthy() {
-                    continue;
-                }
-                for output in js_values(outputs) {
-                    let Value::String(output) = output else {
-                        continue;
-                    };
-                    if output == own_output {
-                        continue;
-                    }
-                    if output
-                        .strip_prefix("node_")
-                        .and_then(|s| s.strip_suffix("_out"))
-                        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                    {
-                        upstream = Some(output);
-                        break;
-                    }
-                }
-                if upstream.is_some() {
-                    break;
-                }
-            }
+            let upstream = passes[..index]
+                .iter()
+                .rev()
+                .flat_map(written_textures)
+                .find(|output| {
+                    *output != own_output
+                        && output
+                            .strip_prefix("node_")
+                            .and_then(|s| s.strip_suffix("_out"))
+                            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                });
             if let Some(upstream) = upstream {
                 aliases.insert(id, upstream);
             }
         }
     }
-    Ok(aliases)
+    aliases
 }
 
-fn resolve_input(aliases: &IndexMap<String, String>, input: Value) -> Value {
-    match input.as_str().and_then(|id| aliases.get(id)) {
-        Some(upstream) => upstream.clone().into(),
-        None => input,
-    }
-}
-
-/// `touch(texId, index)` of `analyzeLiveness`.
-fn touch(
-    lifetime: &mut IndexMap<String, Lifetime>,
-    tex_id: &Value,
-    index: usize,
-) -> Result<(), JsError> {
-    if !tex_id.is_truthy() {
-        return Ok(());
-    }
-    // Ignore globals for liveness analysis (they are infinite).
-    if starts_with(tex_id, "texId", "global_")? {
-        return Ok(());
-    }
-    let Value::String(id) = tex_id else {
-        unreachable!("starts_with accepts strings only")
-    };
-    match lifetime.get_mut(id) {
-        None => {
-            lifetime.insert(
-                id.clone(),
-                Lifetime {
-                    start: index,
-                    end: index,
-                },
-            );
-        }
-        Some(l) => {
-            l.start = l.start.min(index);
-            l.end = l.end.max(index);
-        }
-    }
-    Ok(())
+fn used_textures<'a>(
+    pass: &'a Value,
+    aliases: &'a IndexMap<&'a str, &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    texture_ids(pass.get("inputs"))
+        .map(|id| aliases.get(id).copied().unwrap_or(id))
+        .chain(written_textures(pass))
+        .filter(|id| !id.starts_with("global_"))
 }
 
 /// `analyzeLiveness(passes)`: `Map<virtualId, {start, end}>` in first-use order.
-/// Inputs are read and outputs written at the pass index; `global_` textures
-/// (and empty bindings) are not tracked.
+/// Tracks non-global inputs, render outputs and storage texture writes.
 pub fn analyze_liveness(passes: &[Value]) -> Result<IndexMap<String, Lifetime>, JsError> {
-    let mut lifetime = IndexMap::new();
-    let aliases = build_input_aliases(passes)?;
+    let aliases = build_input_aliases(passes);
+    Ok(lifetimes(passes, &aliases)
+        .into_iter()
+        .map(|(id, lifetime)| (id.to_owned(), lifetime))
+        .collect())
+}
+
+fn lifetimes<'a>(
+    passes: &'a [Value],
+    aliases: &'a IndexMap<&'a str, &'a str>,
+) -> IndexMap<&'a str, Lifetime> {
+    let mut lifetime: IndexMap<&str, Lifetime> = IndexMap::new();
     for (index, pass) in passes.iter().enumerate() {
-        let inputs = member(pass, "inputs")?;
-        if inputs.is_truthy() {
-            for tex in js_values(inputs) {
-                touch(&mut lifetime, &resolve_input(&aliases, tex), index)?;
-            }
-        }
-        let outputs = member(pass, "outputs")?;
-        if outputs.is_truthy() {
-            for tex in js_values(outputs) {
-                touch(&mut lifetime, &tex, index)?;
-            }
+        for id in used_textures(pass, aliases) {
+            lifetime
+                .entry(id)
+                .and_modify(|lifetime| lifetime.end = index)
+                .or_insert(Lifetime {
+                    start: index,
+                    end: index,
+                });
         }
     }
-    Ok(lifetime)
+    lifetime
 }
 
 /// A released physical slot: `{ id, availableAfter }`.
@@ -157,74 +121,43 @@ struct FreeSlot {
 /// `allocateResources(passes)`: `Map<virtualId, physicalId>` (as an ordered
 /// object, in allocation order). Each pass first allocates its outputs (reusing
 /// a slot released by a strictly earlier pass, else a new `phys_N`), then
-/// releases the inputs whose lifetime ends at this pass.
+/// releases the textures whose lifetime ends at this pass.
 pub fn allocate_resources(passes: &[Value]) -> Result<Object, JsError> {
-    let lifetime = analyze_liveness(passes)?;
-    let aliases = build_input_aliases(passes)?;
+    let aliases = build_input_aliases(passes);
+    let lifetime = lifetimes(passes, &aliases);
     let mut allocations = Object::new();
     let mut free_list: Vec<FreeSlot> = Vec::new();
     let mut physical_count = 0usize;
 
     for (i, pass) in passes.iter().enumerate() {
         // 1. Allocate outputs (definitions).
-        let outputs = member(pass, "outputs")?;
-        if outputs.is_truthy() {
-            for tex_id in js_values(outputs) {
-                if starts_with(&tex_id, "texId", "global_")? {
-                    continue; // Globals are pre-allocated.
-                }
-                let Value::String(tex_id) = tex_id else {
-                    unreachable!("starts_with accepts strings only")
-                };
-                if allocations.contains_key(&tex_id) {
-                    continue;
-                }
-                // A slot is free if it was released in a strictly previous pass.
-                match free_list.iter().position(|item| item.available_after < i) {
-                    Some(free_idx) => {
-                        let item = free_list.remove(free_idx);
-                        allocations.insert(tex_id, Value::String(item.id));
-                    }
-                    None => {
-                        let id = format!("phys_{physical_count}");
-                        physical_count += 1;
-                        allocations.insert(tex_id, Value::String(id));
-                    }
-                }
+        for tex_id in written_textures(pass) {
+            if tex_id.starts_with("global_") || allocations.contains_key(tex_id) {
+                continue;
             }
+            // A slot is free if it was released in a strictly previous pass.
+            let id = match free_list.iter().position(|item| item.available_after < i) {
+                Some(free_idx) => free_list.remove(free_idx).id,
+                None => {
+                    let id = format!("phys_{physical_count}");
+                    physical_count += 1;
+                    id
+                }
+            };
+            allocations.insert(tex_id, Value::String(id));
         }
 
-        // 2. Release inputs (last uses). A pass may read one texture under
-        // several names (lighting's inputTex and heightMap); release it once
-        // (`new Set(Object.values(pass.inputs))`), or its slot is handed to two
-        // textures that are live together.
-        let inputs = member(pass, "inputs")?;
-        if inputs.is_truthy() {
-            let mut unique: Vec<Value> = Vec::new();
-            for tex_id in js_values(inputs) {
-                let tex_id = resolve_input(&aliases, tex_id);
-                if !unique.iter().any(|seen| same_value_zero(seen, &tex_id)) {
-                    unique.push(tex_id);
-                }
-            }
-            for tex_id in unique {
-                if starts_with(&tex_id, "texId", "global_")? {
-                    continue;
-                }
-                let Value::String(tex_id) = tex_id else {
-                    unreachable!("starts_with accepts strings only")
-                };
-                if let Some(l) = lifetime.get(&tex_id)
-                    && l.end == i
-                    && let Some(Value::String(phys_id)) = allocations.get(&tex_id)
-                    && !phys_id.is_empty()
-                {
-                    // It becomes available after this pass is done.
-                    free_list.push(FreeSlot {
-                        id: phys_id.clone(),
-                        available_after: i,
-                    });
-                }
+        // 2. Release each texture once even when the pass uses it under several names.
+        let mut released = HashSet::new();
+        for tex_id in used_textures(pass, &aliases) {
+            if lifetime[tex_id].end == i
+                && let Some(Value::String(phys_id)) = allocations.get(tex_id)
+                && released.insert(tex_id)
+            {
+                free_list.push(FreeSlot {
+                    id: phys_id.clone(),
+                    available_after: i,
+                });
             }
         }
     }
@@ -312,22 +245,30 @@ mod tests {
     }
 
     #[test]
-    fn unbound_inputs_throw_like_the_reference() {
-        // An undefined input is skipped by the liveness analysis but read with
-        // `texId.startsWith` by the allocator.
+    fn non_texture_bindings_are_ignored() {
         let mut inputs = Object::new();
         inputs.insert("tex", Value::Undefined);
+        inputs.insert("size", Value::Number(3.0));
         let passes = vec![pass(Value::Object(inputs), js!({"color": "x"}))];
+        let live = analyze_liveness(&passes).unwrap();
+        assert_eq!(live.len(), 1);
         assert_eq!(
-            allocate_resources(&passes),
-            Err(JsError::type_error(
-                "Cannot read properties of undefined (reading 'startsWith')"
-            ))
+            allocate_resources(&passes).unwrap().get("x"),
+            Some(&Value::from("phys_0"))
         );
-        let passes = vec![pass(js!({"tex": 3}), js!({"color": "x"}))];
-        assert_eq!(
-            analyze_liveness(&passes),
-            Err(JsError::type_error("texId.startsWith is not a function"))
-        );
+    }
+
+    #[test]
+    fn write_only_storage_and_render_slots_are_reused_after_the_pass() {
+        let passes = vec![
+            js!({"outputs": {"color": "render"}, "storageTextures": {"data": "compute"}}),
+            js!({"outputs": {"a": "next_a", "b": "next_b"}}),
+        ];
+        let live = analyze_liveness(&passes).unwrap();
+        assert_eq!(live["compute"], Lifetime { start: 0, end: 0 });
+        let allocated = allocate_resources(&passes).unwrap();
+        assert_ne!(allocated.get("render"), allocated.get("compute"));
+        assert_eq!(allocated.get("next_a"), allocated.get("render"));
+        assert_eq!(allocated.get("next_b"), allocated.get("compute"));
     }
 }

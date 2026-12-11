@@ -800,6 +800,7 @@ pub fn get_wgsl_type_info(ty: &str) -> (u64, u64, &'static str, u32) {
         "vec2u" | "vec2<u32>" => (8, 8, "uint", 2),
         "vec3u" | "vec3<u32>" => (12, 16, "uint", 3),
         "vec4u" | "vec4<u32>" => (16, 16, "uint", 4),
+        "mat4x4f" | "mat4x4<f32>" => (64, 16, "float", 16),
         _ => (4, 4, "float", 1),
     }
 }
@@ -815,10 +816,11 @@ pub fn parse_wgsl_struct_byte_layout(source: &str) -> Option<ByteLayout> {
     let struct_name = group(&caps, 1).unwrap();
     let struct_body = group(&caps, 2).unwrap();
 
-    if JsRegex::new(r"\barray\s*<", "").test(struct_body) {
+    if JsRegex::new(r"\/\/\s*\(\s*\w+(?:\s*,\s*\w+)+\s*\)", "").test(struct_body) {
         return None;
     }
-    if JsRegex::new(r"\/\/\s*\(\s*\w+(?:\s*,\s*\w+)+\s*\)", "").test(struct_body) {
+    let clean_struct_body = strip_wgsl_comments(struct_body);
+    if JsRegex::new(r"\barray\s*<", "").test(&clean_struct_body) {
         return None;
     }
     let binding_re = JsRegex::new(
@@ -829,13 +831,13 @@ pub fn parse_wgsl_struct_byte_layout(source: &str) -> Option<ByteLayout> {
     let uniform_var_name = group(&binding, 1).unwrap();
 
     let field_re = JsRegex::new(
-        r"(\w+)\s*:\s*(f32|i32|u32|vec2f|vec3f|vec4f|vec2<f32>|vec3<f32>|vec4<f32>|vec2i|vec3i|vec4i|vec2<i32>|vec3<i32>|vec4<i32>|vec2u|vec3u|vec4u|vec2<u32>|vec3<u32>|vec4<u32>)",
+        r"(\w+)\s*:\s*(f32|i32|u32|vec2f|vec3f|vec4f|vec2<f32>|vec3<f32>|vec4<f32>|vec2i|vec3i|vec4i|vec2<i32>|vec3<i32>|vec4<i32>|vec2u|vec3u|vec4u|vec2<u32>|vec3<u32>|vec4<u32>|mat4x4f|mat4x4<f32>)",
         "gi",
     );
     let mut entries = Vec::new();
     let mut offset = 0u64;
     let mut max_align = 4u64;
-    for field in field_re.exec_all(struct_body) {
+    for field in field_re.exec_all(&clean_struct_body) {
         let field_name = group(&field, 1).unwrap();
         let field_type = group(&field, 2).unwrap().to_lowercase();
         let (size, align, base_type, components) = get_wgsl_type_info(&field_type);
@@ -1027,6 +1029,34 @@ mod tests {
     fn strips_nested_comments_keeping_lines() {
         let s = "a /* b /* c */ d */ e // f\ng";
         assert_eq!(strip_wgsl_comments(s), "a                   e     \ng");
+    }
+
+    #[test]
+    fn byte_layout_keeps_matrix_alignment_and_skips_commented_fields() {
+        let source = r#"
+            struct Uniforms {
+                /* ignored: vec4f, */ exposure: f32,
+                viewMatrix: mat4x4<f32>,
+                resolution: vec2f,
+            }
+            @group(0) @binding(0) var<uniform> u: Uniforms;
+            fn exposure() -> f32 { return u.exposure; }
+        "#;
+        let layout = parse_wgsl_struct_byte_layout(source).unwrap();
+        assert_eq!(layout.struct_size, Some(96.0));
+        assert_eq!(
+            layout
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.offset, entry.size))
+                .collect::<Vec<_>>(),
+            [
+                ("exposure", 0.0, 4.0),
+                ("viewMatrix", 16.0, 64.0),
+                ("resolution", 80.0, 8.0),
+            ]
+        );
+        assert_eq!(layout.entries[1].components, Value::Number(16.0));
     }
 
     #[test]

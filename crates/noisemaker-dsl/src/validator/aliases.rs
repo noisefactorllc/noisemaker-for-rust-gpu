@@ -30,53 +30,24 @@ pub(crate) fn resolve_param_aliases(
     op_name: &str,
     kwargs: &V,
 ) -> Result<Vec<String>, JsError> {
-    let Some(aliases) = registry.param_aliases.get(op_name) else {
+    let (Some(aliases), V::Obj(kwargs)) = (registry.param_aliases.get(op_name), kwargs) else {
         return Ok(Vec::new());
     };
     let mut warnings = Vec::new();
-    let mut changed = false;
-    let mut rewritten: Vec<(String, V)> = Vec::new();
-    for (key, value) in object_entries_shallow(kwargs) {
-        let mut mapped: Option<String> = None;
-        for (old_name, new_name) in aliases {
-            if key == *old_name {
-                mapped = Some(new_name.clone());
-                break;
-            }
+    let mut kwargs = kwargs.borrow_mut();
+    for (old_name, new_name) in aliases {
+        let Some(value) = kwargs.get(old_name).cloned() else {
+            continue;
+        };
+        if !kwargs.contains(new_name) {
+            kwargs.insert(new_name, value);
         }
-        match mapped {
-            Some(new_name) => {
-                warnings.push(format!(
-                    "param '{key}' is deprecated, use '{new_name}' instead. Aliases will be removed on {ALIAS_EOL_DATE}."
-                ));
-                if !rewritten.iter().any(|(k, _)| *k == new_name) {
-                    rewritten.push((new_name, value));
-                }
-                changed = true;
-            }
-            None => rewritten.push((key, value)),
-        }
-    }
-    if changed {
-        let fresh = V::new_object();
-        for (k, v) in rewritten {
-            fresh.set(&k, v)?;
-        }
-        if let V::Obj(o) = kwargs {
-            if let V::Obj(f) = &fresh {
-                *o.borrow_mut() = f.borrow().clone();
-            }
-        }
+        kwargs.remove(old_name);
+        warnings.push(format!(
+            "param '{old_name}' is deprecated, use '{new_name}' instead. Aliases will be removed on {ALIAS_EOL_DATE}."
+        ));
     }
     Ok(warnings)
-}
-
-/// The enumerable own entries of an object value (empty for other types).
-fn object_entries_shallow(value: &V) -> Vec<(String, V)> {
-    match value {
-        V::Obj(o) => o.borrow().entries(),
-        _ => Vec::new(),
-    }
 }
 
 /// `getParamAliases(opName)` as ordered `(oldName, newName)` pairs.

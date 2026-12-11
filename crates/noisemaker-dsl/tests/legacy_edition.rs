@@ -103,7 +103,7 @@ fn bundled_legacy_editions_load_authentic_1_0_351_and_1_5_3_definitions_and_wgsl
         &opts,
     )
     .expect("compile 2.x after 1.0");
-    assert!(graph_2x.get("shaders").is_undefined());
+    assert!(graph_2x.get("shaders").is_null());
     assert!(
         render3d_pass_inputs(&graph_2x)
             .get("analyticalGeo")

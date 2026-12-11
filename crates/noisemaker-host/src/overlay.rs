@@ -137,12 +137,60 @@ pub fn run_async_init<C: Canvas2d + ?Sized>(
     is_cancelled: &mut dyn FnMut() -> bool,
     on_update: &mut dyn FnMut(&str, &mut C),
 ) -> TraceOutcome {
+    let seed = params.seed();
+    let density = params.density(effect.default_density());
+    trace_overlay(
+        effect,
+        canvas,
+        seed,
+        density,
+        |seed, modulus| seed % modulus,
+        is_cancelled,
+        on_update,
+    )
+}
+
+/// Runs the corresponding portable overlay recipe with its finite numeric
+/// inputs and non-negative recipe remainders.
+pub fn run_portable_async_init<C: Canvas2d + ?Sized>(
+    effect: OverlayEffect,
+    canvas: &mut C,
+    params: &OverlayParams,
+    is_cancelled: &mut dyn FnMut() -> bool,
+    on_update: &mut dyn FnMut(&str, &mut C),
+) -> TraceOutcome {
+    let finite_number = |value: &JsValue| match value {
+        JsValue::Number(number) if number.is_finite() => Some(*number),
+        _ => None,
+    };
+    let seed = finite_number(&params.seed)
+        .filter(|seed| *seed != 0.0)
+        .unwrap_or(1.0);
+    let density = finite_number(&params.density).unwrap_or(effect.default_density());
+    trace_overlay(
+        effect,
+        canvas,
+        seed,
+        density,
+        |seed, modulus| ((seed % modulus) + modulus) % modulus,
+        is_cancelled,
+        on_update,
+    )
+}
+
+fn trace_overlay<C: Canvas2d + ?Sized>(
+    effect: OverlayEffect,
+    canvas: &mut C,
+    seed: f64,
+    density: f64,
+    remainder: impl Fn(f64, f64) -> f64,
+    is_cancelled: &mut dyn FnMut() -> bool,
+    on_update: &mut dyn FnMut(&str, &mut C),
+) -> TraceOutcome {
     let (width, height) = (canvas.width(), canvas.height());
     let w = width as f64;
     canvas.clear_rect(0.0, 0.0, w, height as f64);
     on_update(OVERLAY_TEXTURE, canvas);
-    let seed = params.seed();
-    let density = params.density(effect.default_density());
     let mut progress = |c: &mut C| on_update(OVERLAY_TEXTURE, c);
 
     match effect {
@@ -168,7 +216,7 @@ pub fn run_async_init<C: Canvas2d + ?Sized>(
                         height,
                         seed: layer_seed,
                         density: base_density,
-                        kink: 5.0 + layer_seed % 5.0,
+                        kink: 5.0 + remainder(layer_seed, 5.0),
                         stride: 0.75,
                         stride_deviation: 0.125,
                         duration: 1.0,
@@ -208,16 +256,16 @@ pub fn run_async_init<C: Canvas2d + ?Sized>(
                         height,
                         seed: layer_seed,
                         density: 0.1 + density * 0.4,
-                        kink: 0.125 + (layer_seed % 50.0) / 400.0,
+                        kink: 0.125 + remainder(layer_seed, 50.0) / 400.0,
                         stride: 0.75,
                         stride_deviation: 0.5,
-                        duration: 2.0 + layer_seed % 3.0,
+                        duration: 2.0 + remainder(layer_seed, 3.0),
                         behavior: if is_obedient {
                             WormBehavior::Obedient
                         } else {
                             WormBehavior::Unruly
                         },
-                        flow_freq: 2.0 + layer_seed % 3.0,
+                        flow_freq: 2.0 + remainder(layer_seed, 3.0),
                         line_width: js::math_max(0.5, w / 1024.0),
                         color_fn: &mut color_fn,
                     },
@@ -247,10 +295,10 @@ pub fn run_async_init<C: Canvas2d + ?Sized>(
                     height,
                     seed: layer_seed,
                     density: 0.001 + density * 0.004,
-                    kink: 5.0 + layer_seed % 45.0,
+                    kink: 5.0 + remainder(layer_seed, 45.0),
                     stride: 0.5,
                     stride_deviation: 0.25,
-                    duration: 8.0 + layer_seed % 8.0,
+                    duration: 8.0 + remainder(layer_seed, 8.0),
                     behavior: WormBehavior::Unruly,
                     flow_freq: 4.0,
                     line_width: js::math_max(1.0, w / 400.0),

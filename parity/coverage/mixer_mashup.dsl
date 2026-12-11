@@ -26,11 +26,11 @@ gradient(
   .write(o3)
 
 mashup(
-  source: read(o3),
+  baseTex: read(o3),
   layers: 3,
   smoothness: 0.22,
-  layer0_tex: read(o0),
-  layer1_tex: read(o1),
-  layer2_tex: read(o2)
+  layer0Tex: read(o0),
+  layer1Tex: read(o1),
+  layer2Tex: read(o2)
 )
   .write(o4)

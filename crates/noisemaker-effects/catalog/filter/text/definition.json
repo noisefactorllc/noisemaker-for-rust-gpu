@@ -1,7 +1,6 @@
 {
   "state": {},
   "uniforms": {},
-  "id": "text",
   "name": "Text",
   "namespace": "filter",
   "func": "text",
@@ -74,7 +73,7 @@
       }
     },
     "rotation": {
-      "type": "float",
+      "type": "int",
       "default": 0,
       "min": -180,
       "max": 180,
@@ -162,5 +161,7 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

@@ -942,7 +942,6 @@ where
     lerp_range(finite_or(min, 0.0), finite_or(max, 1.0), value)
 }
 
-/// `evaluateMidi(config, midiState, currentTime, min, max, sensitivity)`.
 /// `triggerDecay(currentTime, noteTime, sensitivity)`.
 fn trigger_decay(current_time: f64, note_time: f64, sensitivity: f64) -> f64 {
     let elapsed = if current_time.is_finite() && note_time.is_finite() {
@@ -963,6 +962,7 @@ fn trigger_decay(current_time: f64, note_time: f64, sensitivity: f64) -> f64 {
     }
 }
 
+/// `evaluateMidi(config, midiState, currentTime, min, max, sensitivity)`.
 pub fn evaluate_midi<M>(
     config: &JsValue,
     midi_state: Option<&M>,

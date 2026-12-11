@@ -4,5 +4,5 @@ polygon(smooth: 0, bgAlpha: 0)
   .write(o0)
 
  noise(scaleX: 100, scaleY: 100)
-  .alphaMask(tex: read(o0), maskMode: true)
+  .alphaMask(blendTex: read(o0), maskMode: true)
   .write(o1)

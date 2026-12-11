@@ -13,9 +13,11 @@
       "type": "surface",
       "default": "none",
       "colorModeUniform": "diffuseActive",
+      "unset": "own",
       "ui": {
         "label": "diffuse map",
-        "category": "boids"
+        "category": "input",
+        "control": "surface"
       }
     },
     "separation": {
@@ -58,7 +60,7 @@
       }
     },
     "perceptionRadius": {
-      "type": "float",
+      "type": "int",
       "default": 50,
       "uniform": "perceptionRadius",
       "min": 10,
@@ -71,7 +73,7 @@
       }
     },
     "separationRadius": {
-      "type": "float",
+      "type": "int",
       "default": 25,
       "uniform": "separationRadius",
       "min": 5,
@@ -124,7 +126,7 @@
       }
     },
     "wallMargin": {
-      "type": "float",
+      "type": "int",
       "default": 50,
       "uniform": "wallMargin",
       "min": 10,
@@ -147,6 +149,14 @@
         "label": "noise",
         "control": "slider",
         "category": "motion"
+      }
+    },
+    "stateSize": {
+      "type": "int",
+      "default": 256,
+      "uniform": "stateSize",
+      "ui": {
+        "control": false
       }
     }
   },
@@ -198,15 +208,29 @@
     "global_flock_base_color": {
       "width": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "height": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "format": "rgba8"
     }
-  }
+  },
+  "outputXyz": "global_xyz",
+  "outputVel": "global_vel",
+  "outputRgba": "global_rgba",
+  "cooperatingGroups": [
+    {
+      "group": "particles",
+      "role": "reader-writer",
+      "resources": {
+        "global_xyz": "read-write",
+        "global_vel": "read-write",
+        "global_rgba": "read-write"
+      }
+    }
+  ],
+  "tiling": "none",
+  "tilingReason": "reads and writes shared particle state buffers"
 }

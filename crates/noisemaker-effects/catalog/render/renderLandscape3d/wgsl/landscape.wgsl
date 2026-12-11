@@ -13,14 +13,14 @@ struct Uniforms {
     bgColor: vec3f,
     specularIntensity: f32,
     bgAlpha: f32,
-    rotateX: f32,
-    rotateY: f32,
-    rotateZ: f32,
-    viewScale: f32,
-    posX: f32,
-    posY: f32,
-    posZ: f32,
-    fieldOfView: f32,
+    // The content's rotation in radians. The host converts the parameter's degrees.
+    rotation: vec3f,
+    translation: vec3f,
+    // The program camera's view globals (VIEW_GLOBALS).
+    viewPosition: vec3f,
+    viewTanHalfFov: f32,
+    viewOrthoHeight: f32,
+    viewMatrix: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var volumeCache: texture_2d<f32>;
@@ -56,7 +56,7 @@ fn sampleAtlasTexel(atlas: texture_2d<f32>, p: vec3i, material: bool) -> vec4f {
 
 // Preserve constant fields exactly so flat surfaces have zero tangential gradient.
 fn interpolateAtlas(a: vec4f, b: vec4f, weight: f32) -> vec4f {
-    return a + (b - a) * weight;
+    return pin4(a + pin4(pin4(b - a) * weight));
 }
 
 struct AtlasCoords {
@@ -102,22 +102,22 @@ struct IsoHit {
 }
 
 fn traceIsosurface(origin: vec3f, direction: vec3f, start: f32, leave: f32) -> IsoHit {
-    var position = origin + direction * start;
+    var position = pin3(origin + pin3(direction * start));
     var coords = atlasCoords(position);
     if (isSolid(coords)) { return IsoHit(start, position, coords); }
     // Half-voxel steps cover the entire box, including long diagonal rays.
-    let stepSize = 0.5 / length(direction);
+    let stepSize = divRound(0.5, length(direction));
     var previous = start;
     for (var step = 0; step < u.volumeSize * 4; step++) {
-        let distance = min(previous + stepSize, leave);
-        position = origin + direction * distance;
+        let distance = min(pin(previous + stepSize), leave);
+        position = pin3(origin + pin3(direction * distance));
         coords = atlasCoords(position);
         if (isSolid(coords)) {
             var lo = previous;
             var hi = distance;
             for (var refine = 0; refine < 8; refine++) {
-                let mid = (lo + hi) * 0.5;
-                let candidate = origin + direction * mid;
+                let mid = pin(pin(lo + hi) * 0.5);
+                let candidate = pin3(origin + pin3(direction * mid));
                 let candidateCoords = atlasCoords(candidate);
                 if (isSolid(candidateCoords)) {
                     hi = mid;
@@ -144,23 +144,6 @@ fn isosurfaceNormal(p: vec3f, fallback: vec3f) -> vec3f {
     return fallback;
 }
 
-// Inverse of the billboard renderer's X -> Y -> Z rotation.
-fn inverseRotation(input: vec3f) -> vec3f {
-    let c = cos(vec3f(u.rotateX, u.rotateY, u.rotateZ));
-    let s = sin(vec3f(u.rotateX, u.rotateY, u.rotateZ));
-    var p = vec3f(input.x * c.z + input.y * s.z, -input.x * s.z + input.y * c.z, input.z);
-    p = vec3f(p.x * c.y - p.z * s.y, p.y, p.x * s.y + p.z * c.y);
-    return vec3f(p.x, p.y * c.x + p.z * s.x, -p.y * s.x + p.z * c.x);
-}
-
-fn forwardRotation(input: vec3f) -> vec3f {
-    let c = cos(vec3f(u.rotateX, u.rotateY, u.rotateZ));
-    let s = sin(vec3f(u.rotateX, u.rotateY, u.rotateZ));
-    var p = vec3f(input.x, input.y * c.x - input.z * s.x, input.y * s.x + input.z * c.x);
-    p = vec3f(p.x * c.y + p.z * s.y, p.y, -p.x * s.y + p.z * c.y);
-    return vec3f(p.x * c.z - p.y * s.z, p.x * s.z + p.y * c.z, p.z);
-}
-
 // A voxel that stops the voxel ray. Cells outside the volume are empty.
 fn voxelOccupied(cell: vec3i) -> bool {
     if (any(cell < vec3i(0)) || any(cell >= vec3i(u.volumeSize))) { return false; }
@@ -183,48 +166,159 @@ fn exposedFace(cell: vec3i, crossed: vec3<bool>, toward: vec3i, normal: vec3f) -
     return normal;
 }
 
-fn renderPerspective(uv: vec2f) -> FragmentOutput {
+// Prevent FMA contraction and algebraic reassociation across backends.
+fn pin(x: f32) -> f32 {
+    let bound = 1e30 * u.resolution.x;
+    return min(max(x, -bound), bound);
+}
+
+fn pin3(v: vec3f) -> vec3f {
+    let bound = vec3f(1e30 * u.resolution.x);
+    return min(max(v, -bound), bound);
+}
+
+fn pin4(v: vec4f) -> vec4f {
+    let bound = vec4f(1e30 * u.resolution.x);
+    return min(max(v, -bound), bound);
+}
+
+// Error of the product a * b against its rounded value p (Dekker).
+fn productError(a: f32, b: f32, p: f32) -> f32 {
+    let sa = pin(4097.0 * a);
+    let ah = pin(sa - pin(sa - a));
+    let al = a - ah;
+    let sb = pin(4097.0 * b);
+    let bh = pin(sb - pin(sb - b));
+    let bl = b - bh;
+    return pin(pin(pin(pin(ah * bh) - p) + pin(ah * bl)) + pin(al * bh)) + pin(al * bl);
+}
+
+// Correctly rounded binary32 division, matching across GLSL and WGSL backends.
+fn divRound(a: f32, b: f32) -> f32 {
+    let q = pin(a / b);
+    let p = pin(q * b);
+    let r = pin(pin(a - p) - productError(q, b, p));
+    return pin(q + pin(r / b));
+}
+
+// The sine and cosine of an angle in degrees, from additions and
+// multiplications alone, each pinned: the same binary32 bits on every backend,
+// where the built-in sin() and cos() can differ by an ulp between shader
+// compilers and move an edge-grazing ray across a tie. The angle is reduced by
+// whole quarter turns, and Cephes' sinf and cosf polynomials take the rest,
+// within [-45, 45] degrees. Returns (sin, cos).
+fn sinCosDegrees(degrees: f32) -> vec2f {
+    let q = floor(pin(degrees * 0.011111111111111112) + 0.5);
+    let x = pin(pin(degrees - pin(q * 90.0)) * 0.017453292519943295);
+    let z = pin(x * x);
+    var p = pin(pin(-1.9515295891e-4 * z) + 8.3321608736e-3);
+    p = pin(pin(p * z) - 1.6666654611e-1);
+    let s = pin(pin(p * pin(z * x)) + x);
+    p = pin(pin(2.443315711809948e-5 * z) - 1.388731625493765e-3);
+    p = pin(pin(p * z) + 4.166664568298827e-2);
+    let c = pin(pin(pin(p * pin(z * z)) - pin(0.5 * z)) + 1.0);
+    let quarter = i32(q) - 4 * i32(floor(q * 0.25));
+    if (quarter == 1) { return vec2f(c, -s); }
+    if (quarter == 2) { return vec2f(-s, -c); }
+    if (quarter == 3) { return vec2f(-c, s); }
+    return vec2f(s, c);
+}
+
+// The content's rotation about X, then Y, then Z (R = Rz * Ry * Rx). One pinned
+// multiply turns each radian component back into degrees for sinCosDegrees.
+fn forwardRotation(input: vec3f) -> vec3f {
+    let ax = sinCosDegrees(pin(u.rotation.x * 57.29577951308232));
+    let ay = sinCosDegrees(pin(u.rotation.y * 57.29577951308232));
+    let az = sinCosDegrees(pin(u.rotation.z * 57.29577951308232));
+    let s = vec3f(ax.x, ay.x, az.x);
+    let c = vec3f(ax.y, ay.y, az.y);
+    var p = pin3(vec3f(input.x, pin(input.y * c.x) - pin(input.z * s.x), pin(input.y * s.x) + pin(input.z * c.x)));
+    p = pin3(vec3f(pin(p.x * c.y) + pin(p.z * s.y), p.y, pin(p.z * c.y) - pin(p.x * s.y)));
+    return pin3(vec3f(pin(p.x * c.z) - pin(p.y * s.z), pin(p.x * s.z) + pin(p.y * c.z), p.z));
+}
+
+fn inverseRotation(input: vec3f) -> vec3f {
+    let ax = sinCosDegrees(pin(u.rotation.x * 57.29577951308232));
+    let ay = sinCosDegrees(pin(u.rotation.y * 57.29577951308232));
+    let az = sinCosDegrees(pin(u.rotation.z * 57.29577951308232));
+    let s = vec3f(ax.x, ay.x, az.x);
+    let c = vec3f(ax.y, ay.y, az.y);
+    var p = pin3(vec3f(pin(input.x * c.z) + pin(input.y * s.z), pin(input.y * c.z) - pin(input.x * s.z), input.z));
+    p = pin3(vec3f(pin(p.x * c.y) - pin(p.z * s.y), p.y, pin(p.x * s.y) + pin(p.z * c.y)));
+    return pin3(vec3f(p.x, pin(p.y * c.x) + pin(p.z * s.x), pin(p.z * c.x) - pin(p.y * s.x)));
+}
+
+// A view-space vector in world space: the transpose of the view matrix's rotation.
+fn viewToWorld(v: vec3f) -> vec3f {
+    let m = u.viewMatrix;
+    return pin3(vec3f(
+        pin(pin(m[0][0] * v.x) + pin(m[0][1] * v.y)) + pin(m[0][2] * v.z),
+        pin(pin(m[1][0] * v.x) + pin(m[1][1] * v.y)) + pin(m[1][2] * v.z),
+        pin(pin(m[2][0] * v.x) + pin(m[2][1] * v.y)) + pin(m[2][2] * v.z)));
+}
+
+// Rays start at a view depth of 0.0025 world units and have no far plane. The
+// ray parameter counts the content's units, 40 to the world unit, so the start
+// is 0.1, as in 1.x.
+const RAY_START: f32 = 0.1;
+
+// The landscape on the program camera (the view globals). The content's
+// [-40, 40] units are the world cube [-1, 1]^3, with atlas x as X, the row
+// within a slice as Y and the slice index as Z. The content is rotated about
+// its centre, then translated. The ray parameter is the view depth in the
+// content's units, forty times the depth in world units, in both projections.
+fn renderView(uv: vec2f) -> FragmentOutput {
     var out: FragmentOutput;
     out.fragColor = vec4f(u.bgColor * u.bgAlpha, u.bgAlpha);
     out.geoOut = vec4f(0.5, 0.5, 1.0, 1.0);
     let size = f32(u.volumeSize);
-    let focalLength = 1.0 / tan(clamp(u.fieldOfView, 10.0, 150.0) * 0.00872664626);
-    // The volume spans [-40,40]. Position follows rotation; camera Z is 80.
-    let origin = (inverseRotation(vec3f(-u.posX, -u.posY, 80.0 - u.posZ)) / 80.0 + 0.5) * size;
-    let framedUv = (uv + vec2f(u.panX, u.panY)) / max(u.zoom, 0.001);
-    let cameraRay = vec3f(framedUv * 2.0 / (focalLength * max(u.viewScale, 0.001)), -1.0);
-    let direction = inverseRotation(cameraRay) * (size / 80.0);
+    let scale = max(u.zoom, 0.0001);
+    let framed = vec2f(divRound(pin(uv.x + u.panX), scale), divRound(pin(uv.y + u.panY), scale));
+    var viewRay = vec3f(0.0, 0.0, -1.0);
+    var worldOrigin = pin3(u.viewPosition + viewToWorld(vec3f(pin(framed.x * u.viewOrthoHeight), pin(framed.y * u.viewOrthoHeight), 0.0)));
+    // VIEW_MODE is a module constant; the compiler removes the inactive path.
+    if (VIEW_MODE == 2) {
+        viewRay = vec3f(pin(framed.x * pin(2.0 * u.viewTanHalfFov)), pin(framed.y * pin(2.0 * u.viewTanHalfFov)), -1.0);
+        worldOrigin = u.viewPosition;
+    }
+    let worldRay = viewToWorld(viewRay);
+    let origin = pin3(pin3(pin3(inverseRotation(pin3(worldOrigin - u.translation)) * 0.5) + 0.5) * size);
+    let objectRay = inverseRotation(worldRay);
+    let direction = pin3(objectRay * (size / 80.0));
+    // The same direction in cells per world unit of view depth. A component
+    // under 1e-8 of those is parallel to its axis.
+    let worldDirection = pin3(objectRay * (0.5 * size));
     var nearT = vec3f(-1e30);
     var farT = vec3f(1e30);
     var delta = vec3f(1e30);
     var stepDir = vec3i(0);
     for (var axis = 0; axis < 3; axis++) {
-        if (abs(direction[axis]) < 1e-8) {
+        if (abs(worldDirection[axis]) < 1e-8) {
             if (origin[axis] < 0.0 || origin[axis] >= size) { return out; }
         } else {
-            let a = -origin[axis] / direction[axis];
-            let b = (size - origin[axis]) / direction[axis];
+            let a = divRound(-origin[axis], direction[axis]);
+            let b = divRound(pin(size - origin[axis]), direction[axis]);
             nearT[axis] = min(a, b);
             farT[axis] = max(a, b);
-            delta[axis] = 1.0 / abs(direction[axis]);
+            delta[axis] = divRound(1.0, abs(direction[axis]));
             stepDir[axis] = select(-1, 1, direction[axis] > 0.0);
         }
     }
     let enter = max(max(nearT.x, nearT.y), nearT.z);
     let leave = min(min(farT.x, farT.y), farT.z);
-    var distance = max(enter, 0.1);
+    var distance = max(enter, RAY_START);
     if (distance >= leave) { return out; }
-    var cell = clamp(vec3i(floor(origin + direction * distance + vec3f(stepDir) * 0.0001)), vec3i(0), vec3i(u.volumeSize - 1));
+    var cell = clamp(vec3i(floor(pin3(pin3(origin + pin3(direction * distance)) + vec3f(stepDir) * 0.0001))), vec3i(0), vec3i(u.volumeSize - 1));
     var nextT = vec3f(1e30);
     for (var axis = 0; axis < 3; axis++) {
         if (stepDir[axis] != 0) {
             let boundary = f32(cell[axis]) + select(0.0, 1.0, stepDir[axis] > 0);
-            nextT[axis] = (boundary - origin[axis]) / direction[axis];
+            nextT[axis] = divRound(pin(boundary - origin[axis]), direction[axis]);
         }
     }
-    let viewDirection = normalize(-cameraRay);
+    let viewDirection = normalize(-worldRay);
     var normal = normalize(-direction);
-    if (enter >= 0.1) {
+    if (enter >= RAY_START) {
         normal = vec3f(0.0);
         if (nearT.y >= nearT.x && nearT.y >= nearT.z) { normal.y = -f32(stepDir.y); }
         else if (nearT.x >= nearT.z) { normal.x = -f32(stepDir.x); }
@@ -253,72 +347,24 @@ fn renderPerspective(uv: vec2f) -> FragmentOutput {
             return out;
         }
         distance = min(min(nextT.x, nextT.y), nextT.z);
+        // Advance every tied axis so edge-only contacts cannot create stray voxels.
         crossed = nextT <= vec3f(distance);
         normal = vec3f(0.0);
         if (crossed.y) { normal.y = -f32(stepDir.y); }
         else if (crossed.x) { normal.x = -f32(stepDir.x); }
         else { normal.z = -f32(stepDir.z); }
         cell += select(vec3i(0), vec3i(1), crossed) * stepDir;
-        nextT += select(vec3f(0.0), vec3f(1.0), crossed) * delta;
+        nextT = pin3(nextT + select(vec3f(0.0), vec3f(1.0), crossed) * delta);
     }
     return out;
 }
 
 @fragment
 fn main(@builtin(position) position: vec4f) -> FragmentOutput {
-    var out: FragmentOutput;
-    out.fragColor = vec4f(u.bgColor * u.bgAlpha, u.bgAlpha);
-    out.geoOut = vec4f(0.5, 0.5, 1.0, 1.0);
     let fullRes = select(u.resolution, u.fullResolution, u.fullResolution.x > 0.0);
-    let uv = (position.xy + u.tileOffset - fullRes * 0.5) / fullRes.y;
-    // VIEW_MODE is a module constant; the compiler removes the inactive path.
-    if (VIEW_MODE == 2) { return renderPerspective(uv); }
-    let size = f32(u.volumeSize);
-    let aspect = fullRes.x / fullRes.y;
-    let span = max(1.6329931619, 1.4142135624 / aspect) * size * 1.08 / max(u.zoom, 0.001);
-    let right = vec3f(0.7071067812, 0.0, -0.7071067812);
-    let up = vec3f(-0.4082482905, 0.8164965809, -0.4082482905);
-    let origin = vec3f(size * 2.5) + right * (uv.x + u.panX) * span + up * (uv.y + u.panY) * span;
-
-    let nearT = origin - size;
-    let enter = max(max(nearT.x, nearT.y), nearT.z);
-    let leave = min(min(origin.x, origin.y), origin.z);
-    if (enter >= leave) { return out; }
-    var distance = max(enter, 0.0);
-    var cell = clamp(vec3i(floor(origin - (distance + 0.0001))), vec3i(0), vec3i(u.volumeSize - 1));
-    var nextT = origin - vec3f(cell);
-    var normal = vec3f(0.0, 0.0, 1.0);
-    if (nearT.y >= nearT.x && nearT.y >= nearT.z) { normal = vec3f(0.0, 1.0, 0.0); }
-    else if (nearT.x >= nearT.z) { normal = vec3f(1.0, 0.0, 0.0); }
-
-    if (FILTERING == 0) {
-        let hit = traceIsosurface(origin, vec3f(-1.0), distance, leave);
-        if (hit.distance < 0.0) { return out; }
-        let p = hit.position;
-        if (hit.distance > distance) { normal = isosurfaceNormal(p, normal); }
-        out.fragColor = vec4f(lighting(sampleAtlasCoords(volumeCache, hit.coords, true).rgb, normal, vec3f(0.5773502692)), 1.0);
-        out.geoOut = vec4f(normal * 0.5 + 0.5, clamp(hit.distance / (size * 4.0), 0.0, 1.0));
-        return out;
-    }
-    var crossed = vec3<bool>(false);
-    for (var step = 0; step < u.volumeSize * 3; step++) {
-        if (any(cell < vec3i(0)) || distance >= leave) { break; }
-        let atlas = vec2i(cell.x, cell.y + cell.z * u.volumeSize);
-        let density = textureLoad(analyticalGeo, atlas, 0).a;
-        if (density > 0.0 && density >= u.threshold) {
-            normal = exposedFace(cell, crossed, vec3i(-1), normal);
-            let color = textureLoad(volumeCache, atlas, 0).rgb;
-            out.fragColor = vec4f(lighting(color, normal, vec3f(0.5773502692)), 1.0);
-            out.geoOut = vec4f(normal * 0.5 + 0.5, clamp(distance / (size * 4.0), 0.0, 1.0));
-            return out;
-        }
-        distance = min(min(nextT.x, nextT.y), nextT.z);
-        crossed = nextT <= vec3f(distance);
-        if (crossed.y) { normal = vec3f(0.0, 1.0, 0.0); }
-        else if (crossed.x) { normal = vec3f(1.0, 0.0, 0.0); }
-        else { normal = vec3f(0.0, 0.0, 1.0); }
-        cell -= select(vec3i(0), vec3i(1), crossed);
-        nextT += select(vec3f(0.0), vec3f(1.0), crossed);
-    }
-    return out;
+    // The fragment over the full output height, from the full image's centre,
+    // with the tile offset: aspect-correct, and correct in a tiled export.
+    let uv = vec2f(divRound(pin(pin(position.x + u.tileOffset.x) - pin(fullRes.x * 0.5)), fullRes.y),
+                   divRound(pin(pin(position.y + u.tileOffset.y) - pin(fullRes.y * 0.5)), fullRes.y));
+    return renderView(uv);
 }

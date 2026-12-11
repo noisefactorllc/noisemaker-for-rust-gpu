@@ -4,5 +4,5 @@ noise(ridges: true, colorMode: mono)
 .write(o0)
 
 noise(ridges: true)
-.shapeMask(tex: read(o0), shape: hexagon)
+.shapeMask(blendTex: read(o0), shape: hexagon)
 .write(o1)

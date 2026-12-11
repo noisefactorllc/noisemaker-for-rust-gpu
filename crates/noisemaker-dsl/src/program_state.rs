@@ -65,9 +65,11 @@ pub use js_map::JsMap;
 pub use mock::{MockConvert, MockHost, MockMethods, MockPipeline};
 
 use crate::JsError;
+use crate::discrete_int::{coerce_discrete_int, is_runtime_integer_function};
 use crate::js::{math_max, math_min, number_to_string};
 use crate::palette::expand_palette_value;
 use crate::registry::{EffectEntry, Registry, is_starter_effect};
+use crate::shaders_pragma::is_legacy_1x_edition;
 use crate::unparser::jsv::{
     cannot_read, entries, entries_strict, get, has_property, iterate, json_stringify, member,
     not_a_function, object_member, set_plain, spread_into, strict_equals, to_number,
@@ -78,8 +80,8 @@ use crate::value::{Object, Value};
 
 use dsl_utils::is_automation_config;
 use host::{
-    assign_member, hex_to_rgb, in_object, key_of, parse_digits, parse_float_value, parse_int_value,
-    pass_node_digits, step_key_digits,
+    assign_member, discrete_int_bounds, discrete_int_input, in_object, key_of, parse_digits,
+    parse_float_safely, parse_hex_rgb, pass_node_digits, step_key_digits,
 };
 
 /// The state of one step (`StepState` of the reference).
@@ -227,7 +229,10 @@ fn is_var_ref_binding(value: &Value) -> bool {
 /// The automation check of `_applyToPipeline`: a variable binding or an
 /// oscillator/MIDI/audio config.
 fn is_automation_controlled(value: &Value) -> bool {
-    is_var_ref_binding(value) || is_automation_config(value)
+    match value {
+        Value::Array(items) => items.iter().any(is_automation_controlled),
+        _ => is_var_ref_binding(value) || is_automation_config(value),
+    }
 }
 
 /// `_cloneValue(value)`: arrays and objects copied one level deep (an object
@@ -250,100 +255,88 @@ fn spread_object(obj: &Object) -> Object {
     copy
 }
 
-/// `x === undefined ? undefined : ...`: `spec.min`/`spec.max` clamping of
-/// `_validateValue` (`Math.max(spec.min, value)` then `Math.min(spec.max, value)`).
-fn clamp(spec: &Value, value: Value) -> Result<Value, JsError> {
-    let mut value = value;
-    let min = member(spec, "min");
-    if !min.is_undefined() {
-        let a = to_number(&min)?;
-        let b = to_number(&value)?;
-        value = Value::Number(math_max(a, b));
-    }
-    let max = member(spec, "max");
-    if !max.is_undefined() {
-        let a = to_number(&max)?;
-        let b = to_number(&value)?;
-        value = Value::Number(math_min(a, b));
-    }
-    Ok(value)
+fn finite_number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|number| number.is_finite())
 }
 
-/// `spec.default || fallback`.
-fn default_or(spec: &Value, fallback: Vec<f64>) -> Value {
-    let d = member(spec, "default");
-    if d.is_truthy() {
-        d
-    } else {
-        Value::Array(fallback.into_iter().map(Value::Number).collect())
+fn safe_number(value: &Value) -> f64 {
+    if value.is_nullish() {
+        return f64::NAN;
     }
+    to_number(value).unwrap_or(f64::NAN)
 }
 
-/// `value.slice(0, n).map(v => parseFloat(v) || 0)`.
-fn parse_components(items: &[Value], n: usize) -> Result<Value, JsError> {
-    let mut out = Vec::with_capacity(n.min(items.len()));
-    for v in items.iter().take(n) {
-        let f = parse_float_value(v)?;
-        out.push(Value::Number(if f.is_nan() || f == 0.0 { 0.0 } else { f }));
+fn normalize_vector(value: &Value, len: usize, default: &Value) -> Value {
+    let items = value.as_array();
+    let defaults = default.as_array();
+    let mut components = Vec::with_capacity(len);
+    for index in 0..len {
+        let parsed = items
+            .and_then(|items| items.get(index))
+            .map_or(f64::NAN, parse_float_safely);
+        let component = if parsed.is_finite() {
+            parsed
+        } else {
+            defaults
+                .and_then(|defaults| defaults.get(index))
+                .map(safe_number)
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0)
+        };
+        components.push(Value::Number(component));
     }
-    Ok(Value::Array(out))
+    Value::Array(components)
 }
 
 /// `_validateValue(value, spec)`: coerce a value to its parameter type.
-fn validate_value(value: Value, spec: &Value) -> Result<Value, JsError> {
+fn validate_value(value: Value, spec: &Value) -> Value {
     if !spec.is_truthy() {
-        return Ok(value);
+        return value;
     }
-    // Preserve automation configs (oscillator, midi, audio) untouched
-    if is_automation_config(&value) {
-        return Ok(value);
+    if is_automation_config(&value)
+        || value
+            .as_array()
+            .is_some_and(|items| items.iter().any(is_automation_controlled))
+    {
+        return value;
     }
+    let default = member(spec, "default");
     match member(spec, "type").as_str() {
         Some("float") => {
-            let mut v = Value::Number(parse_float_value(&value)?);
-            if v.as_f64().is_some_and(f64::is_nan) {
-                let d = member(spec, "default");
-                v = if d.is_nullish() {
-                    Value::Number(0.0)
-                } else {
-                    d
-                };
+            let mut number = parse_float_safely(&value);
+            if !number.is_finite() {
+                let fallback = safe_number(&default);
+                number = if fallback.is_finite() { fallback } else { 0.0 };
             }
-            clamp(spec, v)
+            if let Some(min) = finite_number(&member(spec, "min")) {
+                number = math_max(min, number);
+            }
+            if let Some(max) = finite_number(&member(spec, "max")) {
+                number = math_min(max, number);
+            }
+            Value::Number(number)
         }
         Some("int") => {
-            let mut v = Value::Number(parse_int_value(&value, 10)?);
-            if v.as_f64().is_some_and(f64::is_nan) {
-                let d = member(spec, "default");
-                v = if d.is_nullish() {
-                    Value::Number(0.0)
-                } else {
-                    d
-                };
-            }
-            clamp(spec, v)
+            let (min, max) = discrete_int_bounds(spec);
+            let fallback = if default.is_nullish() {
+                0.0
+            } else {
+                default.as_f64().unwrap_or(f64::NAN)
+            };
+            let number = coerce_discrete_int(discrete_int_input(&value), min, max)
+                .or_else(|_| coerce_discrete_int(fallback, min, max))
+                .map_or(0.0, |result| result.value);
+            Value::Number(number)
         }
-        Some("boolean") => Ok(Value::Bool(value.is_truthy())),
-        Some("vec2") => match &value {
-            Value::Array(items) => parse_components(items, 2),
-            _ => Ok(default_or(spec, vec![0.0, 0.0])),
-        },
-        Some("vec3") => match &value {
-            Value::Array(items) => parse_components(items, 3),
-            _ => Ok(default_or(spec, vec![0.0, 0.0, 0.0])),
-        },
-        Some("vec4") => match &value {
-            Value::Array(items) => parse_components(items, 4),
-            _ => Ok(default_or(spec, vec![0.0, 0.0, 0.0, 0.0])),
-        },
-        Some("color") => match &value {
-            // Color type: ensure value is a vec3 array
-            Value::Array(items) => parse_components(items, 3),
-            // Handle hex strings (from UI) by converting to array
-            Value::String(s) if s.starts_with('#') => Ok(hex_to_rgb(s)),
-            _ => Ok(default_or(spec, vec![0.0, 0.0, 0.0])),
-        },
-        _ => Ok(value),
+        Some("boolean") => Value::Bool(value.is_truthy()),
+        Some("vec2") => normalize_vector(&value, 2, &default),
+        Some("vec3") => normalize_vector(&value, 3, &default),
+        Some("vec4") => normalize_vector(&value, 4, &default),
+        Some("color") => value
+            .as_str()
+            .and_then(|color| parse_hex_rgb(color, false))
+            .unwrap_or_else(|| normalize_vector(&value, 3, &default)),
+        _ => value,
     }
 }
 
@@ -443,89 +436,6 @@ fn assign_in(parent: &mut Value, parent_key: &str, key: &str, value: Value) -> R
             assign_member(&mut target, key, value)
         }
     }
-}
-
-/// The search namespaces of `currentDsl.match(/^search\s+(\S.*?)$/m)`,
-/// `split(/\s*,\s*/)`, or `None` when no line starts a search directive.
-fn search_namespaces(src: &str) -> Option<Vec<String>> {
-    fn is_line_terminator(c: char) -> bool {
-        matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-    }
-    fn is_space(c: char) -> bool {
-        matches!(
-            c,
-            '\u{9}'
-                | '\u{a}'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{d}'
-                | ' '
-                | '\u{a0}'
-                | '\u{1680}'
-                | '\u{2000}'
-                ..='\u{200a}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202f}'
-                    | '\u{205f}'
-                    | '\u{3000}'
-                    | '\u{feff}'
-        )
-    }
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let word: Vec<char> = "search".chars().collect();
-    let mut capture: Option<String> = None;
-    for start in 0..n {
-        // ^ (multiline): the input start or just after a line terminator.
-        if start > 0 && !is_line_terminator(chars[start - 1]) {
-            continue;
-        }
-        if start + word.len() > n || chars[start..start + word.len()] != word[..] {
-            continue;
-        }
-        // \s+ (greedy), then \S: the first non-space character after a
-        // non-empty whitespace run.
-        let mut i = start + word.len();
-        let ws = i;
-        while i < n && is_space(chars[i]) {
-            i += 1;
-        }
-        if i == ws || i >= n {
-            continue;
-        }
-        // (\S.*?)$: lazily up to the first line end ('.' never crosses one).
-        let mut end = i + 1;
-        while end < n && !is_line_terminator(chars[end]) {
-            end += 1;
-        }
-        capture = Some(chars[i..end].iter().collect());
-        break;
-    }
-    let capture: Vec<char> = capture?.chars().collect();
-    // .split(/\s*,\s*/)
-    let mut parts = Vec::new();
-    let mut last = 0;
-    let mut i = 0;
-    while i < capture.len() {
-        let mut j = i;
-        while j < capture.len() && is_space(capture[j]) {
-            j += 1;
-        }
-        if j < capture.len() && capture[j] == ',' {
-            let mut k = j + 1;
-            while k < capture.len() && is_space(capture[k]) {
-                k += 1;
-            }
-            parts.push(capture[last..i].iter().collect());
-            last = k;
-            i = k;
-            continue;
-        }
-        i += 1;
-    }
-    parts.push(capture[last..].iter().collect());
-    Some(parts)
 }
 
 /// `getEffect(name)` (only string keys can match the registry's string keys);
@@ -731,7 +641,9 @@ impl<H: ProgramHost> ProgramState<H> {
         let Some(state) = self.step_states.get(step_key) else {
             return Value::Undefined;
         };
-        let value = object_member(&state.values, param_name);
+        let Some(value) = state.values.get(param_name).cloned() else {
+            return Value::Undefined;
+        };
         // Unwrap automation bindings (oscillator, midi, audio) to return actual value
         if is_var_ref_binding(&value) {
             return member(&value, "value");
@@ -758,31 +670,31 @@ impl<H: ProgramHost> ProgramState<H> {
 
         // Validate and coerce value
         let state = &self.step_states[step_key];
-        let spec = member(state.globals(), param_name);
-        let mut value = value;
-        if spec.is_truthy() {
-            value = validate_value(value, &spec)?;
-        }
+        let spec = state.globals().get(param_name);
+        let value = validate_value(value, spec);
+        let needs_recompile =
+            member(spec, "define").is_truthy() && !values_equal(&previous_value, &value);
 
         // Preserve automation binding (_varRef) if present (for oscillator, midi, audio)
-        let current_value = object_member(&state.values, param_name);
+        let current_value = state.values.get_or_undefined(param_name);
+        let next_value = if is_var_ref_binding(current_value) {
+            let mut binding = Object::new();
+            spread_into(&mut binding, current_value);
+            binding.insert("value", value.clone());
+            Value::Object(binding)
+        } else {
+            value.clone()
+        };
         let state = self
             .step_states
             .get_mut(step_key)
             .expect("the step state exists");
-        if is_var_ref_binding(&current_value) {
-            let mut binding = Object::new();
-            spread_into(&mut binding, &current_value);
-            binding.insert("value", value.clone());
-            set_plain(&mut state.values, param_name, Value::Object(binding));
-        } else {
-            set_plain(&mut state.values, param_name, value.clone());
-        }
+        set_plain(&mut state.values, param_name, next_value);
 
         // Compile-time defines are baked into the shader source by the
         // expander: flag the recompile (coalesced across a batch) when such a
         // param actually changes value.
-        if member(&spec, "define").is_truthy() && !values_equal(&previous_value, &value) {
+        if needs_recompile {
             self.recompile_pending = true;
         }
 
@@ -819,6 +731,9 @@ impl<H: ProgramHost> ProgramState<H> {
     /// `setStepValues(stepKey, values)`: `setValue` for each member of `values`,
     /// batched into one `stepchange`.
     pub fn set_step_values(&mut self, step_key: &str, values: &Value) -> Result<(), JsError> {
+        if !matches!(values, Value::Object(_)) {
+            return Ok(());
+        }
         self.batch(|state| {
             for (param_name, value) in entries_strict(values)? {
                 state.set_value(step_key, &param_name, value)?;
@@ -927,7 +842,12 @@ impl<H: ProgramHost> ProgramState<H> {
         let previous_structure = self.structure.clone();
 
         // Cache compiled program for getCompiled()
-        self.compiled = dsl_text.and_then(|src| compile(src, &self.registry).ok());
+        let compiled = dsl_text.and_then(|src| compile(src, &self.registry).ok());
+        let old_edition = self.compiled.as_ref().map(|program| program.get("shaders"));
+        let new_edition = compiled.as_ref().map(|program| program.get("shaders"));
+        let edition_changed =
+            old_edition.and_then(Value::as_str) != new_edition.and_then(Value::as_str);
+        self.compiled = compiled;
 
         // Parse DSL to extract effects (an empty array is valid: it clears the
         // structure). `if (!effects)` never holds: the extraction always
@@ -938,10 +858,14 @@ impl<H: ProgramHost> ProgramState<H> {
         };
 
         // Check if structure changed
-        let structure_changed = !structures_match(&previous_structure, &effects);
+        let structure_changed = edition_changed || !structures_match(&previous_structure, &effects);
 
-        // Preserve values by occurrence for structure changes
-        let preserved_values = self.preserve_values_by_occurrence();
+        // Preserve values by occurrence only within the same shader edition.
+        let preserved_values = if edition_changed {
+            IndexMap::new()
+        } else {
+            self.preserve_values_by_occurrence()
+        };
 
         // Update structure
         self.structure = effects.clone();
@@ -1026,13 +950,14 @@ impl<H: ProgramHost> ProgramState<H> {
             Rc::new(Value::Object(Object::new()))
         };
         let format_options = UnparseOptions {
-            enums,
+            enums: enums.clone(),
             ..UnparseOptions::default()
         };
         let custom_formatter: CustomFormatter<'_> = Rc::new(move |value: &Value, spec: &Value| {
             format_value(value, spec, &format_options, &Value::Undefined)
         });
         let options = UnparseOptions {
+            enums,
             custom_formatter: Some(custom_formatter),
             get_effect_def: Some(to_dsl_effect_def(&self.registry)),
             ..UnparseOptions::default()
@@ -1158,14 +1083,6 @@ impl<H: ProgramHost> ProgramState<H> {
         };
         if !member(&compiled, "plans").is_truthy() {
             return Ok(DeleteStepResult::failure("compilation failed"));
-        }
-
-        // Preserve search namespaces
-        if let Some(namespaces) = search_namespaces(&current_dsl) {
-            compiled.set(
-                "searchNamespaces",
-                Value::Array(namespaces.into_iter().map(Value::from).collect()),
-            );
         }
 
         let mut global_step_index = 0.0;
@@ -1346,14 +1263,6 @@ impl<H: ProgramHost> ProgramState<H> {
         };
         if !member(&compiled, "plans").is_truthy() {
             return Ok(InsertStepResult::failure("compilation failed"));
-        }
-
-        // Preserve search namespaces
-        if let Some(namespaces) = search_namespaces(&current_dsl) {
-            compiled.set(
-                "searchNamespaces",
-                Value::Array(namespaces.into_iter().map(Value::from).collect()),
-            );
         }
 
         // Parse effect ID to get namespace and name (an empty namespace is
@@ -1828,12 +1737,17 @@ impl<H: ProgramHost> ProgramState<H> {
 
     /// `_applyToPipeline()`.
     fn apply_to_pipeline_internal(&mut self) -> Result<(), JsError> {
+        let legacy_edition = self
+            .compiled
+            .as_ref()
+            .is_some_and(|program| is_legacy_1x_edition(program.get("shaders").as_str()));
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
         if renderer.graph_passes().is_none() {
             return Ok(());
         }
+        renderer.mark_edit();
         let step_states = &self.step_states;
 
         // Whether any chain-scoped param changed, so texture dimensions are
@@ -1907,6 +1821,9 @@ impl<H: ProgramHost> ProgramState<H> {
                     }
 
                     let spec = member(globals, param_name);
+                    if is_runtime_integer_function(value, &spec, legacy_edition) {
+                        continue;
+                    }
                     let uniform_name = {
                         let u = member(&spec, "uniform");
                         if u.is_truthy() {
@@ -1928,10 +1845,12 @@ impl<H: ProgramHost> ProgramState<H> {
 
                     let uniform_key = key_of(&uniform_name)?;
                     if in_object(&uniform_key, pass!().get("uniforms"))? {
-                        // Consumer passes inherit volumeSize from the upstream
-                        // source emitter: their step-state default is stale.
-                        if strict_equals(&uniform_name, &Value::from("volumeSize"))
-                            && pass!().get("inheritsVolumeSize").is_truthy()
+                        // Consumer passes keep the emitter's size when their
+                        // step state holds a local default.
+                        if (strict_equals(&uniform_name, &Value::from("volumeSize"))
+                            && pass!().get("inheritsVolumeSize").is_truthy())
+                            || (strict_equals(&uniform_name, &Value::from("stateSize"))
+                                && pass!().get("inheritsStateSize").is_truthy())
                         {
                             continue;
                         }
@@ -2014,16 +1933,34 @@ impl<H: ProgramHost> ProgramState<H> {
             renderer.recreate_textures(uniforms)?;
         }
 
-        // stateSize → scoped pipeline.setUniform('stateSize_node_N', ...).
+        // Each emitter owns its state size. A consumer inherits the emitter's
+        // size, and an explicitly keyed emitter uses its state key.
         if renderer.has_set_uniform() {
-            for (step_key, state) in step_states {
-                // `'stateSize' in stepState.values` (not an Object.prototype member)
-                if state.values.contains_key("stateSize")
-                    && let Some(digits) = step_key_digits(step_key)
-                {
-                    let value = object_member(&state.values, "stateSize");
-                    renderer.set_uniform(&format!("stateSize_node_{digits}"), &value)?;
+            let mut inheriting_steps = Vec::new();
+            if let Some(passes) = renderer.graph_passes() {
+                for pass in passes {
+                    let id = pass.get("id");
+                    if id.is_truthy()
+                        && pass.get("inheritsStateSize").is_truthy()
+                        && let Some(digits) = pass_node_digits(id)?
+                    {
+                        inheriting_steps.push(parse_digits(&digits));
+                    }
                 }
+            }
+            for (step_key, state) in step_states {
+                let Some(value) = state.values.get("stateSize") else {
+                    continue;
+                };
+                let Some(digits) = step_key_digits(step_key) else {
+                    continue;
+                };
+                if inheriting_steps.contains(&parse_digits(&digits)) {
+                    continue;
+                }
+                let node_id = format!("node_{digits}");
+                let state_id = renderer.state_id_of(&node_id).unwrap_or(node_id);
+                renderer.set_uniform(&format!("stateSize_{state_id}"), value)?;
             }
         }
         Ok(())
@@ -2081,6 +2018,9 @@ impl<H: ProgramHost> ProgramState<H> {
     /// strings), load `data.dsl`, then merge the saved values over the loaded
     /// ones, apply and emit `load`.
     pub fn deserialize(&mut self, data: &Value) -> Result<(), JsError> {
+        if !matches!(data, Value::Object(_) | Value::Array(_)) {
+            return Ok(());
+        }
         let version = get(data, "version")?;
         if !strict_equals(&version, &Value::Number(1.0)) {
             console::warn(&[
@@ -2151,9 +2091,7 @@ impl<H: ProgramHost> ProgramState<H> {
                         _ => Vec::new(),
                     };
                     program_changed = !structures_match(&current_effects, &dsl_effects);
-                    if program_changed {
-                        r.set_current_dsl_value(dsl.clone());
-                    }
+                    r.set_current_dsl_value(dsl.clone());
                 }
             }
             self.from_dsl_value(&dsl)?;
@@ -2167,14 +2105,13 @@ impl<H: ProgramHost> ProgramState<H> {
             Vec::new()
         };
         for (key, saved_state) in saved_states {
-            if self.step_states.contains_key(&key) {
-                let saved_values = get(&saved_state, "values")?;
-                let state = self
-                    .step_states
-                    .get_mut(&key)
-                    .expect("the step state exists");
+            if let Some(state) = self.step_states.get_mut(&key)
+                && matches!(saved_state, Value::Object(_) | Value::Array(_))
+                && let saved_values @ (Value::Object(_) | Value::Array(_)) =
+                    saved_state.get("values")
+            {
                 let mut merged = spread_object(&state.values);
-                spread_into(&mut merged, &saved_values);
+                spread_into(&mut merged, saved_values);
                 state.values = merged;
             }
         }

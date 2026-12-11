@@ -386,7 +386,7 @@ impl DemoHost {
         definition: &Value,
     ) -> Result<Rc<EffectEntry>, RenderError> {
         let effect = self.renderer_mut().register_portable_effect(definition)?;
-        let registry = self.renderer().registry().clone();
+        let registry = self.renderer().program_registry().clone();
         self.state.set_registry(registry);
         Ok(effect)
     }
@@ -496,8 +496,7 @@ impl DemoHost {
         {
             self.renderer_mut().set_audio_state(None);
         }
-        self.renderer_mut()
-            .compile(dsl, &CompileOptions::default())?;
+        self.compile_program(dsl, &CompileOptions::default())?;
         if rebuild_controls && !self.check_structure_and_apply_state(dsl)? {
             self.load_dsl_and_create_controls(dsl)?;
         }
@@ -506,10 +505,29 @@ impl DemoHost {
         self.renderer_mut().apply_step_parameter_values(&values)
     }
 
+    fn compile_program(&mut self, dsl: &str, options: &CompileOptions) -> Result<(), RenderError> {
+        self.renderer_mut().compile(dsl, options)?;
+        let registry = self.renderer().program_registry().clone();
+        self.state.set_registry(registry);
+        Ok(())
+    }
+
     /// `checkStructureAndApplyState(dsl)`: when the program keeps the current
     /// structure and automation bindings, take its values without rebuilding
     /// the controls (`false` asks the caller to rebuild them).
     pub fn check_structure_and_apply_state(&mut self, dsl: &str) -> Result<bool, RenderError> {
+        let pipeline_edition = self
+            .renderer_mut()
+            .pipeline()
+            .and_then(|pipeline| pipeline.graph.extra.get_or_undefined("shaders").as_str())
+            .map(str::to_owned);
+        let state_edition = self
+            .state
+            .get_compiled()
+            .and_then(|program| program.get("shaders").as_str());
+        if state_edition != pipeline_edition.as_deref() {
+            return Ok(false);
+        }
         if self.state.would_change_structure(dsl) {
             return Ok(false);
         }
@@ -1139,7 +1157,7 @@ impl DemoHost {
         let options = CompileOptions {
             shader_overrides: self.shader_overrides.clone(),
         };
-        self.renderer_mut().compile(&dsl, &options)?;
+        self.compile_program(&dsl, &options)?;
         if !self.check_structure_and_apply_state(&dsl)? {
             self.load_dsl_and_create_controls(&dsl)?;
         }

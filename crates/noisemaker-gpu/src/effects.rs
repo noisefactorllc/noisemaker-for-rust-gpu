@@ -156,6 +156,13 @@ pub struct OverlayAsyncInit {
 }
 
 impl AsyncInitEffect for OverlayAsyncInit {
+    fn applies_to_pass(&self, pass: &Object) -> bool {
+        pass.get_or_undefined("inputs")
+            .get(noisemaker_host::overlay::OVERLAY_TEXTURE)
+            .as_str()
+            .is_some()
+    }
+
     fn async_init(&self, context: &mut dyn AsyncInitContext) -> Result<(), String> {
         // canvas.width = width; canvas.height = height
         let width = noisemaker_host::js::to_uint32(context.width());
@@ -231,6 +238,35 @@ mod tests {
             assert!(hooks.async_init.is_some(), "{key}");
             assert!(hooks.globals.contains_key("density"), "{key}");
             assert!(hooks.globals.contains_key("seed"), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_the_legacy_overlay_passes_need_cpu_textures() {
+        use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
+        use noisemaker_dsl::registry::Registry;
+
+        let effects = native_effects();
+        let catalog = Registry::with_catalog();
+        for (directive, needs_overlay) in [("", false), ("shaders 1.5.3\n", true)] {
+            let source = format!("search synth, filter\n{directive}solid().fibers().write(o0)\n");
+            let graph = compile_graph(&source, &catalog, &CompileOptions::default()).unwrap();
+            let pass = graph
+                .get("passes")
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pass| pass.get("effectKey").as_str() == Some("filter.fibers"))
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let hook = effects
+                .get("filter.fibers")
+                .unwrap()
+                .async_init
+                .as_ref()
+                .unwrap();
+            assert_eq!(hook.applies_to_pass(pass), needs_overlay);
         }
     }
 }

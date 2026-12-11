@@ -78,5 +78,8 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "none",
+  "tilingReason": "composites scaled copies of the full input image across the frame",
+  "loopLevel": "exact"
 }

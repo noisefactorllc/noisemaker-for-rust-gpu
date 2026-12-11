@@ -244,5 +244,7 @@
   "openCategories": [
     "general",
     "color"
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

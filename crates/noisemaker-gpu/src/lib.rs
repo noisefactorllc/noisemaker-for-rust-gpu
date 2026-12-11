@@ -77,8 +77,11 @@ pub mod preflight;
 pub mod present;
 pub mod protocol;
 pub mod reflect;
+mod simulation_clock;
+mod simulation_plan;
 pub mod sink;
 pub mod uniforms;
+mod view_uniforms;
 pub mod wgsl;
 
 pub use automation::{ExternalState, SharedAudioState, SharedMidiState};

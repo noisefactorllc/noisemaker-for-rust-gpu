@@ -14,7 +14,9 @@
 mod common;
 
 use noisemaker_host::canvas::CallRecorder;
-use noisemaker_host::overlay::{JsValue, OverlayEffect, OverlayParams, run_async_init};
+use noisemaker_host::overlay::{
+    JsValue, OverlayEffect, OverlayParams, run_async_init, run_portable_async_init,
+};
 
 struct Case {
     effect: OverlayEffect,
@@ -201,11 +203,16 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-fn port_log(case: &Case) -> Vec<String> {
+fn port_log(case: &Case, mode: &str) -> Vec<String> {
     let mut recorder = CallRecorder::new(case.width, case.height);
     let mut polls = 0usize;
     let limit = case.cancel_after.unwrap_or(usize::MAX);
-    run_async_init(
+    let run = match mode {
+        "legacy-overlay" => run_async_init,
+        "portable-overlay" => run_portable_async_init,
+        other => panic!("unexpected reference overlay mode {other:?}"),
+    };
+    run(
         case.effect,
         &mut recorder,
         &case.params,
@@ -240,13 +247,17 @@ fn traced_canvas_calls_match_the_reference_exactly() {
             &h,
             "--params",
             case.params_json,
+            "--include-mode",
+            "true",
         ];
         if let Some(n) = &cancel {
             args.extend(["--cancel-after", n]);
         }
         let out = common::reference_host(&reference, &args);
-        let reference_log: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
-        let ours = port_log(case);
+        let mut lines = std::str::from_utf8(&out).unwrap().lines();
+        let mode = lines.next().expect("reference overlay mode");
+        let reference_log: Vec<&str> = lines.collect();
+        let ours = port_log(case, mode);
         total_lines += reference_log.len();
         let label = format!(
             "{} {}x{} {}{}",

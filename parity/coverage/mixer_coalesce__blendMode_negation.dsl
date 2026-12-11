@@ -1,0 +1,4 @@
+search synth, filter, mixer
+noise(seed: 1, scaleX: 50, scaleY: 50).write(o0)
+gradient(seed: 1).coalesce(blendTex: o0, blendMode: negation).write(o1)
+render(o1)

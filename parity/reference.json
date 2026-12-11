@@ -1,4 +1,5 @@
 {
   "repository": "https://github.com/noisefactorllc/noisemaker",
-  "commit": "24250c8c69610017b1413ccb9dc29a627663a790"
+  "commit": "83edbad6141c4f76184c9a22c8711ebe2365a1a3",
+  "basis": "2.0.0-pre.22 plus GAP-367 and its texture-sizing correction"
 }

@@ -492,7 +492,8 @@ impl MeshPlan {
 /// The fresh-state reset: clear every texture except the kept host inputs
 /// (`keep`, mesh data, the MIDI note grid, external textures) and the 3D and
 /// cube textures; put double-buffered surfaces back in read/write
-/// orientation; zero the frame index and clock; empty the global uniforms.
+/// orientation, zero the frame index and last render time, and empty the
+/// global uniforms. The fixed-step clock keeps its anchor and pending edit.
 pub fn reset_fresh_state(pipeline: &mut Pipeline, keep: &HashSet<String>) {
     let mesh = JsRegex::new(r"^global_mesh\d+_(positions|normals|uvs)$", "");
     let ids: Vec<String> = pipeline.backend.textures.keys().cloned().collect();
@@ -1107,6 +1108,15 @@ fn run_dsl_fixture(
         }
         report.host_textures = keep.clone();
         write_graph(pipeline, spec)?;
+        // The paused demo has presented the loaded program before clearing
+        // textures. Applying its controls leaves a pending fixed-step edit.
+        // Timed captures start their own sequence at the first grid step.
+        if !spec.is_timed() && pipeline.has_simulation().map_err(|e| e.to_string())? {
+            pipeline
+                .render(spec.time)
+                .map_err(|e| format!("initial fixture render failed: {e}"))?;
+            pipeline.mark_edit();
+        }
         reset_fresh_state(pipeline, &keep.into_iter().collect());
         render_frames(pipeline, spec, &mut report)
     })();
@@ -1309,6 +1319,9 @@ pub fn run_animation(
         apply_midi_sidecar(&mut host, &spec.dsl, None)?;
         let renderer = host.renderer_mut();
         renderer.set_loop_duration(spec.loop_seconds);
+        if let Some(pipeline) = renderer.pipeline_mut() {
+            pipeline.set_loop_running(true);
+        }
         renderer.sync_time(frame_time(0, spec.fps, spec.loop_seconds));
         for i in 0..spec.frames {
             renderer

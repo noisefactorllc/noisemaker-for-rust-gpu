@@ -70,6 +70,7 @@
 // Exit 0 when every fixture minted, 1 otherwise. The last stdout lines are
 // "BATCH-GOLDEN: minted=N failed=M total=T" and "DONE".
 
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -162,20 +163,23 @@ async function capture (page, textureId = null) {
     }
     const tex = backend.textures?.get(id)
     if (!tex) return { error: `no texture ${id}` }
-    if (backend.getName?.() === 'WebGL2') {
-      // The WebGL2 backend's readPixels flips GL's rows. The protocol
-      // compares texture rows, which on WebGL2 are GL's rows (the same
-      // order as the WebGPU backend's texture rows), so undo the flip.
-      const px = backend.readPixels(id)
-      const rowBytes = px.width * 4
-      const rows = new Uint8Array(px.data.length)
-      for (let y = 0; y < px.height; y++) {
-        rows.set(px.data.subarray((px.height - 1 - y) * rowBytes, (px.height - y) * rowBytes), y * rowBytes)
+    const textureRows = ({ width, height, data }, flipped) => {
+      if (!flipped) return data
+      const rowBytes = width * 4
+      const rows = new Uint8Array(data.length)
+      for (let y = 0; y < height; y++) {
+        rows.set(data.subarray((height - 1 - y) * rowBytes, (height - y) * rowBytes), y * rowBytes)
       }
+      return rows
+    }
+    if (backend.getName?.() === 'WebGL2') {
+      // The comparison uses the texture's stored rows. WebGL2 readback
+      // presents the top row first.
+      const px = backend.readPixels(id)
       const upload = await fetch(`/__nm_capture/${token}`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
-        body: new Blob([rows])
+        body: new Blob([textureRows(px, true)])
       })
       if (upload.status !== 204) return { error: `capture upload failed (${upload.status})` }
       return { width: px.width, height: px.height }
@@ -224,7 +228,7 @@ async function capture (page, textureId = null) {
         pass.draw(3)
         pass.end()
         device.queue.submit([encoder.finish()])
-        backend.textures.set('__nm_capture', { handle: temp, width: tex.width, height: tex.height, gpuFormat: format })
+        backend.textures.set('__nm_capture', { handle: temp, width: tex.width, height: tex.height, gpuFormat: format, rowOrder: tex.rowOrder })
         try {
           px = await backend.readPixels('__nm_capture')
         } finally {
@@ -239,7 +243,7 @@ async function capture (page, textureId = null) {
     const upload = await fetch(`/__nm_capture/${token}`, {
       method: 'POST',
       headers: { 'content-type': 'application/octet-stream' },
-      body: new Blob([px.data])
+      body: new Blob([textureRows(px, backend.readbackOrder === 'top-down' && tex.rowOrder !== 'top-down')])
     })
     if (upload.status !== 204) return { error: `capture upload failed (${upload.status})` }
     return { width: px.width, height: px.height }
@@ -657,6 +661,9 @@ async function mintOne (page, opts, dslPath, dsl, expectedPassCount, programName
   await runDsl(page, dsl, expectedPassCount)
 
   const graph = await pageGraph(page)
+  if (opts.legacy && graph.shaders !== opts.legacy.version) {
+    throw new Error(`expected shaders ${opts.legacy.version}, rendered ${graph.shaders}`)
+  }
   const meshes = await meshPlan(graph, dslPath)
   if (meshes) await applyMeshPlan(page, meshes)
   const midi = midiMessages(dslPath)
@@ -783,6 +790,78 @@ async function recoverPage (page) {
   await runDsl(page, RECOVERY_DSL, 2)
 }
 
+// Both frontend predictions and browser renders load the same verified bundles.
+async function legacyRelease (ref, version) {
+  const catalog = JSON.parse(readFileSync(join(ROOT, 'crates/noisemaker-effects/legacy_catalog/manifest.json'), 'utf8'))
+  const revision = catalog.releases[version]?.noisemakerCommit
+  if (!revision) throw new Error(`unknown bundled shader edition ${version}`)
+  const releaseUrl = `${ref.DEFAULT_SHADERS_CDN_ORIGIN}/${version}`
+  const download = async (path) => {
+    const response = await fetch(`${releaseUrl}/${path}`, { signal: AbortSignal.timeout(20000) })
+    if (!response.ok) throw new Error(`shaders ${version} ${path}: HTTP ${response.status}`)
+    return Buffer.from(await response.arrayBuffer())
+  }
+  const sums = new Map()
+  for (const line of (await download('SHA256SUMS')).toString().trim().split('\n')) {
+    const match = /^([a-f0-9]{64})\s+(\S+)$/.exec(line.trim())
+    if (!match) throw new Error(`invalid SHA256SUMS entry for shaders ${version}`)
+    sums.set(match[2], match[1])
+  }
+  const assets = new Map()
+  const asset = async (path) => {
+    if (assets.has(path)) return assets.get(path)
+    const hash = sums.get(path)
+    if (!hash) throw new Error(`shaders ${version} SHA256SUMS has no entry for ${path}`)
+    const pending = download(path).then((bytes) => {
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) {
+        throw new Error(`shaders ${version} checksum mismatch for ${path}`)
+      }
+      return bytes
+    })
+    assets.set(path, pending)
+    try {
+      return await pending
+    } catch (error) {
+      assets.delete(path)
+      throw error
+    }
+  }
+  const metadata = JSON.parse(await asset('deployment-meta.json'))
+  if (metadata.version !== version || metadata.git_hash !== revision) {
+    throw new Error(`shaders ${version} release does not match ${revision}`)
+  }
+  const manifest = JSON.parse(await asset('effects/manifest.json'))
+  const renderer = new ref.CanvasRenderer({ legacyShadersProvider: {
+    [version]: { manifest, loadEffect: async (id) => {
+      const bytes = await asset(`effects/${id}.js`)
+      return (await import(`data:text/javascript;base64,${bytes.toString('base64')}`)).default
+    } },
+  } })
+  const compile = async (dsl) => {
+    const edition = await renderer._ensureLegacyEditionForDsl(version, dsl)
+    return ref.withLegacyEdition(edition, () => ref.compileGraph(dsl))
+  }
+  process.stderr.write(`[batch-golden] shaders ${version} bundle at ${revision}\n`)
+  return { version, asset, compile }
+}
+
+async function installLegacyRelease (page, { version, asset }) {
+  const prefix = `/__nm_legacy/${version}/`
+  await page.route(`**${prefix}**`, async (route) => {
+    const path = new URL(route.request().url()).pathname.slice(prefix.length)
+    try {
+      const body = await asset(path)
+      await route.fulfill({ body, contentType: path.endsWith('.json') ? 'application/json' : 'text/javascript' })
+    } catch (error) {
+      await route.fulfill({ status: 502, body: String(error) })
+    }
+  })
+  await page.evaluate(({ version, prefix }) => {
+    const renderer = window.__noisemakerCanvasRenderer
+    renderer._legacyShadersProvider = { [version]: `${location.origin}${prefix}` }
+  }, { version, prefix })
+}
+
 // ---- session ---------------------------------------------------------------
 
 async function withSession (opts, fn) {
@@ -801,6 +880,7 @@ async function withSession (opts, fn) {
     await page.setViewportSize({ width: opts.size, height: opts.size })
     await page.waitForFunction(() => !!document.getElementById('dsl-editor') && !!document.getElementById('dsl-run-btn'),
       null, { timeout: STATUS_TIMEOUT })
+    if (opts.legacy) await installLegacyRelease(page, opts.legacy)
     if (opts.backend === 'webgpu') {
       const adapter = await page.evaluate(async () => {
         const a = await navigator.gpu?.requestAdapter()
@@ -824,7 +904,8 @@ async function withSession (opts, fn) {
 function parseArgs (argv) {
   const opts = {
     backend: 'webgpu', size: 256, time: 0.25, frames: 8, chunkSize: 60, list: null, runSeconds: 0, sampleEvery: 5,
-    runFrames: 0, sampleEveryFrames: 0, sampleFrames: [], dumpTextures: [], dumpPasses: false, dslPaths: []
+    runFrames: 0, sampleEveryFrames: 0, sampleFrames: [], dumpTextures: [], dumpPasses: false, dslPaths: [],
+    legacyEdition: null
   }
   const pos = []
   let rest = false
@@ -845,6 +926,7 @@ function parseArgs (argv) {
     else if (a === '--sample-frames') opts.sampleFrames.push(...argv[++i].split(',').map(n => parseInt(n, 10)))
     else if (a === '--dump-texture') opts.dumpTextures.push(argv[++i])
     else if (a === '--dump-passes') opts.dumpPasses = true
+    else if (a === '--legacy-edition') opts.legacyEdition = argv[++i]
     else if (a.endsWith('.dsl')) opts.dslPaths.push(a)
     else pos.push(a)
   }
@@ -866,7 +948,7 @@ async function main () {
   if (!opts.outDir) {
     console.error('usage: node parity/batch-golden.mjs <outDir> [--backend webgpu|webgl2] [--size 256] [--time 0.25] [--frames 8] ' +
       '[--chunk-size 60] [--run-seconds N --sample-every S] [--run-frames N] [--sample-every-frames K] ' +
-      '[--sample-frames a,b,c] [--dump-texture ID ...] [--dump-passes] [--list names.txt] [--] prog.dsl...')
+      '[--sample-frames a,b,c] [--dump-texture ID ...] [--dump-passes] [--legacy-edition VERSION] [--list names.txt] [--] prog.dsl...')
     process.exit(2)
   }
   mkdirSync(opts.outDir, { recursive: true })
@@ -898,6 +980,7 @@ async function main () {
   // Expected pass counts come from the reference compileGraph, run in Node.
   const { bootstrapReference } = await import(pathToFileURL(join(ROOT, 'tools', 'reference-oracle.mjs')).href)
   const ref = await bootstrapReference()
+  if (opts.legacyEdition) opts.legacy = await legacyRelease(ref, opts.legacyEdition)
 
   // Portable sidecars, registered in the Node realm once (it predicts the
   // pass counts) and in each page session before their fixture.
@@ -939,7 +1022,8 @@ async function main () {
                 clearFixture(programName)
                 const dsl = readFileSync(dslPath, 'utf8')
                 const portable = await portableFor(dslPath)
-                const expectedPassCount = ref.compileGraph(dsl).passes.length
+                const graph = opts.legacy ? await opts.legacy.compile(dsl) : ref.compileGraph(dsl)
+                const expectedPassCount = graph.passes.length
                 const info = await mintOne(page, opts, dslPath, dsl, expectedPassCount, programName, portable)
                 const notes = session.getConsoleMessages().map(m => m.text)
                 session.clearConsoleMessages()

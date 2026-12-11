@@ -397,7 +397,7 @@ async function cmdWorm (opts) {
   const mod = await import(pathToFileURL(join(SHADERS_DIR, 'effects', 'filter', effect, 'definition.js')).href)
   const def = typeof mod.default === 'function' ? new mod.default() : mod.default
   let polls = 0
-  await def.asyncInit({
+  const context = {
     updateTexture: (name, canvas) => {
       if (canvas.width !== width || canvas.height !== height) throw new Error('reference-host: canvas size changed')
       log.push(`update ${name}`)
@@ -406,7 +406,18 @@ async function cmdWorm (opts) {
     height,
     params,
     isCancelled: () => polls++ >= cancelAfter
-  })
+  }
+  const legacy = Object.values(def.passes ?? {}).some(pass => pass.inputs?.overlayTex)
+  if (legacy) {
+    await def.asyncInit(context)
+  } else {
+    // The stock overlays run in shaders in 2.x. Their CPU recipes still
+    // exercise the shared tracer through the portable capability.
+    const provider = await import(pathToFileURL(join(SHADERS_DIR, 'src', 'portable', 'providers', 'worm-overlay.js')).href)
+    await provider.drawWormOverlay(provider.WORM_OVERLAY_RECIPES[effect], { seed: 'seed', density: 'density' }, 'overlayTex', context)
+  }
+  if (!log.length) throw new Error(`reference-host: ${effect} did not exercise the CPU tracer`)
+  if (opts['include-mode'] === 'true') log.unshift(legacy ? 'legacy-overlay' : 'portable-overlay')
   const text = log.join('\n') + '\n'
   if (opts.out) writeFileSync(opts.out, text)
   else process.stdout.write(text)

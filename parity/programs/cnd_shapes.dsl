@@ -1,3 +1,3 @@
 search classicNoisedeck
-shapes(seed: 1).write(o0)
+from(synth, shape(seed: 1)).from(filter, palette(index: sulphur, rotation: fwd)).write(o0)
 render(o0)

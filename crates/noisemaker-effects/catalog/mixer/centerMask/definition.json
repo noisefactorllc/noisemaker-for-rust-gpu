@@ -9,11 +9,14 @@
     "blend"
   ],
   "globals": {
-    "tex": {
+    "blendTex": {
       "type": "surface",
       "default": "none",
+      "unset": "black",
       "ui": {
-        "label": "source b"
+        "label": "source b",
+        "control": "surface",
+        "category": "input"
       }
     },
     "blendMode": {
@@ -38,6 +41,24 @@
         "softLight": 14,
         "subtract": 15
       },
+      "displayOrder": [
+        "add",
+        "burn",
+        "darken",
+        "diff",
+        "dodge",
+        "exclusion",
+        "hardLight",
+        "lighten",
+        "mix",
+        "multiply",
+        "negation",
+        "overlay",
+        "phoenix",
+        "screen",
+        "softLight",
+        "subtract"
+      ],
       "ui": {
         "label": "blend mode",
         "control": "dropdown"
@@ -87,7 +108,7 @@
       "program": "centerMask",
       "inputs": {
         "inputTex": "inputTex",
-        "tex": "tex"
+        "tex": "blendTex"
       },
       "uniforms": {
         "shape": "shape",
@@ -98,5 +119,10 @@
       }
     }
   ],
-  "defaultProgram": "search mixer, synth\n\nnoise(ridges: true, colorMode: mono)\n.write(o0)\n\nnoise(ridges: true)\n.centerMask(tex: read(o0), mix: -75)\n.write(o1)"
+  "paramAliases": {
+    "tex": "blendTex"
+  },
+  "defaultProgram": "search mixer, synth\n\nnoise(ridges: true, colorMode: mono)\n.write(o0)\n\nnoise(ridges: true)\n.centerMask(blendTex: read(o0), mix: -75)\n.write(o1)",
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

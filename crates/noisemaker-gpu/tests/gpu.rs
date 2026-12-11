@@ -477,6 +477,80 @@ fn persistent_textures_and_the_reference_copy_paths() {
 }
 
 #[test]
+fn feedback_surface_holds_between_fixed_steps_and_advances_on_paused_edit() {
+    let step = r#"
+        @group(0) @binding(0) var src: texture_2d<f32>;
+        @fragment fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+            let previous = textureLoad(src, vec2<i32>(pos.xy), 0).r;
+            return vec4<f32>(previous + 0.125, 0.0, 0.0, 1.0);
+        }"#;
+    let draw = r#"
+        struct DrawUniforms { gain: vec4<f32> };
+        @group(0) @binding(0) var src: texture_2d<f32>;
+        @group(0) @binding(1) var<uniform> uniforms: DrawUniforms;
+        @fragment fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+            return textureLoad(src, vec2<i32>(pos.xy), 0) * uniforms.gain.x;
+        }"#;
+    let g = graph(
+        r#"[{"id":"step","program":"step","inputs":{"src":"global_o1"},
+             "outputs":{"color":"global_o1"},"uniforms":{}},
+            {"id":"draw","program":"draw","inputs":{"src":"global_o1"},
+             "outputs":{"color":"global_o0"},"uniforms":{"gain":[1,0,0,0]}}]"#,
+        &format!(
+            r#"{{"step":{{"wgsl":{}}},"draw":{{"wgsl":{}}}}}"#,
+            wgsl(step),
+            wgsl(draw)
+        ),
+        "{}",
+    );
+    let device = device();
+    let mut renderer = Renderer::new(&device, g, 4, 4, RendererOptions::default()).unwrap();
+    let check = |renderer: &mut Renderer, time, red| {
+        renderer.render(time).unwrap();
+        assert_eq!(
+            &renderer.read_output().unwrap().data[..4],
+            &[red, 0, 0, 255]
+        );
+    };
+
+    let set_draw_uniform_buffer_size = |renderer: &mut Renderer, size| {
+        let draw = renderer
+            .pipeline_mut()
+            .backend
+            .programs
+            .get_mut("draw")
+            .unwrap();
+        std::rc::Rc::get_mut(draw)
+            .unwrap()
+            .declared_uniform_buffer_size = size;
+    };
+    // A draw error submits the recorded step without publishing its surface.
+    set_draw_uniform_buffer_size(&mut renderer, 9_007_199_254_740_992.0);
+    assert!(matches!(
+        renderer.render(0.25),
+        Err(noisemaker_gpu::RenderError::Js(message)) if message.starts_with("TypeError:")
+    ));
+    set_draw_uniform_buffer_size(&mut renderer, 16.0);
+    let step_buffer = renderer.read_pixels("global_o1_write").unwrap();
+    assert_eq!(&step_buffer.data[..4], &[32, 0, 0, 255]);
+    renderer.render(0.25).unwrap();
+    assert_eq!(&renderer.read_output().unwrap().data[..4], &[0, 0, 0, 0]);
+
+    renderer.pipeline_mut().mark_edit();
+    check(&mut renderer, 0.25, 32);
+    check(&mut renderer, 0.25, 32);
+    renderer.pipeline_mut().set_loop_running(true);
+    renderer.pipeline_mut().mark_edit();
+    check(&mut renderer, 0.25, 32);
+    renderer.pipeline_mut().set_loop_running(false);
+    renderer.pipeline_mut().mark_edit();
+    check(&mut renderer, 0.25, 64);
+    check(&mut renderer, 0.25, 64);
+    check(&mut renderer, 0.254, 128);
+    assert_eq!(renderer.device_errors(), 0);
+}
+
+#[test]
 fn shaders_without_bindings_take_the_legacy_bind_group() {
     // A source with no `@binding` declarations at all uses createLegacyBindGroup,
     // which binds the merged uniforms against the empty auto layout: the

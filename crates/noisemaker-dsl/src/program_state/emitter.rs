@@ -1,23 +1,11 @@
 //! Port of `demo/shaders/lib/emitter.js`: the lightweight event emitter
 //! ProgramState extends.
 //!
-//! The reference keeps a `Map` of event name -> `Set` of handler functions and
-//! dispatches by iterating the event's `Set`. The port keeps those semantics
-//! exactly:
-//!
-//! * a listener is identified by its `Rc` (function identity): registering the
-//!   same `Rc` twice for an event is a no-op, `off` removes that `Rc` only;
-//! * dispatch iterates the event's set live, as a `Set` iterator does: a
-//!   listener added during an emit runs in that emit (after the existing ones),
-//!   a listener removed before its turn does not run, and one removed and added
-//!   again runs again at the end;
-//! * `removeAllListeners` drops the event's set from the map; an emit already
-//!   iterating that set finishes over it;
-//! * `once` registers a wrapper that removes itself, then calls the callback
-//!   (so `off(event, callback)` does not cancel a `once` registration);
-//! * a listener that throws (returns `Err`) is reported with
-//!   `console.error('[Emitter] Error in <event> handler:', err)` and the
-//!   remaining listeners still run.
+//! Listeners are identified by their `Rc`. Each emission snapshots the
+//! current handlers in subscription order and visits the ones still present
+//! in the same set. A one-time handler removes itself before it calls the
+//! original callback, and unsubscribing that callback also removes its
+//! pending one-time handlers.
 //!
 //! Listeners receive the emitting context (`&mut C`, ProgramState for its
 //! events) so that they can call back into it, as the reference's closures do.
@@ -43,57 +31,12 @@ where
     Rc::new(f)
 }
 
-/// The handler `Set` of one event: insertion-ordered, with tombstones while an
-/// emit iterates it so that the iteration observes additions and deletions the
-/// way a JavaScript `Set` iterator does.
-struct ListenerSet<C> {
-    entries: Vec<Option<Listener<C>>>,
-    iterating: usize,
+struct Subscription<C> {
+    handler: Listener<C>,
+    once_original: Option<Listener<C>>,
 }
 
-impl<C> ListenerSet<C> {
-    fn new() -> Self {
-        ListenerSet {
-            entries: Vec::new(),
-            iterating: 0,
-        }
-    }
-
-    fn contains(&self, l: &Listener<C>) -> bool {
-        self.entries.iter().flatten().any(|e| Rc::ptr_eq(e, l))
-    }
-
-    /// `set.add(l)`.
-    fn add(&mut self, l: Listener<C>) {
-        if !self.contains(&l) {
-            self.entries.push(Some(l));
-        }
-    }
-
-    /// `set.delete(l)`.
-    fn delete(&mut self, l: &Listener<C>) {
-        if let Some(slot) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.as_ref().is_some_and(|e| Rc::ptr_eq(e, l)))
-        {
-            *slot = None;
-        }
-        self.compact();
-    }
-
-    fn compact(&mut self) {
-        if self.iterating == 0 {
-            self.entries.retain(Option::is_some);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.entries.iter().flatten().count()
-    }
-}
-
-type ListenerMap<C> = IndexMap<String, Rc<RefCell<ListenerSet<C>>>>;
+type ListenerMap<C> = IndexMap<String, Rc<RefCell<Vec<Subscription<C>>>>>;
 
 /// The event emitter (`class Emitter` of the reference).
 ///
@@ -120,23 +63,21 @@ impl<C> std::fmt::Debug for Emitter<C> {
     }
 }
 
-/// Decrements a set's iteration count when an emit finishes (or unwinds).
-struct IterationGuard<'a, C> {
-    set: &'a Rc<RefCell<ListenerSet<C>>>,
-}
-
-impl<C> Drop for IterationGuard<'_, C> {
-    fn drop(&mut self) {
-        let mut s = self.set.borrow_mut();
-        s.iterating -= 1;
-        s.compact();
-    }
-}
-
 fn off_in<C>(map: &RefCell<ListenerMap<C>>, event: &str, callback: &Listener<C>) {
-    let set = map.borrow().get(event).cloned();
-    if let Some(set) = set {
-        set.borrow_mut().delete(callback);
+    let mut map = map.borrow_mut();
+    if let Some(set) = map.get(event) {
+        let mut subscriptions = set.borrow_mut();
+        subscriptions.retain(|subscription| {
+            !Rc::ptr_eq(&subscription.handler, callback)
+                && !subscription
+                    .once_original
+                    .as_ref()
+                    .is_some_and(|original| Rc::ptr_eq(original, callback))
+        });
+        if subscriptions.is_empty() {
+            drop(subscriptions);
+            map.shift_remove(event);
+        }
     }
 }
 
@@ -157,13 +98,26 @@ impl<C> Emitter<C> {
     /// `on(event, callback)`: subscribe (a no-op when this `Rc` is already
     /// subscribed to `event`).
     pub fn on(&self, event: &str, callback: Listener<C>) {
+        self.subscribe(event, callback, None);
+    }
+
+    fn subscribe(&self, event: &str, handler: Listener<C>, once_original: Option<Listener<C>>) {
         let set = self
             .listeners
             .borrow_mut()
             .entry(event.to_owned())
-            .or_insert_with(|| Rc::new(RefCell::new(ListenerSet::new())))
+            .or_default()
             .clone();
-        set.borrow_mut().add(callback);
+        let mut subscriptions = set.borrow_mut();
+        if !subscriptions
+            .iter()
+            .any(|subscription| Rc::ptr_eq(&subscription.handler, &handler))
+        {
+            subscriptions.push(Subscription {
+                handler,
+                once_original,
+            });
+        }
     }
 
     /// `off(event, callback)`: unsubscribe this `Rc`.
@@ -176,11 +130,10 @@ impl<C> Emitter<C> {
     pub fn remove_all_listeners(&self, event: Option<&str>) {
         let mut map = self.listeners.borrow_mut();
         match event {
-            // `if (event)`: an empty event name is falsy and clears everything.
-            Some(e) if !e.is_empty() => {
+            Some(e) => {
                 map.shift_remove(e);
             }
-            _ => map.clear(),
+            None => map.clear(),
         }
     }
 
@@ -199,26 +152,22 @@ impl<C> Emitter<C> {
         let Some(set) = self.listeners.borrow().get(event).cloned() else {
             return;
         };
-        set.borrow_mut().iterating += 1;
-        let _guard = IterationGuard { set: &set };
-        let mut i = 0;
-        loop {
-            let next = {
-                let s = set.borrow();
-                let mut found = None;
-                while i < s.entries.len() {
-                    let entry = s.entries[i].clone();
-                    i += 1;
-                    if entry.is_some() {
-                        found = entry;
-                        break;
-                    }
-                }
-                found
-            };
-            let Some(handler) = next else {
-                break;
-            };
+        let snapshot: Vec<_> = set
+            .borrow()
+            .iter()
+            .map(|subscription| subscription.handler.clone())
+            .collect();
+        for handler in snapshot {
+            let still_present = self.listeners.borrow().get(event).is_some_and(|current| {
+                Rc::ptr_eq(current, &set)
+                    && current
+                        .borrow()
+                        .iter()
+                        .any(|subscription| Rc::ptr_eq(&subscription.handler, &handler))
+            });
+            if !still_present {
+                continue;
+            }
             if let Err(err) = handler(ctx, data) {
                 console::error(&[
                     format!("[Emitter] Error in {event} handler:").into(),
@@ -239,6 +188,7 @@ impl<C: 'static> Emitter<C> {
         let name = event.to_owned();
         let wrapper: Listener<C> = {
             let me = me.clone();
+            let callback = callback.clone();
             Rc::new(move |ctx: &mut C, data: &Value| {
                 let this = me.borrow().as_ref().and_then(Weak::upgrade);
                 if let (Some(this), Some(map)) = (this, map.upgrade()) {
@@ -248,7 +198,7 @@ impl<C: 'static> Emitter<C> {
             })
         };
         *me.borrow_mut() = Some(Rc::downgrade(&wrapper));
-        self.on(event, wrapper.clone());
+        self.subscribe(event, wrapper.clone(), Some(callback));
         wrapper
     }
 }
@@ -275,7 +225,7 @@ mod tests {
         let a = recorder(&log, "a");
         let b = recorder(&log, "b");
         let late = recorder(&log, "late");
-        // `first` removes `b` (not yet visited) and adds `late` (visited in this emit).
+        // `first` removes `b` before it runs and adds `late` for future emissions.
         let first: Listener<()> = {
             let (e, b, late, log) = (Rc::downgrade(&e), b.clone(), late.clone(), log.clone());
             listener(move |_, _| {
@@ -291,7 +241,7 @@ mod tests {
         e.on("x", a.clone()); // duplicate: no-op
         e.on("x", b.clone());
         e.emit(&mut (), "x", &Value::from(1.0));
-        assert_eq!(*log.borrow(), ["first", "a:1", "late:1"]);
+        assert_eq!(*log.borrow(), ["first", "a:1"]);
         assert_eq!(e.listener_count("x"), 3);
     }
 
@@ -301,17 +251,17 @@ mod tests {
         let e: Emitter<()> = Emitter::new();
         let cb = recorder(&log, "once");
         e.once("x", cb.clone());
-        // off(callback) does not cancel the once wrapper.
+        // Unsubscribing the original callback cancels the wrapper.
         e.off("x", &cb);
         e.on("x", listener(|_: &mut (), _| Err(JsError::error("boom"))));
         e.on("x", recorder(&log, "after"));
         e.emit(&mut (), "x", &Value::Null);
         e.emit(&mut (), "x", &Value::Null);
-        assert_eq!(*log.borrow(), ["once:null", "after:null", "after:null"]);
+        assert_eq!(*log.borrow(), ["after:null", "after:null"]);
     }
 
     #[test]
-    fn remove_all_during_emit_finishes_old_set() {
+    fn remove_all_during_emit_skips_old_set() {
         let log: Log = Rc::default();
         let e: Rc<Emitter<()>> = Rc::new(Emitter::new());
         let clear: Listener<()> = {
@@ -326,8 +276,8 @@ mod tests {
         e.on("x", clear);
         e.on("x", recorder(&log, "old"));
         e.emit(&mut (), "x", &Value::Null);
-        assert_eq!(*log.borrow(), ["old:null"]);
+        assert!(log.borrow().is_empty());
         e.emit(&mut (), "x", &Value::Null);
-        assert_eq!(*log.borrow(), ["old:null", "new:null"]);
+        assert_eq!(*log.borrow(), ["new:null"]);
     }
 }

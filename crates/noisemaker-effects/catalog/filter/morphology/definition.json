@@ -76,5 +76,11 @@
       "height": "input",
       "format": "rgba8unorm"
     }
-  }
+  },
+  "tiling": "overlap",
+  "samplingRadius": {
+    "param": "radius",
+    "max": 32
+  },
+  "loopLevel": "exact"
 }

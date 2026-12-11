@@ -13,9 +13,11 @@
       "type": "surface",
       "default": "none",
       "colorModeUniform": "diffuseActive",
+      "unset": "own",
       "ui": {
         "label": "diffuse map",
-        "category": "kernel"
+        "category": "input",
+        "control": "surface"
       }
     },
     "muK": {
@@ -97,7 +99,7 @@
       }
     },
     "searchRadius": {
-      "type": "float",
+      "type": "int",
       "default": 25,
       "uniform": "searchRadius",
       "min": 5,
@@ -120,6 +122,14 @@
         "label": "deposit",
         "control": "slider",
         "category": "kernel"
+      }
+    },
+    "stateSize": {
+      "type": "int",
+      "default": 256,
+      "uniform": "stateSize",
+      "ui": {
+        "control": false
       }
     }
   },
@@ -205,12 +215,10 @@
     "global_lenia_base_color": {
       "width": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "height": {
         "param": "stateSize",
-        "inherit": true,
         "default": 256
       },
       "format": "rgba8"
@@ -225,5 +233,21 @@
       "height": "50%",
       "format": "rgba16f"
     }
-  }
+  },
+  "outputXyz": "global_xyz",
+  "outputVel": "global_vel",
+  "outputRgba": "global_rgba",
+  "cooperatingGroups": [
+    {
+      "group": "particles",
+      "role": "reader-writer",
+      "resources": {
+        "global_xyz": "read-write",
+        "global_vel": "read-write",
+        "global_rgba": "read-write"
+      }
+    }
+  ],
+  "tiling": "none",
+  "tilingReason": "reads and writes shared particle state buffers and scatters points"
 }

@@ -108,23 +108,26 @@ pub fn sanitize_enum_name(name: &str) -> Option<String> {
     is_valid_identifier(&result).then_some(result)
 }
 
-/// `effect.instance.globals.tex` (optional chaining).
-fn tex_spec(def: &Value) -> Value {
-    get_opt(&get_opt(def, "globals"), "tex")
+fn primary_surface_param(def: &Value) -> Option<Value> {
+    let globals = get_opt(def, "globals");
+    let tex = get_opt(&globals, "tex");
+    if get_opt(&tex, "type").as_str() == Some("surface") {
+        return Some(tex);
+    }
+    entries(&globals)
+        .into_iter()
+        .find_map(|(_, spec)| (get_opt(&spec, "type").as_str() == Some("surface")).then_some(spec))
 }
 
-/// `hasTexSurfaceParam(effect)`: a `tex` parameter of type `surface` (mixer
-/// effects).
+/// `hasTexSurfaceParam(effect)`: the effect has a surface input.
 pub fn has_tex_surface_param(def: &Value) -> bool {
-    get_opt(&tex_spec(def), "type").as_str() == Some("surface")
+    primary_surface_param(def).is_some()
 }
 
-/// `hasExplicitTexParam(effect)`: a `surface` `tex` parameter whose default is
-/// not `inputTex`, so it needs an explicit surface instead of the chain input.
+/// `hasExplicitTexParam(effect)`: the primary surface needs an explicit input.
 pub fn has_explicit_tex_param(def: &Value) -> bool {
-    let tex = tex_spec(def);
-    get_opt(&tex, "type").as_str() == Some("surface")
-        && get_opt(&tex, "default").as_str() != Some("inputTex")
+    primary_surface_param(def)
+        .is_some_and(|spec| get_opt(&spec, "default").as_str() != Some("inputTex"))
 }
 
 /// The definition's passes (`instance.passes || []`).

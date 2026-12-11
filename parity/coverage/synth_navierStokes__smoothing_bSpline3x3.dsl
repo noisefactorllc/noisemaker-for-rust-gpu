@@ -8,7 +8,7 @@ noise(
 )
   .write(o0)
 
-navierStokes(tex: read(o0), dyeDecay: 98, inputForce: 0.5, inputIntensity: 10, smoothing: bSpline3x3)
+navierStokes(forceTex: read(o0), dyeDecay: 98, inputForce: 0.5, inputIntensity: 10, smoothing: bSpline3x3)
   .write(o1)
 
 render(o1)

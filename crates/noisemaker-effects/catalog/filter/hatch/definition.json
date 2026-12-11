@@ -135,5 +135,8 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "overlap",
+  "samplingRadius": 1,
+  "loopLevel": "exact"
 }

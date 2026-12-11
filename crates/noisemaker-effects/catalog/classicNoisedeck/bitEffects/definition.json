@@ -357,5 +357,7 @@
   "openCategories": [
     "general",
     "bit mask"
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

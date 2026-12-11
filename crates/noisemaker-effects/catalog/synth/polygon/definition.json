@@ -119,5 +119,7 @@
         "color": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

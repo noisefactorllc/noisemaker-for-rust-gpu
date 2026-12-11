@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use noisemaker_gpu::demo::{DemoHost, DemoHostOptions};
 use noisemaker_gpu::dsl::Registry;
-use noisemaker_gpu::dsl::program_state::ProgramState;
+use noisemaker_gpu::dsl::program_state::{ProgramHost, ProgramState};
 use noisemaker_gpu::frame_export::{ExportedFrame, FrameExportOptions};
 use noisemaker_gpu::host::{CanvasRenderer, CanvasRendererOptions, CompileOptions, cube_export};
 use noisemaker_gpu::png_io::Rgba8Image;
@@ -164,6 +164,33 @@ fn step_parameter_values_reach_their_own_passes() {
         uniform(&mut r, second, "color"),
         Value::from_json("[1, 1, 0]").unwrap()
     );
+}
+
+#[test]
+fn authored_integer_step_values_reach_the_frame_resolver() {
+    let device = device();
+    let mut dynamic = renderer(&device, 16);
+    compile(
+        &mut dynamic,
+        "search synth\nnoise(octaves: () => Math.sin(time) + 3).write(o0)\nrender(o0)",
+    );
+    let descriptor = uniform(&mut dynamic, 0, "octaves");
+    assert!(matches!(descriptor.get("fn"), Value::Function(_)));
+    let mut step = Object::new();
+    step.insert("octaves", descriptor.clone());
+    let mut values = Object::new();
+    values.insert("step_0", Value::Object(step));
+    dynamic.apply_step_parameter_values(&values).unwrap();
+    dynamic.render(0.0).unwrap();
+
+    let mut literal = renderer(&device, 16);
+    compile(
+        &mut literal,
+        "search synth\nnoise(octaves: 3).write(o0)\nrender(o0)",
+    );
+    literal.render(0.0).unwrap();
+    assert_eq!(output(&mut dynamic), output(&mut literal));
+    assert_eq!(uniform(&mut dynamic, 0, "octaves"), descriptor);
 }
 
 #[test]
@@ -363,11 +390,15 @@ fn overlays_trace_on_workers_and_regenerate_on_change() {
     let device = device();
     let r = renderer(&device, 64);
     let mut host = DemoHost::new(r, DemoHostOptions::default());
-    host.rebuild_pipeline_from_dsl(
-        "search synth, filter\nsolid(color: #000000).fibers(density: 1).write(o0)\nrender(o0)",
-        true,
-    )
-    .unwrap();
+    let dsl =
+        "search synth, filter\nsolid(color: #000000).fibers(density: 1).write(o0)\nrender(o0)";
+    host.rebuild_pipeline_from_dsl(dsl, true).unwrap();
+    let p = host.renderer_mut().pipeline().unwrap();
+    assert!(!p.has_pending_async_regens());
+    assert!(!p.backend.textures.contains_key("node_1_overlayTex"));
+
+    let legacy = dsl.replacen('\n', "\nshaders 1.5.3\n", 1);
+    host.rebuild_pipeline_from_dsl(&legacy, true).unwrap();
     {
         let p = host.renderer_mut().pipeline().unwrap();
         assert!(
@@ -1046,4 +1077,50 @@ fn canvas_renderer_switches_bundled_legacy_editions_and_fails_closed() {
     compile(&mut r, dsl_2x);
     r.render(0.2).unwrap();
     assert_eq!(r.pipeline_mut().unwrap().backend.device_errors(), 0);
+}
+
+#[test]
+fn demo_host_keeps_parameter_bounds_with_the_active_shader_edition() {
+    let device = device();
+    let mut host = DemoHost::new(renderer(&device, 16), DemoHostOptions::default());
+    let renderer_enums = host.renderer().enums().clone();
+    let source = "search synth, render\nnoise().pointsEmit(stateSize: x64).pointsBillboardRender(sizeDistance: 150).write(o0)\nrender(o0)";
+    let legacy = source.replacen('\n', "\nshaders 1.5.3\n", 1);
+    let billboard_uniform = |host: &mut DemoHost, name| {
+        host.renderer_mut()
+            .pipeline()
+            .unwrap()
+            .graph
+            .passes
+            .iter()
+            .filter(|pass| {
+                pass.get_or_undefined("effectFunc").as_str() == Some("pointsBillboardRender")
+            })
+            .find_map(|pass| pass.get_or_undefined("uniforms").get(name).as_f64())
+            .unwrap()
+    };
+
+    host.rebuild_pipeline_from_dsl(&legacy, true).unwrap();
+    assert_eq!(billboard_uniform(&mut host, "sizeDistance"), 150.0);
+    assert_eq!(billboard_uniform(&mut host, "focalDistance"), 80.0);
+    assert!(Rc::ptr_eq(host.renderer().enums(), &renderer_enums));
+    assert_ne!(ProgramHost::enums(host.renderer()), renderer_enums);
+    let missing = legacy.replace("1.5.3", "1.12.400");
+    assert!(
+        host.renderer_mut()
+            .compile(&missing, &CompileOptions::default())
+            .is_err()
+    );
+    assert_eq!(billboard_uniform(&mut host, "sizeDistance"), 150.0);
+
+    host.rebuild_pipeline_from_dsl(source, true).unwrap();
+    assert_eq!(billboard_uniform(&mut host, "sizeDistance"), 12.5);
+    assert_eq!(billboard_uniform(&mut host, "focalDistance"), 2.0);
+    assert!(Rc::ptr_eq(
+        &ProgramHost::enums(host.renderer()),
+        &renderer_enums
+    ));
+    host.rebuild_pipeline_from_dsl(&legacy, true).unwrap();
+    assert_eq!(billboard_uniform(&mut host, "sizeDistance"), 150.0);
+    assert_eq!(billboard_uniform(&mut host, "focalDistance"), 80.0);
 }

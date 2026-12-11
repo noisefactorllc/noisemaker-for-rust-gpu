@@ -305,6 +305,17 @@ impl Registry {
         self.ops.insert(name, spec);
     }
 
+    /// Resolve an authored name through the migration only when its original
+    /// op is absent from this catalog or shader edition.
+    pub(crate) fn canonical_op_name<'a>(&self, name: &'a str) -> &'a str {
+        if self.ops.contains_key(name) {
+            return name;
+        }
+        crate::migration::moved_effect_target(name)
+            .filter(|canonical| self.ops.contains_key(*canonical))
+            .unwrap_or(name)
+    }
+
     /// `registerEffectAlias(oldOpName, newName)`.
     pub fn register_effect_alias(&mut self, old_op_name: &str, new_name: &str) {
         self.effect_aliases
@@ -442,6 +453,9 @@ impl Registry {
                 arg.insert("max", spec.get("max").clone());
                 arg.insert("uniform", spec.get("uniform").clone());
                 arg.insert("choices", spec.get("choices").clone());
+                if spec.get("inheritsSeed").is_truthy() {
+                    arg.insert("inheritsSeed", Value::Bool(true));
+                }
                 args.push(Value::Object(arg));
             }
         }
@@ -466,12 +480,11 @@ impl Registry {
             }
         }
 
-        // registerEffectAlias stores the value; checkEffectAlias prints it
-        // through a template literal.
-        let deprecated_by = def.get("deprecatedBy");
-        if def.get("hidden").is_truthy() && deprecated_by.is_truthy() {
-            let replacement = crate::js::value_to_property_key(deprecated_by);
-            self.register_effect_alias(&op_name, &replacement);
+        if def.get("hidden").is_truthy()
+            && let Some(replacement) = def.get("deprecatedBy").as_str()
+            && !replacement.is_empty()
+        {
+            self.register_effect_alias(&op_name, replacement);
         }
         if !choices_to_register.is_empty() {
             self.merge_into_enums(&choices_to_register);
@@ -499,7 +512,7 @@ mod tests {
     #[test]
     fn catalog_registration() {
         let reg = Registry::with_catalog();
-        assert_eq!(reg.loaded.len(), 210);
+        assert_eq!(reg.loaded.len(), 203);
         assert!(reg.ops.contains_key("synth.noise"));
         assert!(reg.is_starter_op("synth.noise"));
         assert!(!reg.is_starter_op("filter.blur"));

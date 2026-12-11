@@ -84,6 +84,28 @@
         "buttonLabel": "reset",
         "label": "reset"
       }
+    },
+    "heightTex": {
+      "type": "surface",
+      "default": "none",
+      "colorModeUniform": "fieldActive",
+      "unset": "chain",
+      "ui": {
+        "label": "height map",
+        "category": "input",
+        "control": "surface"
+      }
+    },
+    "diffuseTex": {
+      "type": "surface",
+      "default": "none",
+      "colorModeUniform": "diffuseActive",
+      "unset": "chain",
+      "ui": {
+        "label": "diffuse map",
+        "category": "input",
+        "control": "surface"
+      }
     }
   },
   "passes": [
@@ -95,7 +117,8 @@
         "xyzTex": "global_xyz",
         "velTex": "global_vel",
         "rgbaTex": "global_rgba",
-        "inputTex": "inputTex"
+        "inputTex": "inputTex",
+        "diffuseTex": "diffuseTex"
       },
       "uniforms": {
         "layoutMode": "layout",
@@ -153,5 +176,21 @@
       },
       "format": "rgba8"
     }
-  }
+  },
+  "outputXyz": "global_xyz",
+  "outputVel": "global_vel",
+  "outputRgba": "global_rgba",
+  "cooperatingGroups": [
+    {
+      "group": "particles",
+      "role": "owner",
+      "resources": {
+        "global_xyz": "read-write",
+        "global_vel": "read-write",
+        "global_rgba": "read-write"
+      }
+    }
+  ],
+  "tiling": "none",
+  "tilingReason": "writes shared particle state buffers (global_xyz, global_vel, global_rgba)"
 }

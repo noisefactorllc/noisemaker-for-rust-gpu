@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 use super::*;
-use crate::compiler::{CompileOptions, compile_graph_from_validated};
+use crate::compiler::{CompileOptions, compile_graph, compile_graph_from_validated};
 use crate::registry::EffectEntry;
 
 const REFERENCE_HARNESS: &str = include_str!("differential/reference.mjs");
@@ -23,6 +23,35 @@ const FUZZ_CASES: &str = include_str!("differential/fuzz.mjs");
 
 /// The marker the harness scripts use for an `undefined` member or element.
 const UNDEF: &str = "\u{0}undefined";
+
+#[test]
+fn inline_starter_records_only_implicit_inputs() {
+    let registry = Registry::with_catalog();
+    let opts = CompileOptions::default();
+    for (call, expected_input, implicit_input) in [
+        ("cellularAutomata()", "node_2_out", Some("node_2_out")),
+        ("cellularAutomata(seedTex: read(o1))", "global_o1", None),
+    ] {
+        let source =
+            format!("search synth\nnoise().write(o1)\nnoise().{call}.write(o0)\nrender(o0)");
+        let graph = compile_graph(&source, &registry, &opts).unwrap();
+        let pass = graph
+            .get("passes")
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pass| {
+                pass.get("effectFunc").as_str() == Some("cellularAutomata")
+                    && pass.get("inputs").get("tex").as_str().is_some()
+            })
+            .unwrap();
+        assert_eq!(pass.get("inputs").get("tex").as_str(), Some(expected_input));
+        assert_eq!(
+            pass.get("inlineInputs").get("seedTex").as_str(),
+            implicit_input
+        );
+    }
+}
 
 #[test]
 fn patterns() {
@@ -231,6 +260,8 @@ fn run_cases(spec: &Value, ref_is_1x: bool) -> Vec<Value> {
                     if injected_legacy {
                         obj.remove("shaders");
                     }
+                    obj.remove("camera");
+                    obj.remove("gamut");
                     obj.remove("stepStateKeys");
                     obj.remove("elementKeys");
                     obj.remove("cooperatingBindings");

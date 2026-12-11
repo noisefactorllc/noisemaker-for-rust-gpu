@@ -960,6 +960,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut out = None;
     let mut legacy_1x = false;
+    let mut legacy_edition = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -968,19 +969,33 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 out = args.get(i).cloned();
             }
             "--legacy-1x" => legacy_1x = true,
+            "--legacy-edition" => {
+                i += 1;
+                legacy_edition = Some(args.get(i).ok_or("--legacy-edition needs a version")?);
+                legacy_1x = true;
+            }
             other => input = Some(other.to_owned()),
         }
         i += 1;
     }
     let (Some(input), Some(out_path)) = (input, out) else {
         return Err(
-            "usage: nm-program-state run <resolved.jsonl> --out <candidate.jsonl> [--legacy-1x]"
+            "usage: nm-program-state run <resolved.jsonl> --out <candidate.jsonl> [--legacy-1x | --legacy-edition <version>]"
                 .into(),
         );
     };
     set_legacy_1x_oracle(legacy_1x);
     let text = fs::read_to_string(&input).map_err(|e| format!("{input}: {e}"))?;
-    let registry = Rc::new(Registry::with_catalog());
+    let registry = Registry::with_catalog();
+    let registry = if let Some(version) = legacy_edition {
+        registry
+            .for_legacy_edition(version, None)
+            .map_err(|error| error.to_string())?
+            .0
+    } else {
+        registry
+    };
+    let registry = Rc::new(registry);
     let console = Rc::new(RecordingConsole::default());
     set_console(console.clone());
     let globals = Globals {

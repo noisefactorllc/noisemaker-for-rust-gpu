@@ -11,7 +11,7 @@
   ],
   "globals": {
     "angled": {
-      "type": "float",
+      "type": "int",
       "default": 0,
       "uniform": "angled",
       "min": -180,
@@ -162,5 +162,8 @@
       "height": "100%",
       "format": "rgba16f"
     }
-  }
+  },
+  "tiling": "none",
+  "tilingReason": "sorts pixels across full rows and columns of the image",
+  "loopLevel": "exact"
 }

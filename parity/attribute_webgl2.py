@@ -13,8 +13,9 @@ Pixel-identical means equal decoded RGBA, the test parity/sweep.py uses for
 EXACT. A timed case is accepted only when every one of its samples is.
 
 Usage: attribute_webgl2.py --ledger WEBGL2_LEDGER --webgpu-goldens DIR [--candidates DIR]
-Prints one WEBGL2-ATTRIBUTION line; exit 0 when every case passes or is
-attributed, 1 otherwise.
+Prints one WEBGL2-ATTRIBUTION line. Its counts distinguish recorded experimental
+exclusions from passes and attributed differences. Exit 0 when every runnable
+case passes or is attributed, 1 otherwise.
 """
 import argparse
 import json
@@ -49,12 +50,15 @@ def pairs(row, goldens, candidates):
 
 
 def attribute(rows, goldens, candidates):
-    counts = {"cases": len(rows), "pass": 0, "attributed": 0, "unattributed": 0, "missing": 0}
+    counts = {"cases": len(rows), "pass": 0, "attributed": 0, "unattributed": 0, "missing": 0,
+              "excluded_experimental": 0}
     unattributed, missing = [], []
     for row in rows:
         bucket = row.get("bucket", row.get("verdict"))
         if bucket in PASSING:
             counts["pass"] += 1
+        elif bucket == "EXCLUDED-EXPERIMENTAL":
+            counts["excluded_experimental"] += 1
         elif bucket == "MISSING":
             counts["missing"] += 1
             missing.append(row["program"])

@@ -1,0 +1,60 @@
+{
+  "cnd_caustic": {
+    "status": "legacy-edition",
+    "migrationDirective": "shaders 1",
+    "edition": "1.5.3",
+    "referenceRevision": "24250c8c69610017b1413ccb9dc29a627663a790"
+  },
+  "cnd_moodscape": {
+    "status": "legacy-edition",
+    "migrationDirective": "shaders 1",
+    "edition": "1.5.3",
+    "referenceRevision": "24250c8c69610017b1413ccb9dc29a627663a790"
+  },
+  "cnd_noise3d": {
+    "status": "legacy-edition",
+    "migrationDirective": "shaders 1",
+    "edition": "1.5.3",
+    "referenceRevision": "24250c8c69610017b1413ccb9dc29a627663a790"
+  },
+  "heightGrid_billboard": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)"
+  },
+  "heightGrid_billboard_alpha": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)"
+  },
+  "heightGrid_pointsRender_perspective": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 70, height: 2)"
+  },
+  "meshRenderCustom": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 1.25)"
+  },
+  "meshRenderParams": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 1.538462)"
+  },
+  "meshRenderWireframe": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)"
+  },
+  "splat": {
+    "status": "legacy-edition",
+    "migrationDirective": "shaders 1",
+    "edition": "1.5.3",
+    "referenceRevision": "24250c8c69610017b1413ccb9dc29a627663a790"
+  },
+  "threejs_mesh": {
+    "status": "excluded-experimental",
+    "migrationDirective": "camera(pos: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)"
+  },
+  "threejs_splat": {
+    "status": "legacy-edition",
+    "migrationDirective": "shaders 1",
+    "edition": "1.5.3",
+    "referenceRevision": "24250c8c69610017b1413ccb9dc29a627663a790"
+  }
+}

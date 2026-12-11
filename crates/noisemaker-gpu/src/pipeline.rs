@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use indexmap::IndexMap;
+use noisemaker_dsl::discrete_int::is_runtime_integer_function;
 use noisemaker_dsl::js::{math_max, math_min, math_round, parse_float};
+use noisemaker_dsl::shaders_pragma::is_legacy_1x_edition;
 use noisemaker_dsl::{Object, Value};
 use noisemaker_input::globals::{
     EMPTY_NOTE_GRID, InputGlobals, MIDI_NOTE_GRID_HEIGHT, MIDI_NOTE_GRID_WIDTH, NoteGridUpload,
@@ -20,7 +22,8 @@ use noisemaker_input::globals::{
 
 use crate::automation::{
     AudioInputRequirements, AutomationContext, ExternalState, SharedAudioState, SharedMidiState,
-    audio_input_requirements, is_automation_value, resolve_uniform_value,
+    audio_input_requirements, is_automation_value, resolve_integer_function,
+    resolve_uniform_value_for_edition,
 };
 use crate::backend::{Capabilities, FrameState, PixelData, TextureSnapshot, WebGpuBackend};
 use crate::diagnostics::{DiagnosticCollector, codes};
@@ -32,6 +35,8 @@ use crate::hooks::{
 use crate::jsre::JsRegex;
 use crate::jsv::{strict_equals, to_js_string, to_number};
 use crate::preflight::{PreflightReport, mrt_format_bytes, preflight_effect};
+use crate::simulation_clock::SimulationClock;
+use crate::simulation_plan::{self, SimulationPlan};
 use crate::sink::{CUBE_FACE_BASES, CanvasSink, SinkDescriptor, SinkManager};
 
 /// Pipeline construction options.
@@ -164,6 +169,11 @@ pub struct Pipeline {
     pub frame_index: f64,
     pub last_time: f64,
     has_time_reference: bool,
+    simulation: Option<SimulationPlan>,
+    simulation_clock: SimulationClock,
+    step_surface_start: HashMap<String, (String, String)>,
+    draw_surface_start: HashMap<String, (String, String)>,
+    loop_running: bool,
     /// Global surfaces by name (a `Map`: insertion ordered).
     pub surfaces: IndexMap<String, Surface>,
     mip_targets: Vec<String>,
@@ -295,6 +305,11 @@ impl Pipeline {
             frame_index: 0.0,
             last_time: 0.0,
             has_time_reference: false,
+            simulation: None,
+            simulation_clock: SimulationClock::new(10.0),
+            step_surface_start: HashMap::new(),
+            draw_surface_start: HashMap::new(),
+            loop_running: false,
             surfaces: IndexMap::new(),
             mip_targets: Vec::new(),
             global_uniforms: Object::new(),
@@ -385,6 +400,8 @@ impl Pipeline {
     /// old graph.
     pub fn swap_graph(&mut self, graph: Graph) {
         self.graph = graph;
+        self.simulation = None;
+        self.simulation_clock.reset();
         self.viewport_cache.clear();
     }
 
@@ -393,6 +410,7 @@ impl Pipeline {
     pub(crate) fn recompile_graph(&mut self, graph: Graph) -> Result<(), RenderError> {
         self.poll_async_effects()?;
         let previous_graph = std::mem::replace(&mut self.graph, graph);
+        let previous_simulation = self.simulation.take();
         let previous_surfaces = self.surfaces.clone();
         let previous_aliases = self.texture_aliases.clone();
         let previous_mips = self.mip_targets.clone();
@@ -420,6 +438,7 @@ impl Pipeline {
         self.backend.finish_resource_update(prepared.is_ok());
         if let Err(error) = prepared {
             self.graph = previous_graph;
+            self.simulation = previous_simulation;
             self.surfaces = previous_surfaces;
             self.texture_aliases = previous_aliases;
             self.mip_targets = previous_mips;
@@ -427,6 +446,7 @@ impl Pipeline {
             self.warned_volume_clamps = previous_volume_warnings;
             return Err(error);
         }
+        self.simulation_clock.reset();
         self.viewport_cache.clear();
         self.restart_async_effects();
         self.init_lifecycle_effects();
@@ -441,6 +461,7 @@ impl Pipeline {
     /// `setAnimationDuration(seconds)`.
     pub fn set_animation_duration(&mut self, seconds: f64) {
         self.animation_duration = seconds;
+        self.simulation_clock.set_loop_duration(seconds);
     }
 
     /// `setMidiState(midiState)`.
@@ -509,6 +530,7 @@ impl Pipeline {
 
     /// `resize(width, height)`: (re)create surfaces and textures for the new size.
     pub fn resize(&mut self, width: f64, height: f64) -> Result<(), RenderError> {
+        let previous = self.simulation_texture_records();
         self.width = width;
         self.height = height;
         self.sink_descriptor.width = width;
@@ -518,6 +540,7 @@ impl Pipeline {
         self.refresh_mip_targets();
         let defaults = self.collect_default_uniforms();
         self.recreate_textures(&defaults)?;
+        self.reset_clock_if_textures_changed(previous);
         self.init_async_effects()?;
         self.init_lifecycle_effects();
         Ok(())
@@ -617,20 +640,19 @@ impl Pipeline {
             if !key.is_truthy() || !node.is_truthy() {
                 continue;
             }
-            let node = to_js_string(node);
-            if !seen.insert(node.clone()) {
-                continue;
-            }
             let key = to_js_string(key);
             if self
                 .effects
                 .get(&key)
                 .and_then(|e| e.async_init.as_ref())
-                .is_none()
+                .is_none_or(|hook| !hook.applies_to_pass(p))
             {
                 continue;
             }
-            starts.push((node, key));
+            let node = to_js_string(node);
+            if seen.insert(node.clone()) {
+                starts.push((node, key));
+            }
         }
         for (node, key) in starts {
             let params = self.global_uniforms.clone();
@@ -658,7 +680,11 @@ impl Pipeline {
             let Some(effect) = self.effects.get(&key) else {
                 continue;
             };
-            if effect.async_init.is_none() {
+            if effect
+                .async_init
+                .as_ref()
+                .is_none_or(|hook| !hook.applies_to_pass(p))
+            {
                 continue;
             }
             let uniforms = pass::uniforms(p);
@@ -697,7 +723,13 @@ impl Pipeline {
         let Some(effect) = self.effects.get(effect_key) else {
             return;
         };
-        if effect.async_init.is_none() {
+        if effect.async_init.as_ref().is_none_or(|hook| {
+            !self.graph.passes.iter().any(|pass| {
+                pass::get(pass, "nodeId").as_str() == Some(node_id)
+                    && pass::get(pass, "effectKey").as_str() == Some(effect_key)
+                    && hook.applies_to_pass(pass)
+            })
+        }) {
             return;
         }
         let globals = effect.globals.clone();
@@ -1309,12 +1341,139 @@ impl Pipeline {
         !matches!(spec, Value::Number(_))
     }
 
+    fn ensure_simulation_plan(&mut self) -> Result<(), RenderError> {
+        if self.simulation.is_some() {
+            return Ok(());
+        }
+        if is_legacy_1x_edition(self.graph.extra.get_or_undefined("shaders").as_str()) {
+            self.simulation = Some(SimulationPlan::default());
+            return Ok(());
+        }
+
+        let passes = self.graph.passes.clone();
+        let textures = self.graph.textures.clone().unwrap_or_default();
+        let defaults = self.collect_default_uniforms();
+        let covers = passes
+            .iter()
+            .map(|pass| self.viewport_covers_outputs(pass, &textures, &defaults))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut covers = covers.into_iter();
+        let plan = SimulationPlan::analyze(
+            &passes,
+            |_| covers.next().unwrap_or(false),
+            |id| {
+                textures.get(id).is_some_and(|spec| {
+                    matches!(spec.get_or_undefined("mipmaps"), Value::Bool(true))
+                })
+            },
+        )
+        .map_err(|error| RenderError::Js(format!("Error: {error}")))?;
+        self.simulation = Some(plan);
+        Ok(())
+    }
+
+    fn viewport_covers_outputs(
+        &mut self,
+        pass: &Object,
+        textures: &IndexMap<String, Object>,
+        defaults: &Object,
+    ) -> Result<bool, RenderError> {
+        if pass.get_or_undefined("clear").is_truthy() {
+            return Ok(false);
+        }
+        let Some(viewport) = pass.get_or_undefined("viewport").as_object() else {
+            return Ok(false);
+        };
+        for key in ["x", "y"] {
+            let origin = viewport.get_or_undefined(key);
+            if !origin.is_nullish() && origin.as_f64() != Some(0.0) {
+                return Ok(false);
+            }
+        }
+        let dimension = |long, short| {
+            let value = viewport.get_or_undefined(long);
+            if value.is_nullish() {
+                viewport.get_or_undefined(short)
+            } else {
+                value
+            }
+        };
+        let width = dimension("width", "w");
+        let height = dimension("height", "h");
+        if width.is_undefined() || height.is_undefined() {
+            return Ok(false);
+        }
+        let mut scoped = defaults.clone();
+        if let Some(uniforms) = pass::uniforms(pass) {
+            for (key, value) in uniforms.iter() {
+                scoped.insert(key.clone(), value.clone());
+            }
+        }
+        let width = self.resolve_dimension(width, self.width, &scoped)?;
+        let height = self.resolve_dimension(height, self.height, &scoped)?;
+        let mut outputs = simulation_plan::outputs(pass).peekable();
+        if outputs.peek().is_none() {
+            return Ok(false);
+        }
+        for id in outputs {
+            let Some(spec) = id.as_str().and_then(|id| textures.get(id)) else {
+                return Ok(false);
+            };
+            if self.resolve_dimension(spec.get_or_undefined("width"), self.width, defaults)?
+                != width
+                || self.resolve_dimension(spec.get_or_undefined("height"), self.height, defaults)?
+                    != height
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn simulation_texture_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        let Some(plan) = &self.simulation else {
+            return ids;
+        };
+        for key in &plan.clear_keys {
+            if let Some(name) = key.strip_prefix("global:") {
+                if let Some(surface) = self.surfaces.get(name) {
+                    ids.extend(surface.read.clone());
+                    ids.extend(surface.write.clone());
+                }
+            } else {
+                ids.push(key.clone());
+            }
+        }
+        ids
+    }
+
+    fn simulation_texture_records(&self) -> Vec<(String, wgpu::Texture)> {
+        self.simulation_texture_ids()
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), self.backend.textures.get(&id)?.handle.clone())))
+            .collect()
+    }
+
+    fn reset_clock_if_textures_changed(&mut self, previous: Vec<(String, wgpu::Texture)>) {
+        if previous.iter().any(|(id, handle)| {
+            self.backend
+                .textures
+                .get(id)
+                .is_none_or(|texture| texture.handle != *handle)
+        }) {
+            self.simulation_clock.reset();
+        }
+    }
+
     /// `recreateTextures(uniforms)`: (re)allocate every graph texture whose resolved
     /// size or format changed.
     pub fn recreate_textures(&mut self, uniforms: &Object) -> Result<(), RenderError> {
+        self.ensure_simulation_plan()?;
         let Some(textures) = self.graph.textures.clone() else {
             return Ok(());
         };
+        let previous_simulation = self.simulation_texture_records();
         let previous = std::mem::take(&mut self.texture_aliases);
         self.texture_aliases = if self.texture_pooling {
             self.build_texture_pooling_plan()
@@ -1408,6 +1567,7 @@ impl Pipeline {
         }
         self.apply_texture_aliases();
         self.refresh_mip_targets();
+        self.reset_clock_if_textures_changed(previous_simulation);
         Ok(())
     }
 
@@ -1456,6 +1616,13 @@ impl Pipeline {
         let mut groups: IndexMap<String, Vec<String>> = IndexMap::new();
         for (tex_id, physical) in allocations {
             if !physical.is_truthy() || !textures.contains_key(tex_id) {
+                continue;
+            }
+            if self
+                .simulation
+                .as_ref()
+                .is_some_and(|plan| plan.held_textures.contains(tex_id))
+            {
                 continue;
             }
             if tex_id.starts_with("global") {
@@ -1813,7 +1980,10 @@ impl Pipeline {
             if i == source {
                 continue;
             }
-            let inherits = pass::get(other, "inheritsVolumeSize").is_truthy();
+            let inherits_size = (uniform_name == "volumeSize"
+                && pass::get(other, "inheritsVolumeSize").is_truthy())
+                || (uniform_name == "stateSize"
+                    && pass::get(other, "inheritsStateSize").is_truthy());
             let Some(uniforms) = pass::uniforms_mut(other) else {
                 continue;
             };
@@ -1821,7 +1991,7 @@ impl Pipeline {
                 continue;
             }
             uniforms.insert(scoped_name, value.clone());
-            if uniform_name == "volumeSize" && inherits && uniforms.contains_key(uniform_name) {
+            if inherits_size && uniforms.contains_key(uniform_name) {
                 uniforms.insert(uniform_name, value.clone());
             }
         }
@@ -1984,8 +2154,32 @@ impl Pipeline {
 
     /// `syncTime(time)`.
     pub fn sync_time(&mut self, time: f64) {
+        self.set_time_reference(time);
+        self.simulation_clock.seek(time);
+    }
+
+    fn set_time_reference(&mut self, time: f64) {
         self.last_time = time;
         self.has_time_reference = true;
+    }
+
+    /// Tell the simulation whether the host is playing or paused.
+    pub fn set_loop_running(&mut self, running: bool) {
+        self.loop_running = running;
+        self.simulation_clock.clear_edit();
+    }
+
+    /// Let a paused simulation reflect an edited parameter on its next render.
+    pub fn mark_edit(&mut self) {
+        self.simulation_clock.mark_edit();
+    }
+
+    pub(crate) fn has_simulation(&mut self) -> Result<bool, RenderError> {
+        self.ensure_simulation_plan()?;
+        Ok(self
+            .simulation
+            .as_ref()
+            .is_some_and(|plan| !plan.step_passes.is_empty()))
     }
 
     /// `render(time)`: execute one frame at normalized time `time`.
@@ -1995,6 +2189,12 @@ impl Pipeline {
         }
         self.run_due_async_regens()?;
         self.poll_async_effects()?;
+        if self.has_simulation()? {
+            let plan = self.simulation.take().expect("simulation plan checked");
+            let result = self.render_simulation(time, &plan);
+            self.simulation = Some(plan);
+            return result;
+        }
         let mut delta = if self.has_time_reference {
             time - self.last_time
         } else {
@@ -2003,10 +2203,29 @@ impl Pipeline {
         if delta < 0.0 {
             delta += 1.0;
         }
-        self.sync_time(time);
+        self.set_time_reference(time);
         self.update_global_uniforms(time, delta);
         self.invoke_update_hooks(time, delta);
+        self.prepare_frame_bindings();
 
+        self.backend.begin_frame();
+        let context = AutomationContext::now();
+        let mut pass_count = 0usize;
+        for i in 0..self.graph.passes.len() {
+            if let Err(e) = self.render_pass(i, time, context, &mut pass_count, None) {
+                self.backend.abandon_frame();
+                return Err(e);
+            }
+        }
+
+        self.finish_render();
+        self.swap_buffers();
+        self.last_pass_count = pass_count;
+        self.frame_index += 1.0;
+        Ok(())
+    }
+
+    fn prepare_frame_bindings(&mut self) {
         self.frame_read_textures.clear();
         self.frame_write_textures.clear();
         for (name, surface) in &self.surfaces {
@@ -2015,17 +2234,122 @@ impl Pipeline {
             self.frame_write_textures
                 .insert(name.clone(), surface.write.clone());
         }
+    }
+
+    fn render_simulation(&mut self, time: f64, plan: &SimulationPlan) -> Result<(), RenderError> {
+        let advance = self.simulation_clock.advance(time, !self.loop_running);
+        self.set_time_reference(time);
+        self.update_global_uniforms(time, advance.delta_time);
+        self.invoke_update_hooks(time, advance.delta_time);
+        self.prepare_frame_bindings();
+
+        if advance.start {
+            self.step_surface_start.clear();
+            self.draw_surface_start.clear();
+        }
+        let previous_draw = std::mem::take(&mut self.draw_surface_start);
+        self.draw_surface_start = self.swap_phase_surfaces(&plan.draw_surfaces, previous_draw);
 
         self.backend.begin_frame();
         let context = AutomationContext::now();
         let mut pass_count = 0usize;
-        for i in 0..self.graph.passes.len() {
-            if let Err(e) = self.render_pass(i, time, context, &mut pass_count) {
-                self.backend.abandon_frame();
-                return Err(e);
+        let mut written = HashSet::new();
+        let step_size = self.simulation_clock.step_size();
+        let first_step = self.simulation_clock.steps_since_start() - advance.steps.len() as u64;
+        let result = (|| {
+            for (offset, step) in advance.steps.into_iter().enumerate() {
+                let previous_step = std::mem::take(&mut self.step_surface_start);
+                self.step_surface_start =
+                    self.swap_phase_surfaces(&plan.step_surfaces, previous_step);
+                let step_time = self.simulation_clock.step_time(step);
+                self.set_frame_time(step_time, step_size, first_step as f64 + offset as f64);
+                for &pass in &plan.step_passes {
+                    self.render_pass(
+                        pass,
+                        step_time,
+                        context,
+                        &mut pass_count,
+                        Some(&mut written),
+                    )?;
+                }
             }
+
+            self.set_frame_time(time, advance.delta_time, self.frame_index);
+            for pass in 0..self.graph.passes.len() {
+                if plan.step_passes.binary_search(&pass).is_err() {
+                    self.render_pass(pass, time, context, &mut pass_count, Some(&mut written))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // The reference submits steps already recorded and leaves the surfaces unpublished.
+            self.backend.end_frame();
+            return Err(error);
         }
 
+        self.finish_render();
+        for (name, surface) in self.surfaces.iter_mut() {
+            surface.current_frame = Some(self.frame_index);
+            if written.contains(name)
+                && let Some(Some(read)) = self.frame_read_textures.get(name)
+                && let Some(Some(write)) = self.frame_write_textures.get(name)
+            {
+                surface.read = Some(read.clone());
+                surface.write = Some(write.clone());
+            }
+        }
+        self.last_pass_count = pass_count;
+        self.frame_index += 1.0;
+        Ok(())
+    }
+
+    fn set_frame_time(&mut self, time: f64, delta: f64, frame: f64) {
+        self.global_uniforms.insert("time", Value::Number(time));
+        self.global_uniforms
+            .insert("deltaTime", Value::Number(delta));
+        self.global_uniforms.insert("frame", Value::Number(frame));
+    }
+
+    fn swap_phase_surfaces(
+        &mut self,
+        names: &HashSet<String>,
+        mut previous: HashMap<String, (String, String)>,
+    ) -> HashMap<String, (String, String)> {
+        previous.retain(|name, _| names.contains(name));
+        for name in names {
+            let persistent = self
+                .graph
+                .textures
+                .as_ref()
+                .and_then(|textures| textures.get(&format!("global_{name}")))
+                .is_some_and(|spec| {
+                    matches!(spec.get_or_undefined("persistent"), Value::Bool(true))
+                });
+            if is_state_surface(name) || self.feedback_surfaces.contains(name) || persistent {
+                previous.remove(name);
+                continue;
+            }
+            let (Some(Some(read)), Some(Some(write))) = (
+                self.frame_read_textures.get_mut(name),
+                self.frame_write_textures.get_mut(name),
+            ) else {
+                previous.remove(name);
+                continue;
+            };
+            if let Some((prior_read, prior_write)) = previous.get(name)
+                && ((read == prior_read && write == prior_write)
+                    || (read == prior_write && write == prior_read))
+            {
+                *read = prior_write.clone();
+                *write = prior_read.clone();
+            }
+            previous.insert(name.clone(), (read.clone(), write.clone()));
+        }
+        previous
+    }
+
+    fn finish_render(&mut self) {
         if !self.mip_targets.is_empty() {
             let targets = self.mip_targets.clone();
             self.backend.generate_mipmaps(&targets);
@@ -2049,10 +2373,6 @@ impl Pipeline {
                 self.last_presented = Some(present);
             }
         }
-        self.swap_buffers();
-        self.last_pass_count = pass_count;
-        self.frame_index += 1.0;
-        Ok(())
     }
 
     /// One iteration of `render()`'s pass loop.
@@ -2062,12 +2382,13 @@ impl Pipeline {
         time: f64,
         context: AutomationContext,
         pass_count: &mut usize,
+        written_surfaces: Option<&mut HashSet<String>>,
     ) -> Result<(), RenderError> {
         let has_viewport = !pass::get(&self.graph.passes[index], "viewport").is_undefined();
         if has_viewport {
             self.resolve_pass_viewport(index, false)?;
         }
-        let uses_proxy = self.resolve_pass_uniforms(index, time, context);
+        let uses_proxy = self.resolve_pass_uniforms(index, time, context)?;
         if has_viewport && uses_proxy {
             self.resolve_pass_viewport(index, true)?;
         } else if has_viewport {
@@ -2083,6 +2404,9 @@ impl Pipeline {
             if let Some(runtime) = self.runtime_uniforms.get(&key) {
                 current = Self::with_runtime_uniforms(&current, runtime);
             }
+        }
+        if !is_legacy_1x_edition(self.graph.extra.get_or_undefined("shaders").as_str()) {
+            crate::view_uniforms::convert_rotation(&mut current);
         }
         if self.should_skip_pass(&current) {
             return Ok(());
@@ -2101,6 +2425,11 @@ impl Pipeline {
                 self.adopt_iteration_bindings(&current);
             }
             iter += 1.0;
+        }
+        if iter > 0.0
+            && let Some(written) = written_surfaces
+        {
+            written.extend(simulation_plan::outputs(&current).filter_map(parse_global_name));
         }
         Ok(())
     }
@@ -2171,6 +2500,18 @@ impl Pipeline {
         };
         g.insert("renderScale", Value::Number(scale));
 
+        let camera = self.graph.extra.get_or_undefined("camera");
+        if camera.get("source").as_str() == Some("default")
+            && !is_legacy_1x_edition(self.graph.extra.get_or_undefined("shaders").as_str())
+        {
+            crate::view_uniforms::write_default_view(
+                g,
+                camera.get("fields"),
+                [self.width, self.height],
+                self.tile_offset.zip(self.full_resolution),
+            );
+        }
+
         // Typed arrays (Float32Array) are objects, not arrays, to the packers.
         let typed_array = |data: &[f32]| {
             Value::Object(
@@ -2239,23 +2580,41 @@ impl Pipeline {
         index: usize,
         time: f64,
         context: AutomationContext,
-    ) -> bool {
+    ) -> Result<bool, RenderError> {
         let original = &self.graph.passes[index];
         let Some(uniforms) = pass::uniforms(original) else {
-            return false;
+            return Ok(false);
         };
         if !pass::get(original, "uniforms").is_truthy() {
-            return false;
+            return Ok(false);
         }
         // Clear (to undefined, keeping the keys) and refill.
         for value in self.resolved_uniforms.values_mut() {
             *value = Value::Undefined;
         }
         let specs = pass::get(original, "uniformSpecs");
+        let legacy_edition =
+            is_legacy_1x_edition(self.graph.extra.get_or_undefined("shaders").as_str());
         let mut has_oscillators = false;
         for (name, value) in uniforms.iter() {
             let spec = specs.get(name);
-            match resolve_uniform_value(value, time, spec, &self.external_state, context) {
+            let sizes_texture = pass::get(original, "scopedParams").get(name).is_truthy()
+                || (name == "stateSize" && pass::get(original, "inheritsStateSize").is_truthy())
+                || (name == "volumeSize" && pass::get(original, "inheritsVolumeSize").is_truthy());
+            let resolved =
+                if !sizes_texture && is_runtime_integer_function(value, spec, legacy_edition) {
+                    resolve_integer_function(value, spec, &self.global_uniforms).map(Some)
+                } else {
+                    resolve_uniform_value_for_edition(
+                        value,
+                        time,
+                        spec,
+                        &self.external_state,
+                        context,
+                        legacy_edition,
+                    )
+                };
+            match resolved.map_err(RenderError::Dsl)? {
                 Some(resolved) => {
                     self.resolved_uniforms.insert(name.clone(), resolved);
                     has_oscillators = true;
@@ -2270,7 +2629,7 @@ impl Pipeline {
             }
         }
         if !has_oscillators {
-            return false;
+            return Ok(false);
         }
         let proxy = &mut self.oscillator_pass_proxy;
         for key in [
@@ -2302,7 +2661,7 @@ impl Pipeline {
             Value::Object(std::mem::take(&mut self.resolved_uniforms)),
         );
         self.resolved_uniforms = proxy_uniforms;
-        true
+        Ok(true)
     }
 
     /// `shouldSkipPass(pass)`: `skipIf` (any match skips) and `runIf` (any

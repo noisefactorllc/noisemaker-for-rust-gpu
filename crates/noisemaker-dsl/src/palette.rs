@@ -14,7 +14,6 @@
 //! the classicNoisedeck convention (0 = none, 1 = hsv, 2 = oklab, 3 = rgb).
 
 use crate::error::JsError;
-use crate::js::to_number;
 use crate::value::{Object, Value};
 
 /// One preset of the reference `PALETTES` table: `{ amp, freq, offset, phase, mode }`.
@@ -477,24 +476,13 @@ fn vec3(v: [f64; 3]) -> Value {
 
 /// `expandPalette(index)` for a number `index`.
 ///
-/// Returns `Ok(None)` when `index` is out of range (`index <= 0 ||
-/// index > PALETTES.length`, which is also false for NaN), otherwise the uniform
-/// values `{ paletteOffset, paletteAmp, paletteFreq, palettePhase, paletteMode }`
-/// (fresh arrays, in the reference's member order). Like the reference, an index
-/// in range that is not an integer (or NaN) reads `PALETTES[index - 1]` as
-/// `undefined` and throws the TypeError the reference throws.
+/// Returns the palette uniforms for an in-range integer, and `Ok(None)`
+/// for all other indices.
 pub fn expand_palette(index: f64) -> Result<Option<Object>, JsError> {
-    if index <= 0.0 || index > PALETTES.len() as f64 {
+    if index.fract() != 0.0 || index <= 0.0 || index > PALETTES.len() as f64 {
         return Ok(None);
     }
-    // PALETTES[index - 1]: only an integral key names an element.
-    let position = index - 1.0;
-    if position.fract() != 0.0 || !(0.0..PALETTES.len() as f64).contains(&position) {
-        return Err(JsError::type_error(
-            "Cannot read properties of undefined (reading 'offset')",
-        ));
-    }
-    let entry = &PALETTES[position as usize];
+    let entry = &PALETTES[index as usize - 1];
     let mut out = Object::new();
     out.insert("paletteOffset", vec3(entry.offset));
     out.insert("paletteAmp", vec3(entry.amp));
@@ -504,11 +492,12 @@ pub fn expand_palette(index: f64) -> Result<Option<Object>, JsError> {
     Ok(Some(out))
 }
 
-/// `expandPalette(value)` for any argument, with the reference's implicit numeric
-/// coercion (the runtime's parameter application passes the converted parameter
-/// value through unchanged, whatever its type).
+/// `expandPalette(value)` accepts only numeric arguments.
 pub fn expand_palette_value(index: &Value) -> Result<Option<Object>, JsError> {
-    expand_palette(to_number(index))
+    match index {
+        Value::Number(index) => expand_palette(*index),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -527,19 +516,20 @@ mod tests {
             Value::Object(first).to_json().unwrap(),
             r#"{"paletteOffset":[0.93,0.97,0.52],"paletteAmp":[0.76,0.88,0.37],"paletteFreq":[1,1,1],"palettePhase":[0.21,0.41,0.56],"paletteMode":3}"#
         );
-        let err = JsError::type_error("Cannot read properties of undefined (reading 'offset')");
-        assert_eq!(expand_palette(1.5), Err(err.clone()));
-        assert_eq!(expand_palette(f64::NAN), Err(err.clone()));
-        assert_eq!(expand_palette_value(&Value::Undefined), Err(err));
-        assert_eq!(expand_palette_value(&Value::Null), Ok(None));
-        assert_eq!(expand_palette_value(&Value::from("2")), expand_palette(2.0));
+        assert_eq!(expand_palette(1.5), Ok(None));
+        assert_eq!(expand_palette(f64::NAN), Ok(None));
+        for index in [
+            Value::Undefined,
+            Value::Null,
+            Value::from("2"),
+            Value::Array(vec![Value::from(3.0)]),
+            Value::Bool(true),
+        ] {
+            assert_eq!(expand_palette_value(&index), Ok(None));
+        }
         assert_eq!(
-            expand_palette_value(&Value::Array(vec![Value::from(3.0)])),
-            expand_palette(3.0)
-        );
-        assert_eq!(
-            expand_palette_value(&Value::Bool(true)),
-            expand_palette(1.0)
+            expand_palette_value(&Value::Number(2.0)),
+            expand_palette(2.0)
         );
     }
 

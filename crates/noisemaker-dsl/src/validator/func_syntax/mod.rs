@@ -124,8 +124,11 @@
 //! 32767 capturing groups per regular expression, whose nesting has its own
 //! undecided depth.
 
+mod numeric;
 mod regexp;
 pub(crate) mod unicode;
+
+pub use numeric::evaluate_numeric_expression;
 
 use std::collections::{HashMap, HashSet};
 

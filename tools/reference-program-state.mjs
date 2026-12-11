@@ -62,7 +62,7 @@
 // Usage:
 //   node tools/reference-program-state.mjs run <suite.json>... --resolved R --expected E [--only substring]
 
-import { closeSync, openSync, readFileSync, readdirSync, writeSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readdirSync, realpathSync, writeSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -70,7 +70,7 @@ import { bootstrapReference } from './reference-oracle.mjs'
 import { stableContracts, stableContractForFile } from './stable-contracts.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const REFERENCE_ROOT = resolve(process.env.NM_REFERENCE_ROOT)
+const REFERENCE_ROOT = realpathSync(process.env.NM_REFERENCE_ROOT)
 const SHADERS = join(REFERENCE_ROOT, 'shaders')
 const TAG = '$js'
 

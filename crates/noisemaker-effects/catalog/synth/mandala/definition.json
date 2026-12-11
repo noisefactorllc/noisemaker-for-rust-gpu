@@ -234,5 +234,7 @@
   "openCategories": [
     "general",
     "layers"
-  ]
+  ],
+  "tiling": "exact",
+  "loopLevel": "exact"
 }

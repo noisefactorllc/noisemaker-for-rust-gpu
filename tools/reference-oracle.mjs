@@ -52,6 +52,7 @@ export async function bootstrapReference () {
   // which is still empty here.)
   const { stdEnums } = await import(pathToFileURL(join(SHADERS, 'src', 'lang', 'std_enums.js')).href)
   const { registerEffectAlias } = await import(pathToFileURL(join(SHADERS, 'src', 'lang', 'effectAliases.js')).href)
+  const { registerParamAliases } = await import(pathToFileURL(join(SHADERS, 'src', 'lang', 'paramAliases.js')).href)
   const manifest = JSON.parse(readFileSync(join(EFFECTS, 'manifest.json'), 'utf8'))
 
   // loadManifest(): starter ops from the manifest, then the standard enums.
@@ -122,10 +123,12 @@ export async function bootstrapReference () {
             min: spec.min,
             max: spec.max,
             uniform: spec.uniform,
-            choices: spec.choices
+            choices: spec.choices,
+            ...(spec.inheritsSeed && { inheritsSeed: true })
           }
         })
         registerOp(`${namespace}.${instance.func}`, { name: instance.func, args })
+        if (instance.paramAliases) registerParamAliases(`${namespace}.${instance.func}`, instance.paramAliases)
         if (instance.hidden && instance.deprecatedBy) registerEffectAlias(`${namespace}.${instance.func}`, instance.deprecatedBy)
         if (Object.keys(choicesToRegister).length > 0) await mergeIntoEnums(choicesToRegister)
       }

@@ -65,7 +65,7 @@
       }
     },
     "angle": {
-      "type": "float",
+      "type": "int",
       "default": 0,
       "min": 0,
       "max": 360,
@@ -78,7 +78,7 @@
       }
     },
     "repeat": {
-      "type": "float",
+      "type": "int",
       "default": 2,
       "min": 1,
       "max": 10,
@@ -112,5 +112,8 @@
         "fragColor": "outputTex"
       }
     }
-  ]
+  ],
+  "tiling": "none",
+  "tilingReason": "applies whole-frame symmetry, rotation, and scale tiling over the input image",
+  "loopLevel": "exact"
 }

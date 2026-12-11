@@ -267,14 +267,12 @@ pub fn is_reserved_keyword(name: &str) -> bool {
     RESERVED_KEYWORDS.iter().any(|(k, _)| *k == name)
 }
 
-/// `keywords[lexeme]` when truthy: an own keyword, or an inherited
-/// `Object.prototype` member (see [`InheritedMember`]).
+/// Looks up a keyword without including inherited object members.
 fn keyword_lookup(lexeme: &str) -> Option<TokenType> {
     RESERVED_KEYWORDS
         .iter()
         .find(|(k, _)| *k == lexeme)
         .map(|(_, t)| *t)
-        .or_else(|| InheritedMember::lookup(lexeme).map(TokenType::Inherited))
 }
 
 // --- tokens -------------------------------------------------------------------
@@ -501,6 +499,11 @@ fn is_letter(c: Option<u16>) -> bool {
     matches!(c, Some(c) if (unit(b'a')..=unit(b'z')).contains(&c) || (unit(b'A')..=unit(b'Z')).contains(&c))
 }
 
+/// `isIdentifierPart(c)`: a letter, a digit, or `_`.
+fn is_identifier_part(c: Option<u16>) -> bool {
+    is_letter(c) || is_digit(c) || c == Some(unit(b'_'))
+}
+
 /// `/[0-9a-fA-F]/.test(c)`.
 fn is_hex_digit(c: u16) -> bool {
     (unit(b'0')..=unit(b'9')).contains(&c)
@@ -613,22 +616,29 @@ impl<'a> Lexer<'a> {
 
     /// A reference token (`vol0`, `geo0`, ...): `prefix_len` letters already
     /// matched, then the digits.
+    /// Scan `prefix_len` chars plus digits as a reference token. Returns false,
+    /// adding nothing, when the text continues as an identifier: `o1x` and
+    /// `vol1x` are names, not surface references.
     fn scan_reference(
         &mut self,
         kind: TokenType,
         prefix_len: usize,
         start_line: usize,
         start_col: usize,
-    ) {
+    ) -> bool {
         let i = self.i;
         let mut j = i + prefix_len;
         while j < self.src.len() && is_digit(self.at(j)) {
             j += 1;
         }
+        if j < self.src.len() && is_identifier_part(self.at(j)) {
+            return false;
+        }
         let lexeme = utf16_string(&self.src[i..j]);
         self.add(kind, lexeme, start_line, start_col, j);
         self.col += j - i;
         self.i = j;
+        true
     }
 
     /// One-character punctuation token.
@@ -712,17 +722,19 @@ impl<'a> Lexer<'a> {
                 while j < len && is_digit(self.at(j)) {
                     j += 1;
                 }
-                let lexeme = utf16_string(&src[i..j]);
-                let token_type = if ch == unit(b'o') {
-                    TokenType::OutputRef
-                } else {
-                    TokenType::SourceRef
-                };
-                let is_member_segment = self.tokens.last().map(|t| t.kind) == Some(TokenType::Dot);
-                // /^o[0-7]$/
-                let in_range = j - i == 2 && (unit(b'0')..=unit(b'7')).contains(&src[i + 1]);
-                if token_type == TokenType::OutputRef && !is_member_segment && !in_range {
-                    return Err(self.fail(
+                if !is_identifier_part(self.at(j)) {
+                    let lexeme = utf16_string(&src[i..j]);
+                    let token_type = if ch == unit(b'o') {
+                        TokenType::OutputRef
+                    } else {
+                        TokenType::SourceRef
+                    };
+                    let is_member_segment =
+                        self.tokens.last().map(|t| t.kind) == Some(TokenType::Dot);
+                    // /^o[0-7]$/
+                    let in_range = j - i == 2 && (unit(b'0')..=unit(b'7')).contains(&src[i + 1]);
+                    if token_type == TokenType::OutputRef && !is_member_segment && !in_range {
+                        return Err(self.fail(
                         "L004",
                         format!(
                             "Output surface reference '{lexeme}' is out of range; expected o0-o7 at line {start_line} col {start_col}"
@@ -730,11 +742,12 @@ impl<'a> Lexer<'a> {
                         i,
                         j,
                     ));
+                    }
+                    self.add(token_type, lexeme, start_line, start_col, j);
+                    self.col += j - i;
+                    self.i = j;
+                    continue;
                 }
-                self.add(token_type, lexeme, start_line, start_col, j);
-                self.col += j - i;
-                self.i = j;
-                continue;
             }
 
             // volume reference (vol0-vol7)
@@ -743,8 +756,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b'l')
                 && is_digit(self.at(i + 3))
             {
-                self.scan_reference(TokenType::VolRef, 3, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::VolRef, 3, start_line, start_col) {
+                    continue;
+                }
             }
 
             // geometry reference (geo0-geo7)
@@ -753,8 +767,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b'o')
                 && is_digit(self.at(i + 3))
             {
-                self.scan_reference(TokenType::GeoRef, 3, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::GeoRef, 3, start_line, start_col) {
+                    continue;
+                }
             }
 
             // xyz reference (xyz0-xyz7) - agent position surfaces
@@ -763,8 +778,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b'z')
                 && is_digit(self.at(i + 3))
             {
-                self.scan_reference(TokenType::XyzRef, 3, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::XyzRef, 3, start_line, start_col) {
+                    continue;
+                }
             }
 
             // vel reference (vel0-vel7) - agent velocity surfaces
@@ -773,8 +789,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b'l')
                 && is_digit(self.at(i + 3))
             {
-                self.scan_reference(TokenType::VelRef, 3, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::VelRef, 3, start_line, start_col) {
+                    continue;
+                }
             }
 
             // rgba reference (rgba0-rgba7) - agent color surfaces
@@ -784,8 +801,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 3, b'a')
                 && is_digit(self.at(i + 4))
             {
-                self.scan_reference(TokenType::RgbaRef, 4, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::RgbaRef, 4, start_line, start_col) {
+                    continue;
+                }
             }
 
             // mesh reference (mesh0-mesh7) - mesh geometry surfaces
@@ -795,8 +813,9 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 3, b'h')
                 && is_digit(self.at(i + 4))
             {
-                self.scan_reference(TokenType::MeshRef, 4, start_line, start_col);
-                continue;
+                if self.scan_reference(TokenType::MeshRef, 4, start_line, start_col) {
+                    continue;
+                }
             }
 
             // html hex color literal
@@ -826,21 +845,111 @@ impl<'a> Lexer<'a> {
                     while j < len && (src[j] == unit(b' ') || src[j] == unit(b'\t')) {
                         j += 1;
                     }
-                    let mut depth = 0usize;
+                    // The body runs to the matching close of its own
+                    // brackets, and stops at a separator at bracket depth 0.
+                    // Comments and strings inside it are skipped whole, so a
+                    // separator in one does not end the body early.
+                    let mut paren_depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    let mut brace_depth = 0usize;
                     let expr_start = j;
+                    let arrow_location = |end| {
+                        src[expr_start..end].iter().fold(
+                            (start_line, start_col + expr_start - i),
+                            |(line, col), &unit| {
+                                if unit == NL {
+                                    (line + 1, 1)
+                                } else {
+                                    (line, col + 1)
+                                }
+                            },
+                        )
+                    };
                     while j < len {
                         let c = src[j];
+                        if c == unit(b'/') && src.get(j + 1) == Some(&unit(b'/')) {
+                            while j < len && src[j] != NL {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        if c == unit(b'/') && src.get(j + 1) == Some(&unit(b'*')) {
+                            let comment_start = j;
+                            j += 2;
+                            while j < len
+                                && !(src[j] == unit(b'*') && src.get(j + 1) == Some(&unit(b'/')))
+                            {
+                                j += 1;
+                            }
+                            if j >= len {
+                                let (line, col) = arrow_location(comment_start);
+                                return Err(self.fail(
+                                    "L003",
+                                    format!("Unterminated comment at line {line} col {col}"),
+                                    comment_start,
+                                    len,
+                                ));
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        if c == unit(b'"') || c == unit(b'\'') || c == unit(b'`') {
+                            let quote = c;
+                            let string_start = j;
+                            j += 1;
+                            while j < len
+                                && src[j] != quote
+                                && (quote == unit(b'`') || src[j] != NL)
+                            {
+                                if src[j] == unit(b'\\') && j + 1 < len {
+                                    j += 2;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            if j >= len || (quote != unit(b'`') && src[j] == NL) {
+                                let (line, col) = arrow_location(string_start);
+                                return Err(self.fail(
+                                    "L002",
+                                    format!("Unterminated string literal at line {line} col {col}"),
+                                    string_start,
+                                    j,
+                                ));
+                            }
+                            j += 1;
+                            continue;
+                        }
                         if c == unit(b'(') {
-                            depth += 1;
+                            paren_depth += 1;
                         } else if c == unit(b')') {
-                            if depth == 0 {
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                                 break;
                             }
-                            depth -= 1;
-                        } else if depth == 0
-                            && (c == unit(b',') || c == unit(b';') || c == NL || c == unit(b'}'))
-                        {
-                            break;
+                            if paren_depth > 0 {
+                                paren_depth -= 1;
+                            }
+                        } else if c == unit(b'[') {
+                            bracket_depth += 1;
+                        } else if c == unit(b']') {
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                                break;
+                            }
+                            if bracket_depth > 0 {
+                                bracket_depth -= 1;
+                            }
+                        } else if c == unit(b'{') {
+                            brace_depth += 1;
+                        } else if c == unit(b'}') {
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                                break;
+                            }
+                            if brace_depth > 0 {
+                                brace_depth -= 1;
+                            }
+                        } else if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                            if c == unit(b',') || c == unit(b';') || c == NL {
+                                break;
+                            }
                         }
                         j += 1;
                     }
@@ -1056,18 +1165,12 @@ mod tests {
     fn inherited_keyword_lookups_follow_the_reference() {
         assert_eq!(
             token_json("constructor __proto__ toString"),
-            r#"[{"lexeme":"constructor","line":1,"col":1},{"type":{},"lexeme":"__proto__","line":1,"col":13},{"lexeme":"toString","line":1,"col":23},{"type":"EOF","lexeme":"","line":1,"col":31}]"#
+            r#"[{"type":"IDENT","lexeme":"constructor","line":1,"col":1},{"type":"IDENT","lexeme":"__proto__","line":1,"col":13},{"type":"IDENT","lexeme":"toString","line":1,"col":23},{"type":"EOF","lexeme":"","line":1,"col":31}]"#
         );
         let tokens = lex("constructor __proto__ hasOwnProperty").unwrap();
-        assert_eq!(
-            tokens[0].kind.to_js_string(),
-            "function Object() { [native code] }"
-        );
-        assert_eq!(tokens[1].kind.to_js_string(), "[object Object]");
-        assert_eq!(
-            tokens[2].kind.to_js_string(),
-            "function hasOwnProperty() { [native code] }"
-        );
+        assert_eq!(tokens[0].kind.to_js_string(), "IDENT");
+        assert_eq!(tokens[1].kind.to_js_string(), "IDENT");
+        assert_eq!(tokens[2].kind.to_js_string(), "IDENT");
     }
 
     /// `(source, code, message, (line, column), (start, end))`.

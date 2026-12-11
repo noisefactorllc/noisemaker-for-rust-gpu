@@ -79,6 +79,19 @@ class AttributionTests(unittest.TestCase):
     def test_a_missing_case_fails(self):
         self.assertEqual(self.run_gate([{"program": "x", "verdict": "MISSING"}]), 1)
 
+    def test_an_experimental_exclusion_is_neither_a_pass_nor_an_attribution(self):
+        rows = [
+            {"program": "stable", "verdict": "EXACT"},
+            {"program": "camera", "verdict": "EXCLUDED-EXPERIMENTAL"},
+        ]
+        counts, unattributed, missing = attribute_webgl2.attribute(rows, self.goldens, self.candidates)
+        self.assertEqual(counts["cases"], 2)
+        self.assertEqual(counts["pass"], 1)
+        self.assertEqual(counts["excluded_experimental"], 1)
+        self.assertEqual(counts["attributed"], 0)
+        self.assertEqual((unattributed, missing), ([], []))
+        self.assertEqual(self.run_gate(rows), 0)
+
     def test_a_timed_case_is_attributed_only_when_every_sample_is(self):
         for label, cand in (("t0", 10), ("t1", 20)):
             png(self.goldens / f"x.golden.{label}.png", 10 if label == "t0" else 20)

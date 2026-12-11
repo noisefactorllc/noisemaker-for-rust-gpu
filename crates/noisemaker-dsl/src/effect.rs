@@ -10,7 +10,7 @@
 //! effect without native hooks behaves as the base class's no-op hooks do.
 
 use crate::error::JsError;
-use crate::unparser::jsv::{entries, get, get_opt, object_member, to_property_key};
+use crate::unparser::jsv::{entries, get_opt, object_member};
 use crate::value::{Object, Value};
 
 /// `DEFAULT_CATEGORY`: the category of a parameter without `ui.category`.
@@ -38,10 +38,10 @@ pub const EFFECT_CONFIG_FIELDS: &[&str] = &[
     "outputXyz",
     "outputVel",
     "outputRgba",
+    "cooperatingGroups",
     "uniformLayout",
     "uniformLayouts",
     "paramAliases",
-    "cooperatingGroups",
     "includes",
     "capabilities",
     "openCategories",
@@ -109,11 +109,10 @@ pub fn is_seed_param(param_name: &str, spec: &Value) -> bool {
     param_name == "seed" || matches!(get_opt(spec, "inheritsSeed"), Value::Bool(true))
 }
 
-/// `getUniformCategory(spec)`: `spec?.ui?.category || DEFAULT_CATEGORY` (the
-/// category value itself, whatever its type).
+/// `getUniformCategory(spec)`: get the named UI category or the default.
 pub fn get_uniform_category(spec: &Value) -> Value {
     let category = get_opt(&get_opt(spec, "ui"), "category");
-    if category.is_truthy() {
+    if category.as_str().is_some_and(|name| !name.is_empty()) {
         category
     } else {
         Value::from(DEFAULT_CATEGORY)
@@ -130,22 +129,18 @@ pub struct GroupOptions {
 
 /// `groupGlobalsByCategory(globals, {includeHidden})`: category → the
 /// `[key, spec]` pairs of its parameters. Categories come in order of first
-/// occurrence with `general` first (as object keys, so integer-like category
-/// names precede the others, as in the reference's result object). A
-/// category named after an `Object.prototype` member throws the reference's
-/// `TypeError`, as does a `null` parameter spec unless `include_hidden`.
+/// occurrence with `general` first, respecting JavaScript property order.
 pub fn group_globals_by_category(
     globals: &Value,
     options: GroupOptions,
 ) -> Result<Object, JsError> {
-    let mut categories = Object::new();
-    let mut order: Vec<Value> = Vec::new();
-    if !globals.is_truthy() {
-        return Ok(categories);
+    if !matches!(globals, Value::Object(_) | Value::Array(_)) {
+        return Ok(Object::new());
     }
+    let mut categories = indexmap::IndexMap::<String, Vec<Value>>::new();
     for (key, spec) in entries(globals) {
         if !options.include_hidden {
-            let ui = get(&spec, "ui")?;
+            let ui = get_opt(&spec, "ui");
             let control = get_opt(&ui, "control");
             let hidden = get_opt(&ui, "hidden");
             if control == Value::Bool(false) || hidden == Value::Bool(true) {
@@ -153,32 +148,18 @@ pub fn group_globals_by_category(
             }
         }
         let category = get_uniform_category(&spec);
-        let slot = to_property_key(&category)?;
-        if !object_member(&categories, &slot).is_truthy() {
-            categories.insert(slot.clone(), Value::Array(Vec::new()));
-            if category.as_str() != Some(DEFAULT_CATEGORY) {
-                order.push(category.clone());
-            }
-        }
-        match categories.get_mut(&slot) {
-            Some(Value::Array(members)) => {
-                members.push(Value::Array(vec![Value::from(key.as_str()), spec]));
-            }
-            _ => {
-                return Err(JsError::type_error(
-                    "categories[category].push is not a function",
-                ));
-            }
-        }
-    }
-    if categories.contains_key(DEFAULT_CATEGORY) {
-        order.insert(0, Value::from(DEFAULT_CATEGORY));
+        let category = category.as_str().unwrap_or(DEFAULT_CATEGORY);
+        categories
+            .entry(category.to_owned())
+            .or_default()
+            .push(Value::Array(vec![Value::from(key), spec]));
     }
     let mut ordered = Object::new();
-    for category in &order {
-        let slot = to_property_key(category)?;
-        let members = categories.get(&slot).cloned().unwrap_or_default();
-        ordered.insert(slot, members);
+    if let Some(general) = categories.shift_remove(DEFAULT_CATEGORY) {
+        ordered.insert(DEFAULT_CATEGORY, Value::Array(general));
+    }
+    for (category, members) in categories {
+        ordered.insert(category, Value::Array(members));
     }
     Ok(ordered)
 }
@@ -230,10 +211,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(
-            get_categories(&globals).unwrap(),
-            ["7", "general", "effect"]
-        );
+        assert_eq!(get_categories(&globals).unwrap(), ["general", "effect"]);
         let all = group_globals_by_category(
             &globals,
             GroupOptions {
@@ -245,7 +223,7 @@ mod tests {
             all.get("effect").map(|v| v.as_array().map(Vec::len)),
             Some(Some(2))
         );
-        let bad = Value::from_json(r#"{"a": {"ui": {"category": "toString"}}}"#).unwrap();
-        assert!(get_categories(&bad).is_err());
+        let own_name = Value::from_json(r#"{"a": {"ui": {"category": "toString"}}}"#).unwrap();
+        assert_eq!(get_categories(&own_name).unwrap(), ["toString"]);
     }
 }

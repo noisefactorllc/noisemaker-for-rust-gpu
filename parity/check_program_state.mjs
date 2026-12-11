@@ -13,6 +13,8 @@
 // scenarios through the Rust port. Every record must match exactly: same
 // values (undefined/NaN/-0 distinguished by the tagged encoding), same member
 // order, same events in the same order.
+// A suite with referenceEdition runs against the archived source of that
+// bundled shader edition and uses the corresponding candidate registry.
 //
 // Usage:
 //   NM_REFERENCE_ROOT=/path/to/noisemaker node parity/check_program_state.mjs \
@@ -35,6 +37,20 @@ if (!process.env.NM_REFERENCE_ROOT) {
   process.exit(2)
 }
 const CANDIDATE = process.env.NM_PROGRAM_STATE || join(ROOT, 'target', 'release', 'nm-program-state')
+
+function referenceForEdition (edition, work) {
+  const manifest = JSON.parse(readFileSync(join(ROOT, 'crates', 'noisemaker-effects', 'legacy_catalog', 'manifest.json'), 'utf8'))
+  const releases = manifest.releases
+  if (typeof edition !== 'string' || !Object.hasOwn(releases, edition)) {
+    throw new Error(`unknown ProgramState reference edition ${JSON.stringify(edition)}`)
+  }
+  const revision = releases[edition].noisemakerCommit
+  const archive = execFileSync('git', ['-C', process.env.NM_REFERENCE_ROOT, 'archive', '--format=tar', revision, '--',
+    'package.json', 'shaders/src', 'shaders/effects', 'share/palettes.json', 'demo/shaders/lib'], { maxBuffer: 1 << 30 })
+  const reference = mkdtempSync(join(work, `reference-${edition}-`))
+  execFileSync('tar', ['-xf', '-', '-C', reference], { input: archive })
+  return reference
+}
 
 function parseArgs (argv) {
   const opts = { suites: [], only: null, keep: null, verbose: false }
@@ -158,10 +174,16 @@ async function main () {
   const work = opts.keep || mkdtempSync(join(tmpdir(), 'nm-check-program-state-'))
   mkdirSync(work, { recursive: true })
   const totals = new Map()
+  const editionRoots = new Map()
   let failures = 0
   try {
     for (const suite of opts.suites) {
       const name = basename(suite).replace(/\.json$/, '')
+      const { referenceEdition } = JSON.parse(readFileSync(suite, 'utf8'))
+      if (referenceEdition !== undefined && !editionRoots.has(referenceEdition)) {
+        editionRoots.set(referenceEdition, referenceForEdition(referenceEdition, work))
+      }
+      const referenceRoot = editionRoots.get(referenceEdition) ?? process.env.NM_REFERENCE_ROOT
       const resolved = join(work, `${name}.resolved.jsonl`)
       const expected = join(work, `${name}.expected.jsonl`)
       const candidate = join(work, `${name}.candidate.jsonl`)
@@ -170,15 +192,16 @@ async function main () {
       const summary = JSON.parse(execFileSync('node', ['--max-old-space-size=8192', ...oracleArgs], {
         stdio: ['ignore', 'pipe', opts.verbose ? 'inherit' : 'ignore'],
         maxBuffer: 1 << 30,
-        env: process.env
+        env: { ...process.env, NM_REFERENCE_ROOT: referenceRoot }
       }).toString())
       const candArgs = ['run', resolved, '--out', candidate]
       let refIs1x = false
       try {
-        const refPkg = JSON.parse(readFileSync(join(process.env.NM_REFERENCE_ROOT, 'package.json'), 'utf8'))
+        const refPkg = JSON.parse(readFileSync(join(referenceRoot, 'package.json'), 'utf8'))
         refIs1x = typeof refPkg.version === 'string' && refPkg.version.startsWith('1.')
       } catch {}
-      if (refIs1x) candArgs.push('--legacy-1x')
+      if (referenceEdition !== undefined) candArgs.push('--legacy-edition', referenceEdition)
+      else if (refIs1x) candArgs.push('--legacy-1x')
       execFileSync(CANDIDATE, candArgs, { stdio: ['ignore', 'inherit', opts.verbose ? 'inherit' : 'ignore'], maxBuffer: 1 << 30 })
       const { n, bad, scenariosBad } = await compare(expected, candidate, opts, totals)
       console.log(`SUITE ${name}: ${n - bad.length}/${n} records match (${summary.scenarios - scenariosBad.size}/${summary.scenarios} scenarios)`)

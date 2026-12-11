@@ -48,7 +48,24 @@ pub fn compile(src: &str, registry: &Registry) -> Result<Value, JsError> {
     if injected && let Value::Object(ref mut obj) = validated {
         obj.remove("shaders");
     }
+    strip_legacy_effect_names(&mut validated);
     Ok(validated)
+}
+
+fn strip_legacy_effect_names(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(strip_legacy_effect_names),
+        Value::Object(object) => {
+            if object.contains_key("op") && object.contains_key("args") {
+                object.remove("occurrence");
+                object.remove("keyName");
+            }
+            for (_, member) in object.iter_mut() {
+                strip_legacy_effect_names(member);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One effect step of a program (`EffectInfo` of the reference).

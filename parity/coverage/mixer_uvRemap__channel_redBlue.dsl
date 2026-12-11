@@ -4,5 +4,5 @@ pattern()
 .write(o0)
 
 noise(ridges: true)
-.uvRemap(tex: read(o0), scale: 25, channel: redBlue)
+.uvRemap(uvTex: read(o0), scale: 25, channel: redBlue)
 .write(o1)

@@ -4,5 +4,5 @@ noise(ridges: true, colorMode: mono)
 .write(o0)
 
 perlin()
-.blendMode(tex: read(o0), mode: dodge)
+.blendMode(blendTex: read(o0), mode: dodge)
 .write(o1)

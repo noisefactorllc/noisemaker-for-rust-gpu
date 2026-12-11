@@ -1271,36 +1271,6 @@ fn format_color_literal(value: &Value) -> Result<Value, JsError> {
     )
 }
 
-/// `parseFloat(n.toPrecision(10))` for a finite, nonintegral number. JavaScript
-/// rounds exact decimal ties away from zero; Rust's precision formatter uses
-/// ties to even. Expand the binary fraction exactly before selecting digits so
-/// neither ties nor their adjacent floats undergo double rounding.
-fn literal_number_precision(n: f64) -> f64 {
-    let exponent = ((n.abs().to_bits() >> 52) & 0x7ff) as i32;
-    let fraction_digits = if exponent == 0 {
-        1074
-    } else {
-        (1075 - exponent).max(0) as usize
-    };
-    let exact = format!("{:.*}", fraction_digits, n.abs());
-    let decimal_at = exact.find('.').unwrap_or(exact.len());
-    let digits: String = exact.chars().filter(|c| *c != '.').collect();
-    let significant = digits.trim_start_matches('0').trim_end_matches('0');
-    if significant.len() <= 10 {
-        return n;
-    }
-    let leading_zeros = digits.len() - digits.trim_start_matches('0').len();
-    let mut rounded: u64 = significant[..10].parse().expect("decimal digits");
-    if significant.as_bytes()[10] >= b'5' {
-        rounded += 1;
-    }
-    let power = decimal_at as i32 - leading_zeros as i32 - 10;
-    let sign = if n.is_sign_negative() { "-" } else { "" };
-    format!("{sign}{rounded}e{power}")
-        .parse()
-        .expect("rounded decimal number")
-}
-
 fn format_literal_ast(node: &Value) -> Result<String, JsError> {
     let _depth = DepthGuard::enter()?;
     if node.is_nullish() {
@@ -1386,16 +1356,7 @@ fn format_literal_ast(node: &Value) -> Result<String, JsError> {
             "false"
         }
         .into(),
-        "Number" => {
-            let n = to_number(&get_opt(node, "value"))?;
-            if !n.is_finite() {
-                "0".into()
-            } else if n.fract() == 0.0 {
-                format_lossless_number(n)
-            } else {
-                format_lossless_number(literal_number_precision(n))
-            }
-        }
+        "Number" => format_lossless_number(to_number(&get_opt(node, "value"))?),
         "Color" => to_string(&format_color_literal(&get_opt(node, "value"))?)?,
         _ => {
             return Err(JsError::error(format!(

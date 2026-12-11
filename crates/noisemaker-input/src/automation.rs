@@ -16,7 +16,9 @@ use crate::clock::system_now_ms;
 use crate::js::JsValue;
 use crate::jsmath::{js_cos, js_sin};
 use crate::midi::{MidiChannelState, MidiState, PortSelector, SelectorKey};
-use noisemaker_dsl::discrete_int::coerce_discrete_int;
+use noisemaker_dsl::discrete_int::{
+    coerce_discrete_int, is_valid_discrete_int_bound, round_discrete_canonical,
+};
 use noisemaker_dsl::error::JsError;
 use noisemaker_dsl::js::{
     is_integer, math_clamp, math_max, math_min, math_round, number_to_string,
@@ -525,7 +527,6 @@ pub fn is_automation_value(value: &JsValue) -> bool {
         && (type_is(value, "Oscillator") || type_is(value, "Midi") || type_is(value, "Audio"))
 }
 
-/// `scaleAutomationValue(value, range)`.
 fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
 }
@@ -542,6 +543,7 @@ fn lerp_range(min: f64, max: f64, value: f64) -> f64 {
     finite_or(min * (1.0 - unit) + max * unit, min)
 }
 
+/// `scaleAutomationValue(value, range)`.
 fn scale_automation_value(value: f64, range: Range<'_>) -> f64 {
     match range.bounds() {
         Some((min, max)) => min + value * (max - min),
@@ -1186,8 +1188,8 @@ where
     lerp_range(safe_min, safe_max, raw_value)
 }
 
-/// Resolves a scalar automation value. Use `resolve_uniform_value_checked`
-/// to distinguish invalid integer results from values without automation.
+/// Resolves a scalar automation value with the original round-only integer API.
+/// The pipeline uses `resolve_uniform_value_checked` for current integer bounds.
 pub fn resolve_uniform_value<M, A>(
     value: &JsValue,
     time: f64,
@@ -1199,9 +1201,15 @@ where
     M: MidiSource + ?Sized,
     A: AudioSource + ?Sized,
 {
-    resolve_uniform_value_checked(value, time, param_spec, external, context, false)
-        .ok()
-        .flatten()
+    if !is_automation_value(value) {
+        return None;
+    }
+    let resolved = evaluate_automation(value, time, Range::Spec(param_spec), external, context);
+    Some(if param_spec.get("type").strict_eq_str("int") {
+        round_discrete_canonical(resolved)
+    } else {
+        resolved
+    })
 }
 
 /// Resolves a scalar uniform with the current integer bounds, or the legacy
@@ -1232,11 +1240,13 @@ where
             resolved
         }));
     }
-    coerce_discrete_int(
-        resolved,
-        param_spec.get("min").as_number(),
-        param_spec.get("max").as_number(),
-    )
+    let bound = |name| {
+        param_spec
+            .get(name)
+            .as_number()
+            .filter(|value| is_valid_discrete_int_bound(*value))
+    };
+    coerce_discrete_int(resolved, bound("min"), bound("max"))
     .map(|coerced| Some(coerced.value))
     .map_err(|_| {
         JsError::range_error(format!(

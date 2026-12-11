@@ -143,6 +143,112 @@ fn shader_source(shaders: &Value, program: &str, language: &str) -> Value {
     get_opt(&get_opt(shaders, program), language)
 }
 
+/// `JSON.stringify` of a package value, for the version diagnostic.
+fn json_value(value: &Value) -> String {
+    match value {
+        Value::Number(n) if n.fract() == 0.0 && n.is_finite() => format!("{}", *n as i64),
+        Value::Number(n) => format!("{n}"),
+        Value::String(s) => format!("\"{s}\""),
+        Value::Bool(b) => format!("{b}"),
+        Value::Null => "null".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Read a Portable package into the runtime form before registration, as
+/// `normalizePortableDefinition` does: a package keyed by name without the
+/// format marker, a wrong marker, or an unsupported version is refused with
+/// the reader's diagnostic before any registry change; a version 2 package
+/// (a correct marker and `version` 2) must carry `passes` keyed by name and
+/// is read into the legacy array form in key order, each pass named by its
+/// key, with the marker keys (`format`, `version`) removed. A package without
+/// the marker and with `passes` in another form is returned unchanged; the
+/// checks of `check_definition` then report it as before.
+fn normalize_package(definition: &Value) -> Result<Value, JsError> {
+    let Value::Object(fields) = definition else {
+        return Ok(definition.clone());
+    };
+    let format = get_opt(definition, "format");
+    if format.is_undefined() {
+        // A package without the marker is the legacy form: returned as it is,
+        // and the checks of `check_definition` (its keyed-passes message among
+        // them) apply as before.
+        return Ok(definition.clone());
+    }
+    if format.as_str() != Some(PORTABLE_FORMAT) {
+        return Err(fail(format!(
+            "format must be \"{PORTABLE_FORMAT}\" (format)"
+        )));
+    }
+    let version = get_opt(definition, "version");
+    if version.is_undefined() {
+        return Err(fail(format!(
+            "a package with a format marker states version {PORTABLE_VERSION} (version)"
+        )));
+    }
+    if version.as_f64() != Some(PORTABLE_VERSION as f64) {
+        return Err(fail(format!(
+            "version {} is not supported; this core reads version {PORTABLE_VERSION}. \
+             A legacy package carries neither format nor version (version)",
+            json_value(&version)
+        )));
+    }
+    let invalid_passes = |array: bool| {
+        fail(format!(
+            "{} (passes)",
+            if array {
+                "passes is an array, the legacy form; in version 2 it is an object keyed by pass name: \
+                 { \"main\": { \"program\": \"...\" } }"
+            } else {
+                "passes must be a non-empty object keyed by pass name: \
+                 { \"main\": { \"program\": \"...\" } }"
+            }
+        ))
+    };
+    let Value::Object(passes) = get_opt(definition, "passes") else {
+        return Err(invalid_passes(matches!(
+            get_opt(definition, "passes"),
+            Value::Array(_)
+        )));
+    };
+    let entries: Vec<(String, &Value)> = passes
+        .iter()
+        .map(|(name, pass)| (name.clone(), pass))
+        .collect();
+    if entries.is_empty() {
+        return Err(invalid_passes(false));
+    }
+    for (name, pass) in &entries {
+        if let Some(named) = get_opt(pass, "name").as_str() {
+            if named != name {
+                return Err(fail(format!(
+                    "passes.{name}.name must equal its key, or be left out (passes.{name}.name)"
+                )));
+            }
+        }
+    }
+    let list: Vec<Value> = entries
+        .into_iter()
+        .map(|(name, pass)| {
+            let mut entry = Object::new();
+            entry.insert("name", Value::from(name.as_str()));
+            if let Value::Object(fields) = pass {
+                for (key, value) in fields.iter() {
+                    if key != "name" {
+                        entry.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let mut normalized = fields.clone();
+    normalized.remove("format");
+    normalized.remove("version");
+    normalized.insert("passes", Value::Array(list));
+    Ok(Value::Object(normalized))
+}
+
 /// The checks of `registerPortableEffect`, in its order, before any registry
 /// changes; returns the effect's function name.
 fn check_definition(registry: &Registry, definition: &Value) -> Result<String, JsError> {
@@ -384,11 +490,21 @@ impl Registry {
     /// shader source (or only some programs have a source in one language),
     /// `globals` holds a non-object, a parameter's `choices` map to values of
     /// the wrong type, `paramAliases` appears, or
-    /// `user.<func>` is already registered.
+    /// `user.<func>` is already registered. A package whose `passes` are keyed
+    /// by name without the format marker, with a wrong marker, or with an
+    /// unsupported version is refused first, with the reader's diagnostic. A
+    /// version 2 package (a correct `format` marker and `version` 2) with
+    /// `passes` keyed by name is read into the legacy array form first, each
+    /// pass named by its key and the marker keys removed; its registration
+    /// then follows the same checks.
     pub fn register_portable_effect(
         &mut self,
         definition: &Value,
     ) -> Result<Rc<EffectEntry>, JsError> {
+        // A version 2 package (with the format marker) is read into the runtime
+        // form here, before any registry changes. A package without the marker
+        // is used as it is, and the checks below apply as before.
+        let definition = &normalize_package(definition)?;
         let func = check_definition(self, definition)?;
         let Value::Object(fields) = definition else {
             unreachable!("check_definition accepts records only")
@@ -554,5 +670,129 @@ mod tests {
             );
         }
         assert_eq!(reg.effects.len(), before);
+    }
+
+    /// The issue's version 2 package: passes keyed by name, with the format
+    /// marker. Registration reads it into the legacy array form and resolves
+    /// `user.versionProbe` through the registry.
+    #[test]
+    fn registers_version_2_named_passes() {
+        let mut reg = Registry::with_catalog();
+        let def = Value::from_json(
+            r##"{
+                "format": "noisemaker-portable-effect", "version": 2,
+                "name": "versionProbe", "func": "versionProbe",
+                "passes": {"main": {"program": "main", "inputs": {}, "outputs": {"fragColor": "outputTex"}}},
+                "shaders": {"main": {"wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }}"}}
+            }"##,
+        )
+        .unwrap();
+        let entry = reg.register_portable_effect(&def).unwrap();
+        assert_eq!(entry.id(), "user/versionProbe");
+        assert!(Rc::ptr_eq(
+            reg.get_effect("user.versionProbe").unwrap(),
+            &entry
+        ));
+        assert_eq!(entry.def.get("func").as_str(), Some("versionProbe"));
+        let Value::Array(passes) = entry.def.get("passes") else {
+            panic!("passes must register in the legacy array form")
+        };
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].get("name").as_str(), Some("main"));
+        assert_eq!(passes[0].get("program").as_str(), Some("main"));
+        assert!(entry.def.get("format").is_undefined());
+        assert!(entry.def.get("version").is_undefined());
+        assert!(reg.ops.contains_key("user.versionProbe"));
+        assert!(reg.is_starter_op("user.versionProbe"));
+    }
+
+    /// The same shader and pass as the version 2 package, in the legacy array
+    /// form without the format markers, still registers.
+    #[test]
+    fn registers_legacy_pass_array_control() {
+        let mut reg = Registry::with_catalog();
+        let entry = reg
+            .register_portable_effect(&definition("versionProbe", "{}"))
+            .unwrap();
+        assert_eq!(entry.id(), "user/versionProbe");
+        assert!(Rc::ptr_eq(
+            reg.get_effect("user.versionProbe").unwrap(),
+            &entry
+        ));
+        let Value::Array(passes) = entry.def.get("passes") else {
+            panic!("legacy passes must stay an array")
+        };
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].get("program").as_str(), Some("main"));
+    }
+
+    /// A package with an unsupported version is refused before any registry
+    /// change, even with passes keyed by name.
+    #[test]
+    fn rejects_unsupported_version_before_registering() {
+        let mut reg = Registry::with_catalog();
+        let before = reg.effects.len();
+        let def = definition(
+            "versionProbe",
+            r#"{"format": "noisemaker-portable-effect", "version": 3,
+                "passes": {"main": {"program": "main", "inputs": {}, "outputs": {"fragColor": "outputTex"}}}}"#,
+        );
+        let err = reg.register_portable_effect(&def).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Error: Portable effect: version 3 is not supported; this core reads version 2. \
+             A legacy package carries neither format nor version (version)"
+        );
+        assert_eq!(reg.effects.len(), before);
+        assert!(reg.get_effect("user.versionProbe").is_none());
+    }
+
+    /// The version 2 forms the reader refuses, as the reference reports them,
+    /// with no registry change: passes in the legacy array form, an empty
+    /// passes object, and passes keyed by name without the format marker.
+    #[test]
+    fn rejects_invalid_version_2_forms() {
+        let mut reg = Registry::with_catalog();
+        let before = reg.effects.len();
+        let package = |passes: &str, marker: &str| {
+            let body = format!(
+                r##"{{{marker}
+                    "name": "versionProbe", "func": "versionProbe",
+                    "passes": {passes},
+                    "shaders": {{"main": {{"wgsl": "@fragment fn main() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0); }}"}}}}}}
+                "##
+            );
+            Value::from_json(&body).unwrap()
+        };
+        let marked = r#""format": "noisemaker-portable-effect", "version": 2,"#;
+        for (def, message) in [
+            (
+                package("[{\"program\": \"main\"}]", marked),
+                "passes is an array, the legacy form; in version 2 it is an object keyed by pass name: \
+                 { \"main\": { \"program\": \"...\" } } (passes)",
+            ),
+            (
+                package("{}", marked),
+                "passes must be a non-empty object keyed by pass name: \
+                 { \"main\": { \"program\": \"...\" } } (passes)",
+            ),
+            (
+                package(r#"{"main": {"program": "main"}}"#, ""),
+                "passes is keyed by name, the version 2 form, but the package has no format marker; \
+                 add \"format\": \"noisemaker-portable-effect\" and \"version\": 2 (format)",
+            ),
+            (
+                package(r#"{"main": {"program": "main", "name": "other"}}"#, marked),
+                "passes.main.name must equal its key, or be left out (passes.main.name)",
+            ),
+        ] {
+            let err = reg.register_portable_effect(&def).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Error: Portable effect: {message}")
+            );
+        }
+        assert_eq!(reg.effects.len(), before);
+        assert!(reg.get_effect("user.versionProbe").is_none());
     }
 }

@@ -12,6 +12,34 @@ fn validate_errors(def: &Value) -> Vec<String> {
         .collect()
 }
 
+// The definition validator checks the runtime form: no marker keys, no
+// starter, passes in the array form the reader reads them into.
+fn runtime_form(def: &Value) -> Value {
+    let mut runtime = def.clone();
+    if let Value::Object(ref mut obj) = runtime {
+        obj.remove("starter");
+        obj.remove("format");
+        obj.remove("version");
+        if let Some(Value::Object(keyed)) = obj.get("passes").cloned() {
+            let passes: Vec<Value> = keyed
+                .iter()
+                .map(|(name, pass)| {
+                    let mut entry = Value::Object(Default::default());
+                    entry.set("name", Value::from(name.as_str()));
+                    if let Value::Object(fields) = pass {
+                        for (key, value) in fields.iter() {
+                            entry.set(key, value.clone());
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            obj.insert("passes", Value::Array(passes));
+        }
+    }
+    runtime
+}
+
 #[test]
 fn moved_catalog_effects_keep_legacy_call_sites_on_the_same_passes() {
     let registry = Registry::with_catalog();
@@ -94,17 +122,14 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
             "shaders": {
                 "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" }
             },
-            "passes": [
-                { "name": "p0", "program": "main", "inputs": { "h": "heightTex" }, "outputs": { "fragColor": "outputTex" } }
-            ]
+            "passes": {
+                "p0": { "program": "main", "inputs": { "h": "heightTex" }, "outputs": { "fragColor": "outputTex" } }
+            }
         }"##,
     )
     .expect("valid JSON");
 
-    let mut def_for_validator = def.clone();
-    if let Value::Object(ref mut obj) = def_for_validator {
-        obj.remove("starter");
-    }
+    let def_for_validator = runtime_form(&def);
     let errors = validate_errors(&def_for_validator);
     assert!(
         errors.is_empty(),
@@ -120,11 +145,14 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
         Some("uses shared global state")
     );
     assert_eq!(entry.def.get("loopLevel").as_str(), Some("exact"));
-    assert_eq!(entry.def.get("version").as_f64(), Some(2.0));
-    assert_eq!(
-        entry.def.get("format").as_str(),
-        Some("noisemaker-portable-effect")
-    );
+    // The reader registers the version 2 package in the runtime form: the
+    // marker keys do not belong to the effect definition.
+    assert!(entry.def.get("version").is_undefined());
+    assert!(entry.def.get("format").is_undefined());
+    let Value::Array(passes) = entry.def.get("passes") else {
+        panic!("keyed passes must register in the legacy array form")
+    };
+    assert_eq!(passes[0].get("name").as_str(), Some("p0"));
 
     let custom_seed = entry.def.get("globals").get("customSeed");
     let mode = entry.def.get("globals").get("mode");
@@ -149,13 +177,13 @@ fn portable_v2_definition_fields_register_validate_and_preserve_metadata() {
             "shaders": {
                 "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" }
             },
-            "passes": [
-                { "name": "p0", "program": "main", "inputs": {}, "outputs": { "fragColor": "outputTex" } }
-            ]
+            "passes": {
+                "p0": { "program": "main", "inputs": {}, "outputs": { "fragColor": "outputTex" } }
+            }
         }"##,
     )
     .expect("valid overlap JSON");
-    assert!(validate_errors(&overlap_def).is_empty());
+    assert!(validate_errors(&runtime_form(&overlap_def)).is_empty());
     let overlap_entry = reg
         .register_portable_effect(&overlap_def)
         .expect("register overlap effect");

@@ -684,6 +684,15 @@ function portableScenarios () {
     edge({ passes: {} }),
     edge({ version: 2, passes: { main: { program: 'main' } } }),
     edge({ formatVersion: 2, passes: { main: { program: 'main' } } }),
+    // Version 2 packages: the reader reads passes keyed by name into the
+    // legacy array form, and refuses the marker and version forms it shows.
+    edge({ format: 'noisemaker-portable-effect', version: 2, passes: { main: { program: 'main' } } }, 'edgeV2KeyedPasses'),
+    edge({ format: 'noisemaker-portable-effect', version: 3, passes: { main: { program: 'main' } } }),
+    edge({ format: 'noisemaker-portable-effect', passes: { main: { program: 'main' } } }),
+    edge({ format: 'bogus', version: 2, passes: { main: { program: 'main' } } }),
+    edge({ format: 'noisemaker-portable-effect', version: 2, passes: [{ program: 'main' }] }),
+    edge({ format: 'noisemaker-portable-effect', version: 2, passes: {} }),
+    edge({ format: 'noisemaker-portable-effect', version: 2, passes: { main: { program: 'main', name: 'other' } } }),
     edge({ passes: 'main' }), edge({ passes: [{}] }), edge({ passes: [{ program: '' }] }), edge({ passes: [{ program: 3 }] }),
     edge({ passes: [[]] }), edge({ passes: [{ program: 'main', inputs: [] }] }), edge({ passes: [{ program: 'main', inputs: { a: '  ' } }] }),
     edge({ passes: [{ program: 'main', inputs: null }] }), edge({ passes: [{ program: 'main', outputs: { a: 'outputTex', b: 3 } }] }),

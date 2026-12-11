@@ -35,6 +35,25 @@ fn channel_note_on_sets_all_properties() {
 }
 
 #[test]
+fn channel_invalid_note_events_leave_the_active_note_unchanged() {
+    let mut channel = MidiChannelState::new();
+    channel.note_on_at(60, 100, 42.0);
+    channel.poly_pressure[60] = 57;
+
+    channel.note_off(Some(128));
+    assert_eq!(channel.gate, 1);
+    channel.note_on_at(128, 95, 43.0);
+    channel.note_on_at(61, 128, 44.0);
+    assert_eq!((channel.key, channel.velocity, channel.gate), (60, 100, 1));
+    assert_eq!(channel.time, 42.0);
+    assert_eq!(channel.keys[60], 100);
+    assert_eq!(channel.keys[61], 0);
+    assert_eq!(channel.poly_pressure[60], 57);
+    assert_eq!(channel.held_notes.len(), 1);
+    assert!(channel.held_notes.contains_key(&60));
+}
+
+#[test]
 fn channel_note_off_preserves_key_and_velocity() {
     let mut channel = MidiChannelState::new();
     channel.note_on_at(60, 100, 1.0);

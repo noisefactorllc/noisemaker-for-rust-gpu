@@ -280,6 +280,9 @@ impl MidiChannelState {
         origin: Option<MidiOrigin>,
         now: &mut dyn FnMut() -> f64,
     ) {
+        if key > 127 || velocity > 127 {
+            return;
+        }
         self.key = key;
         self.velocity = velocity;
         self.gate = 1;
@@ -287,10 +290,7 @@ impl MidiChannelState {
             Some(note) => note.time,
             None => now(),
         };
-        // Uint8Array store: an out-of-range index is ignored.
-        if let Some(slot) = self.keys.get_mut(key as usize) {
-            *slot = velocity;
-        }
+        self.keys[key as usize] = velocity;
         let order = match source_note {
             Some(note) => note.order,
             None => next_note_order(),
@@ -404,18 +404,17 @@ impl MidiChannelState {
     /// `noteOff(key)`: closes the gate and releases `key`, or every note when
     /// `key` is `None`. The last key and velocity are kept.
     pub fn note_off(&mut self, key: Option<u8>) {
-        self.gate = 0;
         let Some(key) = key else {
             self.clear_notes();
             return;
         };
-        if let Some(slot) = self.keys.get_mut(key as usize) {
-            *slot = 0;
+        if key > 127 {
+            return;
         }
+        self.gate = 0;
+        self.keys[key as usize] = 0;
         self.held_notes.shift_remove(&key);
-        if let Some(slot) = self.poly_pressure.get_mut(key as usize) {
-            *slot = 0;
-        }
+        self.poly_pressure[key as usize] = 0;
     }
 
     /// `reset()`: back to the initial state.

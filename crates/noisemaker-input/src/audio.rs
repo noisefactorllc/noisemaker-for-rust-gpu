@@ -15,7 +15,7 @@ use std::fmt;
 use indexmap::IndexMap;
 
 use crate::midi::SelectorKey;
-use noisemaker_dsl::js::{math_clamp, math_max, math_min};
+use noisemaker_dsl::js::math_clamp;
 
 /// Number of coarse FFT bins (`fft`).
 pub const FFT_BINS: usize = 16;
@@ -344,7 +344,11 @@ impl AudioState {
         let Some(analyser) = analyser else {
             return;
         };
-        self.max_buffer_length = math_max(1.0, math_min(10.0, smoothing));
+        self.max_buffer_length = if smoothing.is_finite() {
+            math_clamp(smoothing.floor(), 1.0, 10.0)
+        } else {
+            5.0
+        };
         let bins = analyser.frequency_bin_count();
         if self
             .frequency_data
@@ -368,10 +372,7 @@ impl AudioState {
         let step = (buf.len() / 16).max(1);
         let mut sum = 0.0;
         for i in 0..FFT_BINS {
-            // An index past the buffer reads `undefined`: NaN.
-            let v = buf
-                .get(i * step)
-                .map_or(f64::NAN, |&b| f64::from(b) / 255.0);
+            let v = buf.get(i * step).map_or(0.0, |&b| f64::from(b) / 255.0);
             self.fft[i] = v as f32;
             sum += v;
         }
@@ -387,9 +388,16 @@ impl AudioState {
     /// `setBands(low, mid, high)`: sets the bands directly, clamped to 0-1, and
     /// the volume to their mean.
     pub fn set_bands(&mut self, low: f64, mid: f64, high: f64) {
-        self.low = math_clamp(low, 0.0, 1.0);
-        self.mid = math_clamp(mid, 0.0, 1.0);
-        self.high = math_clamp(high, 0.0, 1.0);
+        let finite_band = |value: f64| {
+            if value.is_finite() {
+                math_clamp(value, 0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        self.low = finite_band(low);
+        self.mid = finite_band(mid);
+        self.high = finite_band(high);
         self.vol = (self.low + self.mid + self.high) / 3.0;
     }
 
@@ -422,7 +430,7 @@ impl AudioState {
             return false;
         }
         let channel_count = match channel_count {
-            Some(count) if count >= 1 => count,
+            Some(count) if count >= 1 => count.min(MAX_SELECTED_CHANNEL),
             _ => 1,
         };
         let topology_changed = match devices.get_mut(id) {
@@ -654,8 +662,8 @@ impl AudioState {
         }
     }
 
-    /// `_smooth(band, value)`: pushes a value into the band's rolling buffer
-    /// (dropping one old value when over the limit) and returns the mean.
+    /// `_smooth(band, value)`: appends a sample, trims the band's rolling
+    /// buffer to the current limit, and returns the mean.
     pub fn smooth(&mut self, band: Band, value: f64) -> f64 {
         let max = self.max_buffer_length;
         let buffer = match band {
@@ -665,7 +673,8 @@ impl AudioState {
         };
         buffer.push(value);
         if buffer.len() as f64 > max {
-            buffer.remove(0);
+            let expired = buffer.len() - max as usize;
+            buffer.drain(..expired);
         }
         buffer.iter().fold(0.0, |a, b| a + b) / buffer.len() as f64
     }

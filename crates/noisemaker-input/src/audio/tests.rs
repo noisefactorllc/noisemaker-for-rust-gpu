@@ -45,6 +45,48 @@ fn reuses_the_frequency_buffer() {
 }
 
 #[test]
+fn short_analyser_zero_fills_the_coarse_fft() {
+    let mut audio = AudioState::new();
+    let mut analyser = Constant {
+        bins: 2,
+        value: 255,
+        calls: 0,
+    };
+    audio.update_from_analyser(Some(&mut analyser), f64::INFINITY);
+    assert_eq!(audio.max_buffer_length(), 5.0);
+    assert_eq!(&audio.fft[..2], &[1.0, 1.0]);
+    assert_eq!(&audio.fft[2..], &[0.0; 14]);
+    assert_eq!(audio.vol, 0.125);
+}
+
+#[test]
+fn reducing_analyser_smoothing_discards_all_expired_samples() {
+    let mut audio = AudioState::new();
+    let mut analyser = Constant {
+        bins: 128,
+        value: 0,
+        calls: 0,
+    };
+    for _ in 0..5 {
+        audio.update_from_analyser(Some(&mut analyser), 5.0);
+    }
+    analyser.value = 255;
+    audio.update_from_analyser(Some(&mut analyser), 2.5);
+    assert_eq!(audio.max_buffer_length(), 2.0);
+    assert_eq!(audio.smoothing_buffers().low, vec![0.0, 1.0]);
+    assert_eq!(audio.low, 0.5);
+}
+
+#[test]
+fn device_channel_count_is_capped_at_the_addressable_limit() {
+    let mut audio = AudioState::new();
+    assert!(audio.register_device("interface", "Interface", Some(40)));
+    assert_eq!(audio.get_devices()[0].channel_count, MAX_SELECTED_CHANNEL);
+    let last = DeviceSelector::new(None, Some("interface"), Some(MAX_SELECTED_CHANNEL));
+    assert!(audio.get_device_channel_state(&last).is_some());
+}
+
+#[test]
 fn initializes_at_rest() {
     let audio = AudioState::new();
     assert_eq!(
@@ -63,10 +105,10 @@ fn set_bands_clamps_and_averages() {
     approx(audio.vol, (0.5 + 0.3 + 0.8) / 3.0, 1e-15);
     audio.set_bands(-0.5, 1.5, 0.5);
     assert_eq!((audio.low, audio.mid, audio.high), (0.0, 1.0, 0.5));
-    audio.set_bands(f64::NAN, 0.0, 0.0);
-    assert!(
-        audio.low.is_nan() && audio.vol.is_nan(),
-        "Math.min/max propagate NaN"
+    audio.set_bands(f64::NAN, f64::NEG_INFINITY, f64::INFINITY);
+    assert_eq!(
+        (audio.low, audio.mid, audio.high, audio.vol),
+        (0.0, 0.0, 0.0, 0.0)
     );
 }
 

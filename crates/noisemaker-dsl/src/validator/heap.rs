@@ -425,43 +425,24 @@ impl V {
         V::Obj(Rc::new(RefCell::new(obj)))
     }
 
-    /// `JSON.parse(JSON.stringify(v))` for an object or array: a fresh graph in
-    /// which `undefined` and function members are dropped, `undefined` and
-    /// function array elements and non-finite numbers become `null`, and `-0`
-    /// becomes `0`.
-    pub(crate) fn json_clone(&self) -> V {
-        fn element(v: &V) -> V {
-            match v {
-                V::Undefined | V::Func(_) => V::Null,
-                other => member(other).unwrap_or(V::Null),
+    /// The validator's `clone(node)`: a structural copy of an object or
+    /// array. Arrays copy element by element and objects copy their own
+    /// enumerable properties, recursing into each value. `undefined` and
+    /// function members are kept, numbers keep their exact bits, and
+    /// non-enumerable (`hidden`) properties are not copied, as `Object.entries`
+    /// skips them.
+    pub(crate) fn structural_clone(&self) -> V {
+        match self {
+            V::Arr(a) => V::array_from(a.borrow().iter().map(|v| v.structural_clone()).collect()),
+            V::Obj(o) => {
+                let mut out = JsObject::default();
+                for (k, v) in o.borrow().props.iter() {
+                    out.insert(k, v.structural_clone());
+                }
+                V::Obj(Rc::new(RefCell::new(out)))
             }
+            other => other.clone(),
         }
-        fn member(v: &V) -> Option<V> {
-            Some(match v {
-                V::Undefined | V::Func(_) => return None,
-                V::Null => V::Null,
-                V::Bool(b) => V::Bool(*b),
-                V::Num(n) => {
-                    if n.is_finite() {
-                        V::Num(if *n == 0.0 { 0.0 } else { *n })
-                    } else {
-                        V::Null
-                    }
-                }
-                V::Str(s) => V::Str(s.clone()),
-                V::Arr(a) => V::array_from(a.borrow().iter().map(element).collect()),
-                V::Obj(o) => {
-                    let mut out = JsObject::default();
-                    for (k, v) in o.borrow().props.iter() {
-                        if let Some(v) = member(v) {
-                            out.insert(k, v);
-                        }
-                    }
-                    V::Obj(Rc::new(RefCell::new(out)))
-                }
-            })
-        }
-        member(self).unwrap_or_default()
     }
 
     /// `String(v)` / a template-literal substitution.
@@ -558,18 +539,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_clone_semantics() {
+    fn structural_clone_semantics() {
         let v = V::from_value(&Value::from_json(r#"{"a":1,"b":[1,2]}"#).unwrap());
         v.set("n", V::Num(f64::NAN)).unwrap();
+        v.set("i", V::Num(f64::INFINITY)).unwrap();
         v.set("u", V::Undefined).unwrap();
+        v.set("f", V::new_object().get("toString").unwrap());
         v.set("z", V::Num(-0.0)).unwrap();
-        let c = v.json_clone();
-        assert_eq!(
-            c.to_value().to_json().unwrap(),
-            r#"{"a":1,"b":[1,2],"n":null,"z":0}"#
-        );
+        v.define_hidden("h", V::Num(1.0));
+        let c = v.structural_clone();
+        assert!(matches!(c.get("z").unwrap(), V::Num(n) if n == 0.0 && n.is_sign_negative()));
+        assert!(matches!(c.get("n").unwrap(), V::Num(n) if n.is_nan()));
+        assert!(matches!(c.get("i").unwrap(), V::Num(n) if n == f64::INFINITY));
         assert!(c.get("u").unwrap().is_undefined());
-        assert!(!c.has_own("u"));
+        assert!(c.has_own("u"));
+        assert!(matches!(c.get("f").unwrap(), V::Func(_)));
+        assert!(!c.has_own("h"));
+        let arr = c.get("b").unwrap();
+        assert!(matches!(arr.get("0").unwrap(), V::Num(n) if n == 1.0));
+        // Undefined and object members of an array are kept.
+        let src = V::array_from(vec![V::Num(-0.0), V::Undefined, V::new_object()]);
+        let copy = src.structural_clone();
+        assert!(matches!(copy.get("0").unwrap(), V::Num(n) if n == 0.0 && n.is_sign_negative()));
+        assert!(copy.get("1").unwrap().is_undefined());
+        assert!(copy.get("2").unwrap().type_of() == "object");
+        // The copy is a fresh graph: mutating it leaves the source unchanged.
+        c.set("a", V::Num(2.0)).unwrap();
+        assert!(matches!(v.get("a").unwrap(), V::Num(n) if n == 1.0));
     }
 
     #[test]

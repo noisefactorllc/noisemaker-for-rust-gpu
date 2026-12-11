@@ -3724,10 +3724,10 @@ impl<'r> Validator<'r> {
     }
 }
 
-/// `clone(node)`: `JSON.parse(JSON.stringify(node))` for objects.
+/// `clone(node)`: a structural copy of an object or array.
 fn clone(node: &V) -> V {
     if node.truthy() && node.type_of() == "object" {
-        node.json_clone()
+        node.structural_clone()
     } else {
         node.clone()
     }

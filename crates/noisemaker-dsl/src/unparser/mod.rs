@@ -192,6 +192,9 @@ pub fn format_lossless_number(value: f64) -> String {
     if value == f64::NEG_INFINITY {
         return "-1 / 0".to_owned();
     }
+    if value == 0.0 && value.is_sign_negative() {
+        return "-0".to_owned();
+    }
     let text = crate::js::number_to_string(value);
     if !text.contains(['e', 'E']) {
         return text;
@@ -2814,7 +2817,7 @@ mod tests {
             (1.2345e22, "12345000000000000000000"),
             (-1e21, "-1000000000000000000000"),
             (0.0, "0"),
-            (-0.0, "0"),
+            (-0.0, "-0"),
             (5e-324, &format!("0.{}5", "0".repeat(323))),
             // A value that is not finite has no literal, so it is written as
             // the division that the parser folds back to the same value.

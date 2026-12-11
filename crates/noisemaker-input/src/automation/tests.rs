@@ -187,6 +187,33 @@ fn midi_trigger_modes_decay_with_wall_time() {
 }
 
 #[test]
+fn automation_uses_finite_fallbacks() {
+    let mut midi = midi_state();
+    midi.channels[0].key = 127;
+    midi.channels[0].gate = 1;
+    midi.channels[0].time = NOW + 500.0;
+    let trigger = midi_config(&[("channel", n(1.0)), ("mode", n(3.0))]);
+    assert_eq!(resolve(&trigger, 0.0, Some(&midi), None), 1.0);
+
+    let mut audio = AudioState::new();
+    let config = audio_config(&[("band", n(0.0))]);
+    audio.low = f64::INFINITY;
+    assert_eq!(evaluate_audio(&config, Some(&audio), 0.0, 1.0), 0.0);
+    audio.low = 0.5;
+    assert_eq!(
+        evaluate_audio(&config, Some(&audio), -f64::MAX, f64::MAX),
+        0.0
+    );
+
+    let oscillator = obj(&[
+        ("type", s("Oscillator")),
+        ("oscType", n(2.0)),
+        ("offset", n(0.25)),
+    ]);
+    assert_eq!(resolve(&oscillator, f64::INFINITY, None, None), 0.25);
+}
+
+#[test]
 fn midi_without_state_returns_min() {
     let config = midi_config(&[
         ("channel", n(1.0)),

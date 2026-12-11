@@ -5,7 +5,7 @@
 
 use noisemaker_input::automation::{
     AutomationContext, ExternalState, PassAudioInfo, audio_input_requirements,
-    resolve_uniform_value, resolve_uniform_value_legacy_1x,
+    resolve_uniform_value_checked, resolve_uniform_value_legacy_1x,
 };
 use noisemaker_input::js::JsValue;
 use serde_json::{Value, json};
@@ -54,13 +54,16 @@ fn run_one(scenario: &Value, legacy_1x: bool, emit: &mut dyn FnMut(Value)) -> Re
         let time = read_num(field(evaluation, "time")?).ok_or("time is not a number")?;
         let context = AutomationContext::at(num_field(evaluation, "wallTime")?);
         let resolved = if legacy_1x {
-            resolve_uniform_value_legacy_1x(&value, time, &spec, external, context)
+            Ok(resolve_uniform_value_legacy_1x(
+                &value, time, &spec, external, context,
+            ))
         } else {
-            resolve_uniform_value(&value, time, &spec, external, context)
+            resolve_uniform_value_checked(&value, time, &spec, external, context, false)
         };
         let result = match resolved {
-            None => json!({"passthrough": true}),
-            Some(resolved) => json!({"value": num(resolved)}),
+            Ok(None) => json!({"passthrough": true}),
+            Ok(Some(resolved)) => json!({"value": num(resolved)}),
+            Err(error) => json!({"error": error.to_value().get("message").as_str()}),
         };
         emit(json!({"scenario": name, "evaluation": index, "result": result}));
     }

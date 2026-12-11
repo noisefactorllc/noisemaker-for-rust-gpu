@@ -16,7 +16,11 @@ use crate::clock::system_now_ms;
 use crate::js::JsValue;
 use crate::jsmath::{js_cos, js_sin};
 use crate::midi::{MidiChannelState, MidiState, PortSelector, SelectorKey};
-use noisemaker_dsl::js::{is_integer, math_clamp, math_max, math_min, math_round};
+use noisemaker_dsl::discrete_int::coerce_discrete_int;
+use noisemaker_dsl::error::JsError;
+use noisemaker_dsl::js::{
+    is_integer, math_clamp, math_max, math_min, math_round, number_to_string,
+};
 
 /// `Math.PI * 2`.
 pub const TAU: f64 = std::f64::consts::PI * 2.0;
@@ -318,7 +322,10 @@ impl MidiSource for MidiState {
     }
 
     fn channel(&self, n: &JsValue) -> &MidiChannelState {
-        self.get_channel(n.channel_key().map_or(1, i64::from))
+        let channel = n
+            .as_number()
+            .filter(|number| is_integer(*number) && (1.0..=16.0).contains(number));
+        self.get_channel(channel.map_or(1, |number| number as i64))
     }
 }
 
@@ -519,6 +526,22 @@ pub fn is_automation_value(value: &JsValue) -> bool {
 }
 
 /// `scaleAutomationValue(value, range)`.
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+fn lerp_range(min: f64, max: f64, value: f64) -> f64 {
+    let unit = finite_or(value, 0.0);
+    let span = max - min;
+    if span.is_finite() {
+        let result = min + unit * span;
+        if result.is_finite() {
+            return result;
+        }
+    }
+    finite_or(min * (1.0 - unit) + max * unit, min)
+}
+
 fn scale_automation_value(value: f64, range: Range<'_>) -> f64 {
     match range.bounds() {
         Some((min, max)) => min + value * (max - min),
@@ -821,10 +844,11 @@ where
     M: MidiSource + ?Sized,
     A: AudioSource + ?Sized,
 {
+    let safe_time = finite_or(normalized_time, 0.0);
     let kind = osc.get("oscType");
     let min = resolve_automation_field(
         osc.get("min"),
-        normalized_time,
+        safe_time,
         UNIT_RANGE,
         external,
         depth,
@@ -834,7 +858,7 @@ where
     );
     let max = resolve_automation_field(
         osc.get("max"),
-        normalized_time,
+        safe_time,
         UNIT_RANGE,
         external,
         depth,
@@ -844,7 +868,7 @@ where
     );
     let offset = resolve_automation_field(
         osc.get("offset"),
-        normalized_time,
+        safe_time,
         OSCILLATOR_OFFSET_RANGE,
         external,
         depth,
@@ -854,7 +878,7 @@ where
     );
     let seed = resolve_automation_field(
         osc.get("seed"),
-        normalized_time,
+        safe_time,
         OSCILLATOR_SEED_RANGE,
         external,
         depth,
@@ -869,7 +893,7 @@ where
     let value = if kind_number == Some(6.0) {
         let speed = resolve_automation_field(
             speed_value,
-            normalized_time,
+            safe_time,
             OSCILLATOR_SPEED_RANGE,
             external,
             depth,
@@ -878,8 +902,8 @@ where
             context,
         );
         osc_noise_2d(
-            normalized_time + offset,
-            if speed.is_finite() { speed } else { 1.0 },
+            finite_or(safe_time + offset, 0.0),
+            finite_or(speed, 1.0),
             seed,
         )
     } else {
@@ -888,7 +912,7 @@ where
         let phase = if is_automation_value(speed_value) {
             integrate_automation(
                 speed_value,
-                normalized_time,
+                safe_time,
                 Range::Field(OSCILLATOR_SPEED_RANGE),
                 external,
                 depth,
@@ -896,13 +920,13 @@ where
                 context,
             )
         } else {
-            normalized_time
+            safe_time
                 * match speed_value.as_number() {
                     Some(n) if n.is_finite() => n,
                     _ => 1.0,
                 }
         };
-        let t = phase + offset;
+        let t = finite_or(finite_or(phase, 0.0) + offset, 0.0);
         match kind_number {
             Some(0.0) => osc_sine(t),
             Some(1.0) => osc_tri(t),
@@ -913,10 +937,30 @@ where
             _ => 0.0,
         }
     };
-    min + value * (max - min)
+    lerp_range(finite_or(min, 0.0), finite_or(max, 1.0), value)
 }
 
 /// `evaluateMidi(config, midiState, currentTime, min, max, sensitivity)`.
+/// `triggerDecay(currentTime, noteTime, sensitivity)`.
+fn trigger_decay(current_time: f64, note_time: f64, sensitivity: f64) -> f64 {
+    let elapsed = if current_time.is_finite() && note_time.is_finite() {
+        math_max(0.0, current_time - note_time)
+    } else {
+        0.0
+    };
+    let rate = if sensitivity.is_finite() {
+        math_max(0.0, sensitivity)
+    } else {
+        0.0
+    };
+    let product = elapsed * rate * 0.001;
+    if product.is_finite() {
+        math_min(1.0, math_max(0.0, product))
+    } else {
+        1.0
+    }
+}
+
 pub fn evaluate_midi<M>(
     config: &JsValue,
     midi_state: Option<&M>,
@@ -928,8 +972,11 @@ pub fn evaluate_midi<M>(
 where
     M: MidiSource + ?Sized,
 {
+    let safe_min = finite_or(min, 0.0);
+    let safe_max = finite_or(max, 1.0);
+    let lerp = |normalized: f64| lerp_range(safe_min, safe_max, normalized);
     let Some(midi_state) = midi_state.filter(|_| !config.get("_invalid").truthy()) else {
-        return min;
+        return safe_min;
     };
     let mode = config.get("mode");
     let zone = config.get("zone");
@@ -938,7 +985,7 @@ where
         && (!config.get("channel").is_undefined()
             || (!zone.strict_eq_number(0.0) && !zone.strict_eq_number(1.0)))
     {
-        return min;
+        return safe_min;
     }
     let members = config.get("members");
     if !members.is_undefined() {
@@ -948,7 +995,7 @@ where
                 .as_number()
                 .is_some_and(|m| (1.0..=15.0).contains(&m));
         if !valid {
-            return min;
+            return safe_min;
         }
     }
     let channel_value = config.get("channel");
@@ -959,12 +1006,12 @@ where
                 .as_number()
                 .is_some_and(|c| (1.0..=16.0).contains(&c)))
     {
-        return min;
+        return safe_min;
     }
     let voice = if has_zone {
         match midi_state.zone_voice(config) {
             Some(voice) => Some(voice),
-            None => return min,
+            None => return safe_min,
         }
     } else {
         None
@@ -999,9 +1046,7 @@ where
         Some(3.0) => {
             if note.gate == 1.0 {
                 raw_value = note.key;
-                let elapsed = current_time - note.time;
-                let decay = math_min(1.0, elapsed * sensitivity * 0.001);
-                raw_value *= 1.0 - decay;
+                raw_value *= 1.0 - trigger_decay(current_time, note.time, sensitivity);
             }
         }
         Some(m) if m == 5.0 || m == 6.0 => {
@@ -1016,14 +1061,14 @@ where
                 .as_number()
                 .filter(|&c| is_integer(c) && c >= 0.0 && c <= limit)
             else {
-                return min;
+                return safe_min;
             };
             let normalized = if m == 6.0 {
                 channel.cc14(index as usize).unwrap_or(0.0) / 16383.0
             } else {
                 channel.cc(index as usize).unwrap_or(0.0) / 127.0
             };
-            return min + normalized * (max - min);
+            return lerp(normalized);
         }
         Some(7.0) => {
             let nrpn = config.get("nrpn");
@@ -1031,27 +1076,25 @@ where
                 .as_number()
                 .filter(|&p| is_integer(p) && (0.0..=16382.0).contains(&p))
             else {
-                return min;
+                return safe_min;
             };
-            return min + channel.nrpn(parameter).unwrap_or(0.0) / 16383.0 * (max - min);
+            return lerp(channel.nrpn(parameter).unwrap_or(0.0) / 16383.0);
         }
-        Some(8.0) => return min + channel.pitch_bend().unwrap_or(8192.0) / 16383.0 * (max - min),
-        Some(9.0) => return min + channel.pressure().unwrap_or(0.0) / 127.0 * (max - min),
+        Some(8.0) => return lerp(channel.pitch_bend().unwrap_or(8192.0) / 16383.0),
+        Some(9.0) => return lerp(channel.pressure().unwrap_or(0.0) / 127.0),
         Some(10.0) => {
-            return min + channel.poly_pressure(note.key).unwrap_or(0.0) / 127.0 * (max - min);
+            return lerp(channel.poly_pressure(note.key).unwrap_or(0.0) / 127.0);
         }
         _ => {
             // 4: velocity (default) - velocity with falloff
             if note.gate == 1.0 {
                 raw_value = note.velocity;
-                let elapsed = current_time - note.time;
-                let decay = math_min(1.0, elapsed * sensitivity * 0.001);
-                raw_value *= 1.0 - decay;
+                raw_value *= 1.0 - trigger_decay(current_time, note.time, sensitivity);
             }
         }
     }
-    let normalized = raw_value / 127.0;
-    min + normalized * (max - min)
+    let normalized = finite_or(raw_value, 0.0) / 127.0;
+    lerp(normalized)
 }
 
 /// `hasAudioSelectorIntent(config)`.
@@ -1103,16 +1146,18 @@ pub fn evaluate_audio<A>(config: &JsValue, audio_state: Option<&A>, min: f64, ma
 where
     A: AudioSource + ?Sized,
 {
+    let safe_min = finite_or(min, 0.0);
+    let safe_max = finite_or(max, 1.0);
     if config.get("_invalid").truthy() {
-        return min;
+        return safe_min;
     }
     let Some(audio_state) = audio_state else {
-        return min;
+        return safe_min;
     };
     let band = config.get("band");
     let has_selector = has_audio_selector_intent(config);
     if has_selector && !is_valid_audio_selector(config) {
-        return min;
+        return safe_min;
     }
     let selected = if has_selector {
         audio_state.device_channel_state(config)
@@ -1120,7 +1165,7 @@ where
         Some(audio_state)
     };
     let Some(selected) = selected else {
-        return min;
+        return safe_min;
     };
     let levels = selected.levels();
     let raw_value = match band.as_number() {
@@ -1129,27 +1174,20 @@ where
         Some(2.0) => levels.high,
         Some(4.0) => {
             if !levels.raw_ready {
-                return min;
+                return safe_min;
             }
-            // `raw || 0`: NaN and -0 read as 0.
-            let raw = if levels.raw == 0.0 || levels.raw.is_nan() {
-                0.0
-            } else {
-                levels.raw
-            };
+            let raw = finite_or(levels.raw, 0.0);
             (math_clamp(raw, -1.0, 1.0) + 1.0) * 0.5
         }
         Some(3.0) => levels.vol,
         _ => 0.0,
     };
-    let raw_value = math_clamp(raw_value, 0.0, 1.0);
-    min + raw_value * (max - min)
+    let raw_value = math_clamp(finite_or(raw_value, 0.0), 0.0, 1.0);
+    lerp_range(safe_min, safe_max, raw_value)
 }
 
-/// `Pipeline.resolveUniformValue(value, time, paramSpec)`: `None` when the
-/// value is not an automation descriptor (the reference returns it
-/// unchanged); otherwise the evaluation scaled into the spec's range, rounded
-/// with `Math.round` for `type: 'int'` specs.
+/// Resolves a scalar automation value. Use `resolve_uniform_value_checked`
+/// to distinguish invalid integer results from values without automation.
 pub fn resolve_uniform_value<M, A>(
     value: &JsValue,
     time: f64,
@@ -1161,15 +1199,50 @@ where
     M: MidiSource + ?Sized,
     A: AudioSource + ?Sized,
 {
+    resolve_uniform_value_checked(value, time, param_spec, external, context, false)
+        .ok()
+        .flatten()
+}
+
+/// Resolves a scalar uniform with the current integer bounds, or the legacy
+/// conditional rounding rules when a compiled graph selects 1.x shaders.
+pub fn resolve_uniform_value_checked<M, A>(
+    value: &JsValue,
+    time: f64,
+    param_spec: &JsValue,
+    external: ExternalState<'_, M, A>,
+    context: AutomationContext,
+    legacy_edition: bool,
+) -> Result<Option<f64>, JsError>
+where
+    M: MidiSource + ?Sized,
+    A: AudioSource + ?Sized,
+{
     if !is_automation_value(value) {
-        return None;
+        return Ok(None);
     }
     let resolved = evaluate_automation(value, time, Range::Spec(param_spec), external, context);
-    Some(if param_spec.get("type").strict_eq_str("int") {
-        let rounded = math_round(resolved);
-        if rounded == 0.0 { 0.0 } else { rounded }
-    } else {
-        resolved
+    if !param_spec.get("type").strict_eq_str("int") {
+        return Ok(Some(resolved));
+    }
+    if legacy_edition {
+        return Ok(Some(if param_spec.get("legacyRound").truthy() {
+            math_round(resolved)
+        } else {
+            resolved
+        }));
+    }
+    coerce_discrete_int(
+        resolved,
+        param_spec.get("min").as_number(),
+        param_spec.get("max").as_number(),
+    )
+    .map(|coerced| Some(coerced.value))
+    .map_err(|_| {
+        JsError::range_error(format!(
+            "Automation value for integer parameter must be finite and within |round(value)| < 2^24 (got {})",
+            number_to_string(resolved)
+        ))
     })
 }
 

@@ -132,7 +132,8 @@ if (!writableCargoHome(configuredCargoHome)) {
 // budget; with the variable unset the full suite below runs exactly as before.
 const changedFiles = (process.env.NM_CHANGED_FILES || '')
   .split('\n').map(s => s.trim().replace(ROOT + '/', '')).filter(Boolean)
-if (changedFiles.length > 0) {
+if (changedFiles.length > 0 && process.env.NM_SHARD_COUNT === undefined &&
+    process.env.NM_SHARD_INDEX === undefined) {
   const catalogTouched = changedFiles.some(p =>
     p.startsWith('crates/noisemaker-effects/catalog/') || p === 'parity/reference.json')
   const crates = new Set()

@@ -1068,11 +1068,7 @@ impl<'a> Parser<'a> {
     fn parse_seed_directive(&mut self, has_statements: bool) -> PResult<()> {
         let t = self.advance(); // consume 'seed'
         if self.program_seed.is_some() {
-            return Err(self.error_at(
-                "P011",
-                "Only one seed directive is allowed per program",
-                t,
-            ));
+            return Err(self.error_at("P011", "Only one seed directive is allowed per program", t));
         }
         if has_statements {
             return Err(self.error_at(

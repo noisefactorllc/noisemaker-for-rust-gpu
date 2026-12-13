@@ -405,7 +405,8 @@ mod tests {
         );
 
         // Non-finite / out-of-range integer functions still produce the range diagnostic.
-        let bad_src = "search synth\nseed 5\nnoise(octaves: () => seed / 0).write(o0)\nrender(o0)\n";
+        let bad_src =
+            "search synth\nseed 5\nnoise(octaves: () => seed / 0).write(o0)\nrender(o0)\n";
         let bad_graph =
             compile_graph(bad_src, &registry, &CompileOptions::default()).expect("compile_graph");
         let bad_pass = &bad_graph.get("passes").as_array().expect("passes")[0];
@@ -416,7 +417,8 @@ mod tests {
         )
         .expect_err("division by zero must fail integer range check");
         assert!(
-            err.to_string().contains("Automation value for integer parameter must be finite"),
+            err.to_string()
+                .contains("Automation value for integer parameter must be finite"),
             "unexpected error: {err}"
         );
     }

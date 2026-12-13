@@ -1454,7 +1454,10 @@ impl<'r> Validator<'r> {
     }
 
     fn scope_seed(&self) -> u32 {
-        self.seed_scopes.last().copied().unwrap_or(self.program_seed)
+        self.seed_scopes
+            .last()
+            .copied()
+            .unwrap_or(self.program_seed)
     }
 
     fn in_own_seed(&self) -> bool {
@@ -1499,7 +1502,8 @@ impl<'r> Validator<'r> {
             V::Obj(obj) => {
                 for holder in [node.clone(), node.get_opt("kwargs")] {
                     let id_node = holder.get_opt("_id");
-                    if matches!(id_node, V::Obj(_)) && id_node.get_opt("_letIdOrigin").is_undefined()
+                    if matches!(id_node, V::Obj(_))
+                        && id_node.get_opt("_letIdOrigin").is_undefined()
                     {
                         self.let_id_origins += 1;
                         id_node.set("_letIdOrigin", V::num(self.let_id_origins as f64))?;
@@ -3403,9 +3407,9 @@ impl<'r> Validator<'r> {
                     self.value_keys.push(format!("{element_key}/{param_key}"));
                     self.value_absolute.push(absolute_seed);
                     self.seed_scopes.push(call_seed);
-                    self.seed_scope_own.push(restarts_keys || self.in_own_seed());
-                    let chain_result =
-                        self.process_chain(ctx, &node.get("chain")?, V::Null, true);
+                    self.seed_scope_own
+                        .push(restarts_keys || self.in_own_seed());
+                    let chain_result = self.process_chain(ctx, &node.get("chain")?, V::Null, true);
                     self.value_keys.pop();
                     self.value_absolute.pop();
                     self.seed_scopes.pop();
@@ -3419,13 +3423,10 @@ impl<'r> Validator<'r> {
                     self.value_keys.push(format!("{element_key}/{param_key}"));
                     self.value_absolute.push(absolute_seed);
                     self.seed_scopes.push(call_seed);
-                    self.seed_scope_own.push(restarts_keys || self.in_own_seed());
-                    let chain_result = self.process_chain(
-                        ctx,
-                        &V::array_from(vec![node.clone()]),
-                        V::Null,
-                        true,
-                    );
+                    self.seed_scope_own
+                        .push(restarts_keys || self.in_own_seed());
+                    let chain_result =
+                        self.process_chain(ctx, &V::array_from(vec![node.clone()]), V::Null, true);
                     self.value_keys.pop();
                     self.value_absolute.pop();
                     self.seed_scopes.pop();

@@ -13,7 +13,8 @@ fn registry() -> Registry {
 }
 
 fn compile_ok(reg: &Registry, src: &str) -> Value {
-    let compiled = compile(src, reg).unwrap_or_else(|err| panic!("compile failed for {src}: {err}"));
+    let compiled =
+        compile(src, reg).unwrap_or_else(|err| panic!("compile failed for {src}: {err}"));
     let diags = compiled.get("diagnostics").as_array().expect("diagnostics");
     assert!(
         diags.is_empty(),
@@ -33,7 +34,8 @@ fn parse_err_code(reg: &Registry, src: &str) -> String {
 }
 
 fn diag_codes(reg: &Registry, src: &str) -> Vec<String> {
-    let compiled = compile(src, reg).unwrap_or_else(|err| panic!("compile failed for {src}: {err}"));
+    let compiled =
+        compile(src, reg).unwrap_or_else(|err| panic!("compile failed for {src}: {err}"));
     compiled
         .get("diagnostics")
         .as_array()
@@ -118,7 +120,13 @@ fn seed_directive_and_element_seed_inherit_authority_values() {
         .as_array()
         .unwrap()[0];
     assert_eq!(step.get("args").get("seed"), &Value::Number(1.0));
-    let roundtrip = unparse(&authored, &Value::Undefined, &UnparseOptions::default(), &reg).unwrap();
+    let roundtrip = unparse(
+        &authored,
+        &Value::Undefined,
+        &UnparseOptions::default(),
+        &reg,
+    )
+    .unwrap();
     assert!(roundtrip.contains("seed 5"), "unparsed:\n{roundtrip}");
     assert!(roundtrip.contains("seed: 1"), "unparsed:\n{roundtrip}");
 }
@@ -225,7 +233,12 @@ fn element_seed_not_in_pass_uniforms_draws_and_member_order_match_reference() {
             &noisemaker_dsl::parser::ParseOptions::default(),
         )
         .unwrap();
-        let ast_keys: Vec<&str> = ast.as_object().unwrap().keys().map(String::as_str).collect();
+        let ast_keys: Vec<&str> = ast
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         let seed_pos = ast_keys.iter().position(|k| *k == "seed").unwrap();
         let shaders_pos = ast_keys.iter().position(|k| *k == "shaders").unwrap();
         assert!(
@@ -274,12 +287,36 @@ fn invalid_element_seed_emits_s012() {
 fn call_seed_attaches_to_integer_functions_and_bare_seed() {
     let reg = registry();
     let cases = [
-        ("search synth\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n", "seed", 0.0),
-        ("search synth\nseed 5\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n", "seed", 5.0),
-        ("search synth\nnoise(octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n", "octaves", 0.0),
-        ("search synth\nseed 5\nnoise(octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n", "octaves", 5.0),
-        ("search synth\nnoise(_seed: 5, octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n", "octaves", 5.0),
-        ("search synth\nnoise(_seed: 5, octaves: seed).write(o0)\nrender(o0)\n", "octaves", 5.0),
+        (
+            "search synth\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n",
+            "seed",
+            0.0,
+        ),
+        (
+            "search synth\nseed 5\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n",
+            "seed",
+            5.0,
+        ),
+        (
+            "search synth\nnoise(octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n",
+            "octaves",
+            0.0,
+        ),
+        (
+            "search synth\nseed 5\nnoise(octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n",
+            "octaves",
+            5.0,
+        ),
+        (
+            "search synth\nnoise(_seed: 5, octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n",
+            "octaves",
+            5.0,
+        ),
+        (
+            "search synth\nnoise(_seed: 5, octaves: seed).write(o0)\nrender(o0)\n",
+            "octaves",
+            5.0,
+        ),
     ];
     for (src, param, expected_call_seed) in cases {
         let _ = compile_ok(&reg, src);

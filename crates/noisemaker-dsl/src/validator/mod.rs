@@ -4060,12 +4060,62 @@ impl<'r> Validator<'r> {
     }
 }
 
-/// `clone(node)`: `JSON.parse(JSON.stringify(node))` for objects.
+/// `clone(node)`: `JSON.parse(JSON.stringify(node))` for objects, except that
+/// a negative zero keeps its sign.
 fn clone(node: &V) -> V {
     if node.truthy() && node.type_of() == "object" {
-        node.json_clone()
+        let copy = node.json_clone();
+        with_negative_zeros(node, &copy);
+        copy
     } else {
         node.clone()
+    }
+}
+
+/// `withNegativeZeros(source, copy)`: JSON writes a negative zero as 0. Put
+/// the sign back wherever the source held one, so the JSON copy differs from
+/// the source in nothing else.
+fn with_negative_zeros(source: &V, copy: &V) {
+    fn is_negative_zero(v: &V) -> bool {
+        matches!(v, V::Num(n) if *n == 0.0 && n.is_sign_negative())
+    }
+    match (source, copy) {
+        (V::Obj(src), V::Obj(dst)) => {
+            // `typeof source.toJSON === 'function'`: the copy is the round
+            // trip of the serialization `toJSON` produces, so its zeros stand.
+            if matches!(src.borrow().get("toJSON"), Some(V::Func(_))) {
+                return;
+            }
+            // `Object.keys(source)`: the enumerable own properties.
+            for (key, source_value) in src.borrow().entries() {
+                if !dst.borrow().contains(&key) {
+                    continue;
+                }
+                if is_negative_zero(&source_value) {
+                    dst.borrow_mut().insert(&key, V::Num(-0.0));
+                    continue;
+                }
+                let dst_value = dst.borrow().get(&key).cloned();
+                if let Some(dst_value) = dst_value {
+                    with_negative_zeros(&source_value, &dst_value);
+                }
+            }
+        }
+        (V::Arr(src), V::Arr(dst)) => {
+            let src = src.borrow();
+            for (i, source_value) in src.iter().enumerate() {
+                let dst_value = dst.borrow().get(i).cloned();
+                let Some(dst_value) = dst_value else {
+                    continue;
+                };
+                if is_negative_zero(source_value) {
+                    dst.borrow_mut()[i] = V::Num(-0.0);
+                    continue;
+                }
+                with_negative_zeros(source_value, &dst_value);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4109,6 +4159,59 @@ fn values_strict_equal(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_clone_keeps_negative_zeros_from_the_source() {
+        // `clone` is the JSON round trip except that a negative zero keeps its
+        // sign: an object field, a nested object field and an array element
+        // all restore -0, while other values keep the round trip.
+        let source = V::object_from(vec![
+            ("value", V::Num(-0.0)),
+            ("nested", V::object_from(vec![("value", V::Num(-0.0))])),
+            (
+                "array",
+                V::array_from(vec![
+                    V::Null,
+                    V::Num(f64::NAN),
+                    V::Num(f64::NEG_INFINITY),
+                    V::Num(-0.0),
+                    V::Num(0.0),
+                ]),
+            ),
+        ]);
+        let copy = clone(&source);
+        let V::Obj(obj) = &copy else {
+            panic!("clone of an object is an object")
+        };
+        let negative_zero = |v: &V| matches!(v, V::Num(n) if *n == 0.0 && n.is_sign_negative());
+        let positive_zero = |v: &V| matches!(v, V::Num(n) if *n == 0.0 && !n.is_sign_negative());
+        assert!(
+            obj.borrow()
+                .get("value")
+                .map(negative_zero)
+                .unwrap_or(false)
+        );
+        let V::Obj(nested) = obj.borrow().get("nested").cloned().unwrap() else {
+            panic!("nested object copy")
+        };
+        assert!(
+            nested
+                .borrow()
+                .get("value")
+                .map(negative_zero)
+                .unwrap_or(false)
+        );
+        let V::Arr(array) = obj.borrow().get("array").cloned().unwrap() else {
+            panic!("array copy")
+        };
+        let array = array.borrow();
+        // The JSON round trip: null stays null, NaN and -Infinity become null.
+        assert!(matches!(array[0], V::Null));
+        assert!(matches!(array[1], V::Null));
+        assert!(matches!(array[2], V::Null));
+        assert!(negative_zero(&array[3]));
+        assert!(positive_zero(&array[4]));
+    }
 
     #[test]
     fn missing_search_directive_throws() {

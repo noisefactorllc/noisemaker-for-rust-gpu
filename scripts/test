@@ -200,6 +200,73 @@ if (changedFiles.length > 0) {
   process.exit(0)
 }
 
+// ---- sharded mode (NM_SHARD_COUNT / NM_SHARD_INDEX) ----------------------------------
+// The supervisor runs each shard as its own bounded invocation. Every shard together
+// covers every gate; each shard keeps one compile-heavy step at most so a cold run
+// stays inside its time budget. With the variables unset nothing here runs and the
+// full suite below behaves exactly as before.
+const shardCount = Number(process.env.NM_SHARD_COUNT || NaN)
+const shardIndex = Number(process.env.NM_SHARD_INDEX || NaN)
+const shardFile = join(ROOT, '.nm-test-shards')
+if (process.env.NM_SHARD_COUNT !== undefined && process.env.NM_SHARD_INDEX !== undefined) {
+  const declared = existsSync(shardFile) ? Number(readFileSync(shardFile, 'utf8').trim()) : NaN
+  if (!(declared >= 2 && declared <= 8) || shardCount !== declared ||
+      !(shardIndex >= 0 && shardIndex < shardCount)) {
+    console.error('NM_SHARD_COUNT/NM_SHARD_INDEX disagree with .nm-test-shards')
+    process.exit(1)
+  }
+  const binPath = name => join(ROOT, 'target', 'release', name)
+  const ensureBin = name => { if (!existsSync(binPath(name))) run(cargo, ['build', '--release', '--bin', name], { env }) }
+  const allPrograms = () => ['programs', 'corpus', 'coverage', 'timed', 'curated'].flatMap(dir =>
+    readdirSync(join(ROOT, 'parity', dir)).filter(f => f.endsWith('.dsl')).sort().map(f => join(ROOT, 'parity', dir, f)))
+  const testedInShard = ['noisemaker-effects', 'noisemaker-dsl', 'noisemaker-input',
+    ...(process.platform === 'darwin' ? ['noisemaker-tint'] : [])]
+  const steps = [
+    ['workflow contract', () => run('node', ['--test', 'scripts/workflow-contract.test.mjs'], { env })],
+    ['catalog freshness', () => run('node', ['parity/check_effects.mjs'], { env })],
+    ['kit-compat freshness', () => run('node', ['tools/generate-kit-compat.mjs', '--check'], { env })],
+    ['coverage freshness', () => run('node', ['tools/generate-coverage.mjs', '--check'], { env })],
+    ['dsl, effects and input tests', () => run(cargo, ['test', '--release',
+      ...testedInShard.flatMap(name => ['-p', name])], { env })],
+    ['host differentials', () => run(cargo, ['test', '--release', '-p', 'noisemaker-host', '--', '--nocapture'], { env })],
+    ['frontend parity', () => {
+      ensureBin('nm-render')
+      run('node', ['parity/check_frontend.mjs', '--programs', ...allPrograms()], {
+        env: { ...env, NM_RENDER: binPath('nm-render') }
+      })
+    }],
+    ['dsl tools', () => {
+      ensureBin('nm-dsl')
+      run('node', ['parity/check_dsl_tools.mjs', '--rust-frontend'], { env: { ...env, NM_DSL: binPath('nm-dsl') } })
+    }],
+    ['program state', () => {
+      ensureBin('nm-program-state')
+      run('node', ['parity/check_program_state.mjs'], { env: { ...env, NM_PROGRAM_STATE: binPath('nm-program-state') } })
+    }],
+    ['api and portable', () => {
+      ensureBin('nm-api')
+      run('node', ['parity/check_api.mjs'], { env: { ...env, NM_API: binPath('nm-api') } })
+      run('node', ['parity/check_portable.mjs'], { env: { ...env, NM_API: binPath('nm-api') } })
+    }],
+    ['input-state gates', () => {
+      ensureBin('nm-input-dump')
+      for (const gate of ['check_midi_state', 'check_audio_state', 'check_automation']) {
+        run('node', [`parity/${gate}.mjs`], { env: { ...env, NM_INPUT_DUMP: binPath('nm-input-dump') } })
+      }
+    }]
+  ]
+  const plan = { 0: [0, 1, 2, 3], 1: [4], 2: [5], 3: [7, 8], 4: [6], 5: [9, 10] }
+  const mine = (plan[shardIndex] || []).map(i => steps[i])
+  if (!mine.length) {
+    console.error(`no step plan for shard ${shardIndex} of ${shardCount}`)
+    process.exit(1)
+  }
+  console.log(`scripts/test: shard ${shardIndex}/${shardCount}: ${mine.map(s => s[0]).join(', ')}`)
+  for (const [, fn] of mine) fn()
+  console.log(`scripts/test: shard ${shardIndex} passed`)
+  process.exit(0)
+}
+
 // ---- gates ---------------------------------------------------------------------------
 run('node', ['--test', 'scripts/workflow-contract.test.mjs'], { env })
 run('node', ['parity/check_effects.mjs'], { env })

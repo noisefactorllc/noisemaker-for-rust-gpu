@@ -96,6 +96,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Missing ',' between subchain arguments",
     },
     DiagnosticInfo {
+        code: "P011",
+        stage: "parser",
+        severity: "error",
+        message: "Invalid seed directive",
+    },
+    DiagnosticInfo {
         code: "P014",
         stage: "parser",
         severity: "error",
@@ -160,6 +166,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         stage: "semantic",
         severity: "warning",
         message: "Duplicate element _id",
+    },
+    DiagnosticInfo {
+        code: "S012",
+        stage: "semantic",
+        severity: "error",
+        message: "Invalid random call",
     },
     DiagnosticInfo {
         code: "S014",

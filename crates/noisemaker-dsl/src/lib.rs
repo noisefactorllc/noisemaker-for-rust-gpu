@@ -24,6 +24,7 @@ pub mod compiler;
 pub mod constants;
 pub mod diagnostics;
 pub mod discrete_int;
+pub mod draws;
 pub mod effect;
 pub mod effect_validator;
 pub mod error;

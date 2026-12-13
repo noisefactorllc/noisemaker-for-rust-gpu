@@ -1385,6 +1385,10 @@ pub fn unparse_call(call: &Value, options: &UnparseOptions<'_>) -> Result<String
             if key == "_skip" && strict_equals(&value, &false.into()) {
                 continue;
             }
+            // Skip inherited seeds that were drawn rather than authored.
+            if get_opt(&get(call, "inheritedSeeds")?, &key).is_truthy() {
+                continue;
+            }
             // Get spec from options if available
             let spec = or(member(&specs, &key), || Value::Null);
             // Without an effect definition, fall back to the op schema the
@@ -1398,7 +1402,9 @@ pub fn unparse_call(call: &Value, options: &UnparseOptions<'_>) -> Result<String
             let source_form = get_opt(&get(call, "argSources")?, &key);
 
             // Check against default value
-            if default_spec.is_truthy() {
+            let keep_explicit = get_opt(&get(call, "authoredSeeds")?, &key).is_truthy()
+                || get_opt(&get(call, "inheritedSeeds")?, &key).is_truthy();
+            if default_spec.is_truthy() && !keep_explicit {
                 let default = member(&default_spec, "default");
                 if !default.is_undefined() {
                     let formatted_value = format_argument(&value, &spec, &source_form)?;
@@ -2200,9 +2206,11 @@ pub fn unparse(
         Ok(())
     };
 
-    // Add search directive (and optional shaders pragma) if present
+    // Add search directive (and optional shaders/seed directives) if present
     let shaders_val = get(compiled, "shaders")?;
     let has_shaders = !shaders_val.is_undefined() && !shaders_val.is_null();
+    let seed_val = get(compiled, "seed")?;
+    let has_seed = !seed_val.is_undefined() && !seed_val.is_null();
     if greater_than_zero(&member(&search_namespaces, "length"))?
         && !options.omit_search_directive.is_truthy()
     {
@@ -2219,12 +2227,20 @@ pub fn unparse(
                 format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
             )?;
         }
+        if has_seed {
+            write_directive("seed", format!("seed {}", to_string(&seed_val)?))?;
+        }
         lines.push(String::new()); // First blank line after header directives
-    } else if has_shaders {
-        write_directive(
-            "shaders",
-            format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
-        )?;
+    } else if has_shaders || has_seed {
+        if has_shaders {
+            write_directive(
+                "shaders",
+                format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
+            )?;
+        }
+        if has_seed {
+            write_directive("seed", format!("seed {}", to_string(&seed_val)?))?;
+        }
         lines.push(String::new());
     }
 
@@ -2730,6 +2746,24 @@ pub fn unparse(
             let arg_sources = get(step, "argSources")?;
             if arg_sources.is_truthy() {
                 call.insert("argSources", arg_sources);
+            }
+            let inherited_seeds = get(step, "inheritedSeeds")?;
+            if inherited_seeds.is_truthy() {
+                call.insert("inheritedSeeds", inherited_seeds);
+            }
+            let authored_seeds = get(step, "authoredSeeds")?;
+            if authored_seeds.is_truthy() {
+                let mut authored_map = Object::new();
+                if let Some(items) = authored_seeds.as_array() {
+                    for item in items {
+                        if let Some(name) = item.as_str() {
+                            authored_map.insert(name.to_owned(), Value::Bool(true));
+                        }
+                    }
+                }
+                if !authored_map.is_empty() {
+                    call.insert("authoredSeeds", Value::Object(authored_map));
+                }
             }
 
             // Calculate indent: 4 spaces inside subchain, 2 outside; 0 for first element

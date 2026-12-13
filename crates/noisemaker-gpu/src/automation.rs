@@ -85,9 +85,20 @@ pub(crate) fn resolve_integer_function(
         Some("Ident") => ast.get("name").as_str(),
         _ => None,
     };
+    let scoped_globals;
+    let eval_globals = if globals.get_or_undefined("seed").is_nullish()
+        && let Some(call_seed) = value.get("_callSeed").as_f64()
+    {
+        let mut with_seed = globals.clone();
+        with_seed.insert("seed", Value::Number(call_seed));
+        scoped_globals = with_seed;
+        &scoped_globals
+    } else {
+        globals
+    };
     let raw = expression
         .and_then(|source| {
-            evaluate_numeric_expression(source, globals, |name, value| match name {
+            evaluate_numeric_expression(source, eval_globals, |name, value| match name {
                 "sin" => Some(browser_math::sin(value)),
                 "cos" => Some(browser_math::cos(value)),
                 "log" => Some(browser_math::log(value)),
@@ -319,5 +330,94 @@ mod tests {
         assert!(req.selected.is_empty());
         let req = audio_input_requirements(&passes[1..], |_| true);
         assert!(req.needs_legacy && !req.needs_legacy_raw);
+    }
+
+    #[test]
+    fn seed_directive_and_element_seed_resolve_to_authority_values() {
+        use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
+        use noisemaker_dsl::discrete_int::is_runtime_integer_function;
+        use noisemaker_dsl::{Registry, compile};
+
+        let registry = Registry::with_catalog();
+        let mut globals = Object::new();
+        globals.insert("time", Value::Number(0.0));
+        globals.insert("frame", Value::Number(0.0));
+
+        let cases = [
+            ("", "noise(speed: 1)", "seed", 1.0),
+            ("seed 5\n", "noise(speed: 1)", "seed", 84.0),
+            ("", "noise(_seed: 5, speed: 1)", "seed", 61.0),
+            ("", "noise(seed: () => seed + 1)", "seed", 1.0),
+            ("seed 5\n", "noise(seed: () => seed + 1)", "seed", 6.0),
+            ("", "noise(octaves: () => seed % 3 + 1)", "octaves", 1.0),
+            (
+                "seed 5\n",
+                "noise(octaves: () => seed % 3 + 1)",
+                "octaves",
+                3.0,
+            ),
+            (
+                "",
+                "noise(_seed: 5, octaves: () => seed % 3 + 1)",
+                "octaves",
+                3.0,
+            ),
+            ("", "noise(_seed: 5, octaves: seed)", "octaves", 5.0),
+        ];
+
+        for (prelude, call, param, expected) in cases {
+            let src = format!("search synth\n{prelude}{call}.write(o0)\nrender(o0)\n");
+            let compiled = compile(&src, &registry).expect("compile");
+            let diags = compiled.get("diagnostics").as_array().expect("diagnostics");
+            assert!(
+                diags.is_empty(),
+                "expected 0 diagnostics for:\n{src}\ngot: {diags:?}"
+            );
+            let graph =
+                compile_graph(&src, &registry, &CompileOptions::default()).expect("compile_graph");
+            let pass = &graph.get("passes").as_array().expect("passes")[0];
+            let raw = pass.get("uniforms").get(param);
+            let spec = pass.get("uniformSpecs").get(param);
+            let resolved = if is_runtime_integer_function(raw, spec, false) {
+                resolve_integer_function(raw, spec, &globals).expect("resolve integer function")
+            } else {
+                raw.clone()
+            };
+            assert_eq!(
+                resolved,
+                Value::Number(expected),
+                "wrong {param} for:\n{src}"
+            );
+        }
+
+        // Frame-level seed overrides callSeed when present in state.
+        let src = "search synth\nseed 5\nnoise(octaves: seed).write(o0)\nrender(o0)\n";
+        let graph =
+            compile_graph(src, &registry, &CompileOptions::default()).expect("compile_graph");
+        let pass = &graph.get("passes").as_array().expect("passes")[0];
+        let raw = pass.get("uniforms").get("octaves");
+        let spec = pass.get("uniformSpecs").get("octaves");
+        let mut with_frame_seed = globals.clone();
+        with_frame_seed.insert("seed", Value::Number(7.0));
+        assert_eq!(
+            resolve_integer_function(raw, spec, &with_frame_seed).unwrap(),
+            Value::Number(7.0)
+        );
+
+        // Non-finite / out-of-range integer functions still produce the range diagnostic.
+        let bad_src = "search synth\nseed 5\nnoise(octaves: () => seed / 0).write(o0)\nrender(o0)\n";
+        let bad_graph =
+            compile_graph(bad_src, &registry, &CompileOptions::default()).expect("compile_graph");
+        let bad_pass = &bad_graph.get("passes").as_array().expect("passes")[0];
+        let err = resolve_integer_function(
+            bad_pass.get("uniforms").get("octaves"),
+            bad_pass.get("uniformSpecs").get("octaves"),
+            &globals,
+        )
+        .expect_err("division by zero must fail integer range check");
+        assert!(
+            err.to_string().contains("Automation value for integer parameter must be finite"),
+            "unexpected error: {err}"
+        );
     }
 }

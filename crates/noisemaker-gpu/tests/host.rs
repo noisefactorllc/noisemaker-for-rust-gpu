@@ -194,6 +194,44 @@ fn authored_integer_step_values_reach_the_frame_resolver() {
 }
 
 #[test]
+fn seed_directive_and_element_seed_render_like_authority_literals() {
+    let device = device();
+    let cases = [
+        (
+            "search synth\nseed 5\nnoise(speed: 1).write(o0)\nrender(o0)",
+            "search synth\nnoise(seed: 84, speed: 1).write(o0)\nrender(o0)",
+        ),
+        (
+            "search synth\nnoise(_seed: 5, speed: 1).write(o0)\nrender(o0)",
+            "search synth\nnoise(seed: 61, speed: 1).write(o0)\nrender(o0)",
+        ),
+        (
+            "search synth\nseed 5\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)",
+            "search synth\nnoise(seed: 6).write(o0)\nrender(o0)",
+        ),
+        (
+            "search synth\nnoise(_seed: 5, octaves: seed).write(o0)\nrender(o0)",
+            "search synth\nnoise(seed: 61, octaves: 5).write(o0)\nrender(o0)",
+        ),
+    ];
+    for (seeded_src, literal_src) in cases {
+        let mut seeded = renderer(&device, 16);
+        compile(&mut seeded, seeded_src);
+        seeded.render(0.0).unwrap();
+
+        let mut literal = renderer(&device, 16);
+        compile(&mut literal, literal_src);
+        literal.render(0.0).unwrap();
+
+        assert_eq!(
+            output(&mut seeded),
+            output(&mut literal),
+            "rendered mismatch for:\n{seeded_src}\nvs:\n{literal_src}"
+        );
+    }
+}
+
+#[test]
 fn parameter_values_follow_the_uniform_bindings() {
     let device = device();
     let mut r = renderer(&device, 8);

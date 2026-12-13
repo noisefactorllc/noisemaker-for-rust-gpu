@@ -643,11 +643,28 @@ pub fn validate_with_hooks(
     collect_authored_ids(ast.get("plans"), &mut authored_ids);
     collect_authored_ids(ast.get("vars"), &mut authored_ids);
     let ast = V::from_value(ast);
+    let seed_node = ast.get_opt("seed");
+    let has_seed_directive = seed_node.truthy();
+    let program_seed = match seed_node.get_opt("value") {
+        V::Num(n) if n.is_finite() && n.fract() == 0.0 && (0.0..=4_294_967_295.0).contains(&n) => {
+            n as u32
+        }
+        _ => 0,
+    };
     let mut validator = Validator {
         registry,
         hooks,
         std_enums: registry.std_enums(),
         is_legacy_1x,
+        program_seed,
+        has_seed_directive,
+        draws: false,
+        key_scope: Vec::new(),
+        if_count: 0,
+        seed_scopes: Vec::new(),
+        seed_scope_own: Vec::new(),
+        value_keys: Vec::new(),
+        value_absolute: Vec::new(),
         diagnostics: Vec::new(),
         symbols: HashMap::new(),
         program_search_order: V::Undefined,
@@ -681,6 +698,23 @@ pub struct Validator<'r> {
     std_enums: Object,
     /// `true` when the program declares a 1.x `shaders` pragma.
     is_legacy_1x: bool,
+    /// The program seed (`ast.seed?.value ?? 0`).
+    program_seed: u32,
+    /// `true` when the program has a `seed` directive.
+    has_seed_directive: bool,
+    /// `true` when the program performed any seeded draw (including seed inheritance).
+    draws: bool,
+    /// Active key-scope segments (e.g. `if_1/b0`).
+    key_scope: Vec<String>,
+    if_count: usize,
+    /// Active `_seed:` scope seeds, innermost last.
+    seed_scopes: Vec<u32>,
+    /// Whether each pushed seed scope originates from `_seed:`.
+    seed_scope_own: Vec<bool>,
+    /// Enclosing parameter draw keys while compiling nested call/chain surface arguments.
+    value_keys: Vec<String>,
+    /// Whether each enclosing value key already carries an absolute seed scope.
+    value_absolute: Vec<bool>,
     /// `diagnosticsList`.
     diagnostics: Vec<V>,
     /// `symbols` (a Map keyed by variable name).
@@ -1074,7 +1108,7 @@ impl<'r> Validator<'r> {
                     let has_bound_keyword = val_kwargs.truthy()
                         && object_keys(&val_kwargs)?
                             .iter()
-                            .any(|key| key != "_skip" && key != "_id");
+                            .any(|key| key != "_skip" && key != "_id" && key != "_seed");
                     let limit = if has_bound_keyword {
                         let stored = val.get_opt("positionalsByIndex").get_opt("colorSplatLimit");
                         if stored.is_nullish() {
@@ -1347,6 +1381,14 @@ impl<'r> Validator<'r> {
             .filter_map(|v| v.get_opt("name").as_str().map(str::to_owned))
             .collect();
         Ok(())
+    }
+
+    fn scope_seed(&self) -> u32 {
+        self.seed_scopes.last().copied().unwrap_or(self.program_seed)
+    }
+
+    fn in_own_seed(&self) -> bool {
+        self.seed_scope_own.last().copied().unwrap_or(false)
     }
 
     fn next_occurrence(&mut self, name: String) -> String {
@@ -2557,6 +2599,61 @@ impl<'r> Validator<'r> {
             return Ok(Some(V::num(idx)));
         }
         let element_names = self.element_names(&call, original)?;
+        let key_op = crate::migration::draw_key_effect_name(&op_name);
+        let key_name = match &element_names {
+            Some((_, name)) => name.clone(),
+            None => call.get_opt("_letOccurrence").to_js_string(),
+        };
+        let mut element_seed: Option<u32> = None;
+        let raw_call_kw = call.get("kwargs")?;
+        if raw_call_kw.truthy() {
+            let own_seed = raw_call_kw.get("_seed")?;
+            if !own_seed.is_undefined() {
+                let valid = if own_seed.get_opt("type").is_str("Number") {
+                    match own_seed.get_opt("value") {
+                        V::Num(n)
+                            if n.is_finite()
+                                && n.fract() == 0.0
+                                && (0.0..=4_294_967_295.0).contains(&n) =>
+                        {
+                            Some(n as u32)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(seed_value) = valid {
+                    element_seed = Some(seed_value);
+                } else {
+                    let diag_site = if own_seed.get_opt("loc").truthy() {
+                        &own_seed
+                    } else {
+                        original
+                    };
+                    self.push_diag(
+                        "S012",
+                        diag_site,
+                        Some("_seed must be a whole number from 0 to 4294967295".to_owned()),
+                    )?;
+                }
+            }
+        }
+        let call_seed = element_seed.unwrap_or_else(|| self.scope_seed());
+        let restarts_keys = element_seed.is_some();
+        let parent_absolute = self.value_absolute.last().copied().unwrap_or(false);
+        let absolute_key = !restarts_keys && parent_absolute;
+        let absolute_seed = restarts_keys || parent_absolute;
+        let element_key = if restarts_keys {
+            key_op.clone()
+        } else if let Some(parent_key) = self.value_keys.last() {
+            format!("{parent_key}/e:{key_op}")
+        } else {
+            format!("{key_op}@{key_name}")
+        };
+        let inherits = self.has_seed_directive || restarts_keys || self.in_own_seed();
+        let mut authored_seeds: Vec<String> = Vec::new();
+        let mut inheritable: Vec<&Value> = Vec::new();
         let is_starter = self.registry.is_starter_op(&op_name);
         let starterless_root = current.is_null();
         let allow_passthrough_root =
@@ -2676,6 +2773,13 @@ impl<'r> Validator<'r> {
             if from_keyword {
                 seen.insert(arg_key.clone());
             }
+            if crate::effect::is_seed_param(&arg_key, def) && inherits {
+                if !node.is_undefined() {
+                    authored_seeds.push(arg_key.clone());
+                } else {
+                    inheritable.push(def);
+                }
+            }
             if node.get_opt("type").is_str("Chain") {
                 let entries = array_for(&node.get("chain")?, "node.chain", "some")?;
                 if entries
@@ -2706,11 +2810,58 @@ impl<'r> Validator<'r> {
                 &node,
                 &args,
                 &mut arg_sources,
+                call_seed,
+                restarts_keys,
+                absolute_seed,
+                &element_key,
             )?;
             if let Some(value) = resolved {
                 args.set(&arg_key, value)?;
             }
             i += 1;
+        }
+
+        // The element's own seed is kept for the unparser.
+        if kw.truthy() && !kw.get("_seed")?.is_undefined() {
+            if let Some(seed_value) = element_seed {
+                args.set("_seed", V::num(f64::from(seed_value)))?;
+            }
+            seen.insert("_seed".to_owned());
+        }
+
+        // Effect seeds the program did not set inherit from the scope's seed.
+        let mut inherited_seeds: Option<V> = None;
+        for def in inheritable {
+            let (Some(min), Some(max)) = (def.get("min").as_f64(), def.get("max").as_f64()) else {
+                continue;
+            };
+            if !min.is_finite() || !max.is_finite() {
+                continue;
+            }
+            let def_name = crate::js::value_to_property_key(def.get("name"));
+            let param_key = crate::migration::draw_key_param_name(&op_name, &def_name);
+            let mut key_parts: Vec<&str> = Vec::new();
+            if !(restarts_keys || absolute_key) {
+                for segment in &self.key_scope {
+                    if !segment.is_empty() {
+                        key_parts.push(segment.as_str());
+                    }
+                }
+            }
+            key_parts.push(element_key.as_str());
+            key_parts.push(param_key.as_str());
+            key_parts.push("inherit");
+            let key = key_parts.join("/");
+            self.draws = true;
+            let drawn = crate::draws::rand_int_from(
+                crate::draws::draw_u32(call_seed, &key),
+                min.ceil() as i64,
+                max.floor() as i64,
+            );
+            args.set(&def_name, V::num(drawn as f64))?;
+            inherited_seeds
+                .get_or_insert_with(V::new_object)
+                .set(&def_name, V::Bool(true))?;
         }
 
         let mut id_duplicate = false;
@@ -2848,6 +2999,15 @@ impl<'r> Validator<'r> {
         if let Some(sources) = arg_sources {
             step.set("argSources", sources)?;
         }
+        if !authored_seeds.is_empty() {
+            step.set(
+                "authoredSeeds",
+                V::array_from(authored_seeds.iter().map(|s| V::str(s)).collect()),
+            )?;
+        }
+        if let Some(inherited) = inherited_seeds {
+            step.set("inheritedSeeds", inherited)?;
+        }
         if starter_has_input && !self.is_legacy_1x {
             step.set("inlineStarter", V::Bool(true))?;
             if let Some(authored) = authored_inputs
@@ -2882,6 +3042,10 @@ impl<'r> Validator<'r> {
         node: &V,
         args: &V,
         arg_sources: &mut Option<V>,
+        call_seed: u32,
+        restarts_keys: bool,
+        absolute_seed: bool,
+        element_key: &str,
     ) -> Result<Option<V>, JsError> {
         let ntype = if node.truthy() {
             node.get("type")?
@@ -3010,13 +3174,38 @@ impl<'r> Validator<'r> {
                 if inline_surface.truthy() {
                     surf = inline_surface;
                 } else if node.truthy() && ntype.is_str("Chain") {
-                    let idx = self.process_chain(ctx, &node.get("chain")?, V::Null, true)?;
+                    let param_key = crate::migration::draw_key_param_name(op_name, arg_key);
+                    self.value_keys.push(format!("{element_key}/{param_key}"));
+                    self.value_absolute.push(absolute_seed);
+                    self.seed_scopes.push(call_seed);
+                    self.seed_scope_own.push(restarts_keys || self.in_own_seed());
+                    let chain_result =
+                        self.process_chain(ctx, &node.get("chain")?, V::Null, true);
+                    self.value_keys.pop();
+                    self.value_absolute.pop();
+                    self.seed_scopes.pop();
+                    self.seed_scope_own.pop();
+                    let idx = chain_result?;
                     if !idx.is_nullish() {
                         surf = V::object_from(vec![("kind", V::str("temp")), ("index", idx)]);
                     }
                 } else if node.truthy() && ntype.is_str("Call") {
-                    let idx =
-                        self.process_chain(ctx, &V::array_from(vec![node.clone()]), V::Null, true)?;
+                    let param_key = crate::migration::draw_key_param_name(op_name, arg_key);
+                    self.value_keys.push(format!("{element_key}/{param_key}"));
+                    self.value_absolute.push(absolute_seed);
+                    self.seed_scopes.push(call_seed);
+                    self.seed_scope_own.push(restarts_keys || self.in_own_seed());
+                    let chain_result = self.process_chain(
+                        ctx,
+                        &V::array_from(vec![node.clone()]),
+                        V::Null,
+                        true,
+                    );
+                    self.value_keys.pop();
+                    self.value_absolute.pop();
+                    self.seed_scopes.pop();
+                    self.seed_scope_own.pop();
+                    let idx = chain_result?;
                     if !idx.is_nullish() {
                         surf = V::object_from(vec![("kind", V::str("temp")), ("index", idx)]);
                     }
@@ -3422,6 +3611,7 @@ impl<'r> Validator<'r> {
                 is_string_node,
                 call,
                 args,
+                call_seed,
             ),
         }
     }
@@ -3586,6 +3776,7 @@ impl<'r> Validator<'r> {
         is_string_node: bool,
         call: &V,
         args: &V,
+        call_seed: u32,
     ) -> Result<Option<V>, JsError> {
         let def_default = def.get("default");
         let (def_min, def_max) = (def.get("min"), def.get("max"));
@@ -3698,7 +3889,11 @@ impl<'r> Validator<'r> {
                 } else {
                     compiled_func(&src)
                 };
-                func_with_bounds(function)
+                let value = func_with_bounds(function);
+                if is_int_type {
+                    value.define_hidden("_callSeed", V::num(f64::from(call_seed)));
+                }
+                value
             } else {
                 let shown = func_snippet(&src)?;
                 self.push_diag(
@@ -3773,17 +3968,22 @@ impl<'r> Validator<'r> {
             && has_str(STATE_VALUES, &node.get("name")?)
             && !self.is_own_choice(def, &node.get("name")?)?
         {
-            let function = if is_int_type && node.get("name")?.is_str("seed") {
+            let is_int_seed = is_int_type && node.get("name")?.is_str("seed");
+            let function = if is_int_seed {
                 closure("(state) => state.seed ?? callSeed")
             } else {
                 closure("(state) => state[key]")
             };
-            V::object_from(vec![
+            let value = V::object_from(vec![
                 ("fn", function),
                 ("min", V::from_value(def_min)),
                 ("max", V::from_value(def_max)),
                 ("_ast", node.clone()),
-            ])
+            ]);
+            if is_int_seed {
+                value.define_hidden("_callSeed", V::num(f64::from(call_seed)));
+            }
+            value
         } else if node.truthy() && ntype.is_str("Ident") && def.get("enum").is_truthy() {
             // Try to resolve the bare identifier within the param's enum path.
             let prefix = normalize_member_path(def.get("enum"));
@@ -3907,7 +4107,12 @@ impl<'r> Validator<'r> {
         if ty.is_str("IfStmt") {
             self.report_reads_before_let(&stmt.get("condition")?)?;
             let cond = self.eval_condition(&stmt.get("condition")?)?;
-            let then_branch = self.compile_block(&stmt.get("then")?)?;
+            self.if_count += 1;
+            let if_id = format!("if_{}", self.if_count);
+            self.key_scope.push(format!("{if_id}/b0"));
+            let then_branch = self.compile_block(&stmt.get("then")?);
+            self.key_scope.pop();
+            let then_branch = then_branch?;
             let mut elif = Vec::new();
             let elifs = stmt.get("elif")?;
             let elifs = if elifs.truthy() {
@@ -3915,13 +4120,21 @@ impl<'r> Validator<'r> {
             } else {
                 Vec::new()
             };
+            let mut branch_index = 1usize;
             for e in elifs {
                 self.report_reads_before_let(&e.get("condition")?)?;
                 let cond = self.eval_condition(&e.get("condition")?)?;
-                let then = self.compile_block(&e.get("then")?)?;
+                self.key_scope.push(format!("{if_id}/b{branch_index}"));
+                let then = self.compile_block(&e.get("then")?);
+                self.key_scope.pop();
+                let then = then?;
+                branch_index += 1;
                 elif.push(V::object_from(vec![("cond", cond), ("then", then)]));
             }
-            let else_branch = self.compile_block(&stmt.get("else")?)?;
+            self.key_scope.push(format!("{if_id}/b{branch_index}"));
+            let else_branch = self.compile_block(&stmt.get("else")?);
+            self.key_scope.pop();
+            let else_branch = else_branch?;
             return Ok(Self::with_source(
                 V::object_from(vec![
                     ("type", V::str("Branch")),
@@ -4031,7 +4244,13 @@ impl<'r> Validator<'r> {
             ("vars", vars),
             ("searchNamespaces", search_namespaces),
         ]);
-        // Preserve optional `shaders` edition pragma from the AST.
+        // Preserve optional `seed` directive and `shaders` edition pragma from the AST.
+        if self.has_seed_directive {
+            result.set("seed", V::num(f64::from(self.program_seed)))?;
+        }
+        if self.draws {
+            result.set("draws", V::Bool(true))?;
+        }
         let shaders_node = ast.get("shaders")?;
         if shaders_node.truthy() {
             let shaders_val = shaders_node.get("value")?;

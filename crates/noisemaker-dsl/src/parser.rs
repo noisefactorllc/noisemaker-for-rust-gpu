@@ -1272,10 +1272,6 @@ impl<'a> Parser<'a> {
             let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
             self.parse_shaders_directive(has_statements)?;
         }
-        if self.is_seed_directive_start() {
-            let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
-            self.parse_seed_directive(has_statements)?;
-        }
         let eof = self.expect(TokenType::Eof, "Expected end of input")?;
         let Some(program_search_order) = self
             .program_search_order
@@ -1295,11 +1291,11 @@ impl<'a> Parser<'a> {
             ("plans", Value::Array(plans)),
             ("render", render),
         ]);
-        if let Some(shaders) = self.program_shaders.clone() {
-            program.insert("shaders", shaders);
-        }
         if let Some(seed) = self.program_seed.clone() {
             program.insert("seed", seed);
+        }
+        if let Some(shaders) = self.program_shaders.clone() {
+            program.insert("shaders", shaders);
         }
         if !vars.is_empty() {
             program.insert("vars", Value::Array(vars));

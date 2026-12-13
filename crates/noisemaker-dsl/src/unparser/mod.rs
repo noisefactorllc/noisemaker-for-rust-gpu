@@ -104,6 +104,8 @@ pub struct UnparseOptions<'a> {
     pub let_arguments: bool,
     /// Let bindings already written in enclosing scopes.
     pub visible_lets: Rc<HashSet<String>>,
+    /// `keepLetNames`: keep plain effect `let` references by name when the program draws.
+    pub keep_let_names: Option<bool>,
 }
 
 impl std::fmt::Debug for UnparseOptions<'_> {
@@ -2158,6 +2160,13 @@ fn emit_vars_group(
     Ok(())
 }
 
+/// `programDraws(compiled)`: true when the validator saw a draw or the
+/// compiled program carries a `seed` directive.
+fn program_draws(compiled: &Value) -> bool {
+    strict_equals(&get_opt(compiled, "draws"), &Value::Bool(true))
+        || !get_opt(compiled, "seed").is_undefined()
+}
+
 /// `unparse(compiled, overrides, options)`: the complete DSL source of a compiled
 /// program.
 ///
@@ -2188,6 +2197,9 @@ pub fn unparse(
     let mut options = options.clone();
     if !options.enums.is_truthy() {
         options.enums = Rc::new(Value::Object(registry.std_enums()));
+    }
+    if options.keep_let_names.is_none() {
+        options.keep_let_names = Some(program_draws(compiled));
     }
     let mut lines: Vec<String> = Vec::new();
     let get_effect_def = options.get_effect_def.clone();
@@ -2398,8 +2410,23 @@ pub fn unparse(
             );
         }
         let mut inline_temps: Vec<Value> = Vec::new();
+        let mut temp_let_names: Vec<(Value, String)> = Vec::new();
+        let keep_let_names = options.keep_let_names.unwrap_or(false);
         for (_, entry) in &steps_by_temp {
             let args = or(get(&entry.step, "args")?, || Value::Object(Object::new()));
+            for value in values(&args) {
+                if is_kind_temp(&value)
+                    && let Some(source_let) = get_opt(&value, "sourceLet").as_str()
+                    && options.visible_lets.contains(source_let)
+                    && (!get_opt(&value, "sourceLetPlain").is_truthy() || keep_let_names)
+                {
+                    map_set(
+                        &mut temp_let_names,
+                        get_opt(&value, "index"),
+                        source_let.to_owned(),
+                    );
+                }
+            }
             let mut all = values(&args);
             all.extend(values(&entry.override_));
             for value in &all {
@@ -2413,9 +2440,11 @@ pub fn unparse(
             }
         }
         let steps_by_temp = Rc::new(steps_by_temp);
+        let temp_let_names = Rc::new(temp_let_names);
         let inline_code: Rc<RefCell<Vec<(Value, Value)>>> = Rc::default();
         let format_temp: FormatTemp<'_> = {
             let steps_by_temp = steps_by_temp.clone();
+            let temp_let_names = temp_let_names.clone();
             let inline_code = inline_code.clone();
             let options = options.clone();
             let search_namespaces = search_namespaces.clone();
@@ -2427,28 +2456,52 @@ pub fn unparse(
                 collect_dependencies(&steps_by_temp, index, &mut dependencies);
                 let mut chain = Vec::new();
                 let mut nested_overrides = Object::new();
+                let mut has_overrides = false;
                 for (temp, entry) in steps_by_temp.iter() {
                     if !set_has(&dependencies, temp) {
                         continue;
                     }
+                    if matches!(&entry.override_, Value::Object(o) if !o.is_empty()) {
+                        has_overrides = true;
+                    }
                     nested_overrides.insert(chain.len().to_string(), entry.override_.clone());
                     chain.push(entry.step.clone());
                 }
-                let mut plan = Object::new();
-                plan.insert("chain", Value::Array(chain));
-                let mut nested = Object::new();
-                nested.insert("searchNamespaces", search_namespaces.clone());
-                nested.insert("plans", Value::Array(vec![Value::Object(plan)]));
-                let mut nested_options = options.clone();
-                nested_options.multiline_kwargs = Rc::new(Value::Bool(false));
-                nested_options.omit_search_directive = Rc::new(Value::Bool(true));
-                let code = unparse(
-                    &Value::Object(nested),
-                    &Value::Object(nested_overrides),
-                    &nested_options,
-                    registry,
-                )?;
-                let code = Value::String(code);
+                let let_name = map_get(&temp_let_names, index).cloned();
+                let code = if let Some(ref name) = let_name
+                    && !has_overrides
+                {
+                    Value::String(name.clone())
+                } else {
+                    let mut plan = Object::new();
+                    plan.insert("chain", Value::Array(chain));
+                    let mut nested = Object::new();
+                    nested.insert("searchNamespaces", search_namespaces.clone());
+                    nested.insert("plans", Value::Array(vec![Value::Object(plan)]));
+                    let mut nested_options = options.clone();
+                    nested_options.multiline_kwargs = Rc::new(Value::Bool(false));
+                    nested_options.omit_search_directive = Rc::new(Value::Bool(true));
+                    let nested_val = Value::Object(nested);
+                    let text = unparse(
+                        &nested_val,
+                        &Value::Object(nested_overrides),
+                        &nested_options,
+                        registry,
+                    )?;
+                    // ProgramState supplies every parameter. Keep an unchanged use
+                    // named, and inline only when edits change this producer.
+                    if let Some(name) = let_name {
+                        let base_text = unparse(
+                            &nested_val,
+                            &Value::Object(Object::new()),
+                            &nested_options,
+                            registry,
+                        )?;
+                        Value::String(if text == base_text { name } else { text })
+                    } else {
+                        Value::String(text)
+                    }
+                };
                 map_set(&mut inline_code.borrow_mut(), index.clone(), code.clone());
                 Ok(code)
             })
@@ -2695,22 +2748,36 @@ pub fn unparse(
                 }
             }
 
+            let mut inherited_seeds = get(step, "inheritedSeeds")?;
+
             // Apply overrides - with an effect definition, only keys defined in
             // its globals; internal _ prefixed args (e.g. _skip) always.
             let plain_options = UnparseOptions::default();
             for (key, value) in entries(&step_overrides) {
+                let step_arg = match get_v(&args, &Value::String(key.clone())) {
+                    Ok(v) => v,
+                    Err(_) => Value::Undefined,
+                };
                 // An unchanged copy must not erase an authored let reference.
                 if get_opt(&object_member(&kwargs, &key), "_varRef").is_truthy() {
                     let override_text =
                         format_value(&value, &Value::Null, &plain_options, &Value::Undefined)?;
-                    let step_arg = match get_v(&args, &Value::String(key.clone())) {
-                        Ok(v) => v,
-                        Err(_) => Value::Undefined,
-                    };
                     let step_text =
                         format_value(&step_arg, &Value::Null, &plain_options, &Value::Undefined)?;
                     if strict_equals(&override_text, &step_text) {
                         continue;
+                    }
+                }
+                // An edited inherited seed becomes the effect's own seed.
+                if get_opt(&inherited_seeds, &key).is_truthy() {
+                    let override_text =
+                        format_value(&value, &Value::Null, &plain_options, &Value::Undefined)?;
+                    let step_text =
+                        format_value(&step_arg, &Value::Null, &plain_options, &Value::Undefined)?;
+                    if !strict_equals(&override_text, &step_text)
+                        && let Value::Object(map) = &mut inherited_seeds
+                    {
+                        map.remove(&key);
                     }
                 }
                 if key.starts_with('_') {
@@ -2747,7 +2814,6 @@ pub fn unparse(
             if arg_sources.is_truthy() {
                 call.insert("argSources", arg_sources);
             }
-            let inherited_seeds = get(step, "inheritedSeeds")?;
             if inherited_seeds.is_truthy() {
                 call.insert("inheritedSeeds", inherited_seeds);
             }

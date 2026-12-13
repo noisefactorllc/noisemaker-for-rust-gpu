@@ -225,6 +225,12 @@ fn build_options<'a>(registry: &'a Registry, enums: &Enums, spec: &Value) -> Unp
             "indent" => options.indent = Rc::new(decode(value)),
             "specs" => options.specs = Rc::new(decode(value)),
             "schemaSpecs" => options.schema_specs = Rc::new(decode(value)),
+            "keepLetNames" => {
+                let v = decode(value);
+                if !v.is_nullish() {
+                    options.keep_let_names = Some(v.is_truthy());
+                }
+            }
             "visibleLets" => {
                 if let Value::Array(names) = decode(value) {
                     options.visible_lets = Rc::new(

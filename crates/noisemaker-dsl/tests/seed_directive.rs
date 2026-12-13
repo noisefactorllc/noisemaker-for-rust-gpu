@@ -155,8 +155,6 @@ fn seed_directive_errors_emit_p011() {
         "search synth\nseed 1\nseed 2\nnoise().write(o0)\nrender(o0)\n",
         // Seed directive after another statement.
         "search synth\nnoise().write(o0)\nseed 5\nrender(o0)\n",
-        // Seed directive after render.
-        "search synth\nnoise().write(o0)\nrender(o0)\nseed 5\n",
         // Seed directive before search.
         "seed 5\nsearch synth\nnoise().write(o0)\nrender(o0)\n",
         // Seed outside 0..=4294967295 or non-integer.
@@ -170,6 +168,84 @@ fn seed_directive_errors_emit_p011() {
             parse_err_code(&reg, src),
             "P011",
             "expected P011 for:\n{src}"
+        );
+    }
+
+    // Seed directive after render() fails with Expected end of input (matching reference parser.js).
+    let after_render = "search synth\nnoise().write(o0)\nrender(o0)\nseed 5\n";
+    let err = compile(after_render, &reg).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Expected end of input"),
+        "expected 'Expected end of input' after render(), got: {msg}"
+    );
+}
+
+#[test]
+fn element_seed_not_in_pass_uniforms_draws_and_member_order_match_reference() {
+    let reg = registry();
+
+    // (1) _seed must not leak into pass uniforms.
+    let g = compile_graph(
+        "search synth\nnoise(_seed: 5, speed: 1).write(o0)\nrender(o0)\n",
+        &reg,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let uniforms = g.get("passes").as_array().unwrap()[0].get("uniforms");
+    assert!(
+        uniforms.get("_seed").is_undefined(),
+        "_seed leaked into pass uniforms: {uniforms:?}"
+    );
+    assert_eq!(uniforms.get("seed"), &Value::Number(61.0));
+
+    // (2) draws starts true whenever a seed directive is present, even with an authored seed.
+    for src in [
+        "search synth\nseed 5\nnoise(seed: 3).write(o0)\nrender(o0)\n",
+        "search synth\nseed 5\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n",
+    ] {
+        let compiled = compile_ok(&reg, src);
+        assert_eq!(
+            compiled.get("draws"),
+            &Value::Bool(true),
+            "expected draws: true for:\n{src}"
+        );
+    }
+
+    // (4) AST and validated member order beside a shaders pragma matches reference:
+    // AST: seed before shaders; validated: seed, shaders, draws.
+    for src in [
+        "search synth\nshaders 1.5.3\nseed 5\nnoise(speed: 1).write(o0)\nrender(o0)\n",
+        "search synth\nseed 5\nshaders 1.5.3\nnoise(speed: 1).write(o0)\nrender(o0)\n",
+    ] {
+        let tokens = noisemaker_dsl::lexer::lex(src).unwrap();
+        let ast = noisemaker_dsl::parser::parse_with_options(
+            &tokens,
+            &reg,
+            &noisemaker_dsl::parser::ParseOptions::default(),
+        )
+        .unwrap();
+        let ast_keys: Vec<&str> = ast.as_object().unwrap().keys().map(String::as_str).collect();
+        let seed_pos = ast_keys.iter().position(|k| *k == "seed").unwrap();
+        let shaders_pos = ast_keys.iter().position(|k| *k == "shaders").unwrap();
+        assert!(
+            seed_pos < shaders_pos,
+            "AST must emit seed before shaders, got {ast_keys:?}"
+        );
+
+        let compiled = compile_ok(&reg, src);
+        let val_keys: Vec<&str> = compiled
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let v_seed = val_keys.iter().position(|k| *k == "seed").unwrap();
+        let v_shaders = val_keys.iter().position(|k| *k == "shaders").unwrap();
+        let v_draws = val_keys.iter().position(|k| *k == "draws").unwrap();
+        assert!(
+            v_seed < v_shaders && v_shaders < v_draws,
+            "validated result must order seed, shaders, draws, got {val_keys:?}"
         );
     }
 }

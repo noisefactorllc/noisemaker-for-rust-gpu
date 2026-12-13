@@ -2769,7 +2769,7 @@ fn expand_pass(
     // Map uniforms from the step args.
     if step_args.is_truthy() {
         for (arg_name, arg) in js_entries(step_args) {
-            if arg_name == "_id" {
+            if arg_name == "_id" || arg_name == "_seed" || arg_name == "_drawOp" {
                 continue;
             }
             let is_object_arg = is_object_type(&arg);

@@ -1,5 +1,6 @@
 use noisemaker_dsl::discrete_int::{
-    DISCRETE_INT_LIMIT, DiscreteIntError, coerce_discrete_int, is_valid_discrete_int_bound,
+    DISCRETE_INT_LIMIT, DiscreteIntError, coerce_discrete_int, coerce_evaluated_discrete_int,
+    is_valid_discrete_int_bound,
 };
 use noisemaker_dsl::{Object, Registry, Value, compile};
 
@@ -106,6 +107,20 @@ fn discrete_int_bounds_and_rounding_match_f32_exact_contract() {
     assert_eq!(clamped_hi.rounded, 6.0);
     assert_eq!(clamped_hi.value, 5.0);
     assert!(clamped_hi.out_of_range);
+
+    // Evaluated frame values are checked after rounding and clamping, because
+    // only the result is uploaded: an out-of-precision raw value clamps into
+    // the declared bounds instead of being rejected.
+    let evaluated = coerce_evaluated_discrete_int(-DISCRETE_INT_LIMIT, Some(-10.0), None).unwrap();
+    assert_eq!(evaluated.value, -10.0);
+    assert_eq!(
+        coerce_evaluated_discrete_int(DISCRETE_INT_LIMIT, None, None),
+        Err(DiscreteIntError::OutOfPrecision)
+    );
+    assert_eq!(
+        coerce_evaluated_discrete_int(f64::INFINITY, None, Some(10.0)),
+        Err(DiscreteIntError::NonFinite)
+    );
 }
 
 #[test]

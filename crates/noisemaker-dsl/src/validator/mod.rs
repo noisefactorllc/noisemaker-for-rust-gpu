@@ -3105,7 +3105,7 @@ impl<'r> Validator<'r> {
                     "S010",
                     &id_node,
                     Some(format!(
-                        "Duplicate _id '{id}' — keeping position-based state key"
+                        "Duplicate _id: \"{id}\": another element, compiled before this one, keeps it"
                     )),
                 )?;
             }

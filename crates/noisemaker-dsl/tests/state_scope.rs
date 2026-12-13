@@ -327,8 +327,12 @@ fn duplicate_id_emits_s010_and_keeps_position_key_on_duplicate() {
     let diags = compiled.get("diagnostics").as_array().unwrap();
     assert!(
         diags.iter().any(|d| d.get("code").as_str() == Some("S010")
-            && d.get("severity").as_str() == Some("warning")),
-        "expected S010 warning, got {diags:?}"
+            && d.get("severity").as_str() == Some("warning")
+            && d.get("message").as_str()
+                == Some(
+                    "Duplicate _id: \"dup\": another element, compiled before this one, keeps it"
+                )),
+        "expected S010 warning with reference message, got {diags:?}"
     );
     let step1 = &compiled.get("plans").as_array().unwrap()[0]
         .get("chain")
@@ -345,4 +349,26 @@ fn duplicate_id_emits_s010_and_keeps_position_key_on_duplicate() {
         expanded.passes[2].get("outputs").get("fragColor").as_str(),
         Some("global_ca_state_id_dup@user.ca3d")
     );
+}
+
+#[test]
+fn duplicate_id_in_chain_and_across_statements_matches_reference_s010_text() {
+    let reg = Registry::with_catalog();
+    let expected = "Duplicate _id: \"q\": another element, compiled before this one, keeps it";
+
+    for src in [
+        "search synth, filter, mixer\nnoise(_id: \"q\").cell(_id: \"q\").write(o0)\nrender(o0)\n",
+        "search synth, filter, mixer\nnoise(_id: \"q\").write(o0)\nnoise(_id: \"q\").write(o1)\nrender(o0)\n",
+    ] {
+        let compiled = compile(src, &reg).unwrap();
+        let diags = compiled.get("diagnostics").as_array().unwrap();
+        assert_eq!(
+            diags.len(),
+            1,
+            "expected 1 diagnostic for {src:?}, got {diags:?}"
+        );
+        assert_eq!(diags[0].get("code").as_str(), Some("S010"));
+        assert_eq!(diags[0].get("severity").as_str(), Some("warning"));
+        assert_eq!(diags[0].get("message").as_str(), Some(expected));
+    }
 }

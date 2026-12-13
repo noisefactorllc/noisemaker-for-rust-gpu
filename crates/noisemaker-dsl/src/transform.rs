@@ -1012,8 +1012,6 @@ pub fn replace_effect(
                 "pinnedSeeds",
                 "occurrence",
                 "keyName",
-                "inlineStarter",
-                "authoredInputs",
             ] {
                 step.remove(stale);
             }
@@ -1027,7 +1025,12 @@ pub fn replace_effect(
                         "authoredInputs",
                         Value::Array(authored_inputs.clone()),
                     );
+                } else {
+                    step.remove("authoredInputs");
                 }
+            } else {
+                step.remove("inlineStarter");
+                step.remove("authoredInputs");
             }
             set_plain(step, "namespace", namespace);
         }

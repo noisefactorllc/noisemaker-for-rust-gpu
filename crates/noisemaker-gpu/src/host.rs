@@ -95,7 +95,7 @@ pub struct UniformBinding {
 /// `getMediaSteps()` entry: a step's external texture binding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaStep {
-    /// `'<externalTexture>_step_N'`.
+    /// Bound texture id (`'<externalTexture>_step_N'` or `'id_<identity>@<op>_<externalTexture>'`).
     pub texture_id: String,
     /// The pass input the texture binds to (`imageTex`).
     pub uniform: String,

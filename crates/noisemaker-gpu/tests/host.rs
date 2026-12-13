@@ -368,6 +368,101 @@ fn demo_host_draws_text_canvases() {
 }
 
 #[test]
+fn demo_host_keys_media_and_text_by_element_id() {
+    let device = device();
+    let r = renderer(&device, 32);
+    let mut host = DemoHost::new(
+        r,
+        DemoHostOptions {
+            default_media: Some(Rc::new(image(4, 2, [0, 255, 0, 255]))),
+            ..Default::default()
+        },
+    );
+    host.rebuild_pipeline_from_dsl(
+        "search synth, filter\nmedia(_id: \"hero\").text(_id: \"title\", text: \"Hi\", size: 0.5, color: #ffffff).write(o0)\nrender(o0)",
+        true,
+    )
+    .unwrap();
+    host.settle().unwrap();
+    assert_eq!(
+        host.media_inputs()[&0].texture_id,
+        "id_hero@synth.media_imageTex"
+    );
+    assert_eq!(
+        host.text_inputs()[&1].texture_id,
+        "id_title@filter.text_textTex"
+    );
+    let r = host.renderer_mut();
+    let steps = r.get_media_steps();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].texture_id, "id_hero@synth.media_imageTex");
+    assert_eq!(steps[1].texture_id, "id_title@filter.text_textTex");
+    {
+        let p = r.pipeline().unwrap();
+        assert!(p.backend.textures["id_hero@synth.media_imageTex"].is_external);
+        assert!(p.backend.textures["id_title@filter.text_textTex"].is_external);
+    }
+    r.render(0.25).unwrap();
+    let px = output(r);
+    assert!(
+        px.chunks(4).any(|p| p[1] == 255 && p[0] == 0),
+        "media pixels reach the output under element-id keying"
+    );
+    assert!(
+        px.chunks(4).any(|p| p[0] > 128 && p[2] > 128),
+        "text pixels reach the output under element-id keying"
+    );
+}
+
+#[test]
+fn demo_host_follows_element_id_rename_without_rebuild() {
+    let device = device();
+    let r = renderer(&device, 32);
+    let mut host = DemoHost::new(
+        r,
+        DemoHostOptions {
+            default_media: Some(Rc::new(image(4, 2, [0, 255, 0, 255]))),
+            ..Default::default()
+        },
+    );
+    host.rebuild_pipeline_from_dsl(
+        "search synth, filter\nmedia(_id: \"hero\").text(_id: \"title\", text: \"Hi\", size: 0.5, color: #ffffff).write(o0)\nrender(o0)",
+        true,
+    )
+    .unwrap();
+    host.settle().unwrap();
+    host.rebuild_pipeline_from_dsl(
+        "search synth, filter\nmedia(_id: \"renamed\").text(_id: \"heading\", text: \"Hi\", size: 0.5, color: #ffffff).write(o0)\nrender(o0)",
+        true,
+    )
+    .unwrap();
+    host.settle().unwrap();
+    assert_eq!(
+        host.media_inputs()[&0].texture_id,
+        "id_renamed@synth.media_imageTex"
+    );
+    assert_eq!(
+        host.text_inputs()[&1].texture_id,
+        "id_heading@filter.text_textTex"
+    );
+    assert_eq!(
+        host.program_state().get_value("step_0", "imageSize"),
+        Value::from_json("[4, 2]").unwrap()
+    );
+    let r = host.renderer_mut();
+    r.render(0.25).unwrap();
+    let px = output(r);
+    assert!(
+        px.chunks(4).any(|p| p[1] == 255 && p[0] == 0),
+        "media pixels survive _id rename on same-structure live edit"
+    );
+    assert!(
+        px.chunks(4).any(|p| p[0] > 128 && p[2] > 128),
+        "text pixels survive _id rename on same-structure live edit"
+    );
+}
+
+#[test]
 fn demo_host_controls_write_validated_values() {
     let device = device();
     let r = renderer(&device, 8);

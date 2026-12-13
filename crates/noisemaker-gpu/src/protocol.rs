@@ -342,8 +342,18 @@ const MESH_TEXTURE_INPUT: &str = r"^global_mesh\d+_(positions|normals|uvs)";
 
 /// `externalIds`: the host-supplied texture ids the passes read.
 pub fn external_texture_ids(graph: &Graph) -> Vec<String> {
-    let re = JsRegex::new(EXTERNAL_TEXTURE_ID, "");
     let mut ids = Vec::new();
+    if let Some(steps) = graph.media_steps.as_array() {
+        for step in steps {
+            if let Some(id) = step.get("textureId").as_str()
+                && !id.is_empty()
+                && !ids.iter().any(|i| i == id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    let re = JsRegex::new(EXTERNAL_TEXTURE_ID, "");
     for p in &graph.passes {
         if let Some(inputs) = pass::inputs(p) {
             for id in inputs.values() {
@@ -1437,6 +1447,34 @@ mod tests {
         assert_eq!(
             frame_path(Path::new("out"), 7),
             Path::new("out").join("frame_00007.png")
+        );
+    }
+
+    #[test]
+    fn external_texture_ids_include_element_keyed_media_steps_without_matching_state() {
+        let g = Graph::from_value(
+            &Value::from_json(
+                r#"{
+                    "passes": [
+                        {"inputs": {"imageTex": "id_hero@synth.media_imageTex", "state": "id_sim@synth.cellularAutomata_state"}},
+                        {"inputs": {"textTex": "id_title@filter.text_textTex", "fallback": "imageTex_step_3"}}
+                    ],
+                    "mediaSteps": [
+                        {"textureId": "id_hero@synth.media_imageTex", "uniform": "imageTex", "stepIndex": 0, "effect": "synth.media"},
+                        {"textureId": "id_title@filter.text_textTex", "uniform": "textTex", "stepIndex": 1, "effect": "filter.text"}
+                    ]
+                }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            external_texture_ids(&g),
+            vec![
+                "id_hero@synth.media_imageTex".to_owned(),
+                "id_title@filter.text_textTex".to_owned(),
+                "imageTex_step_3".to_owned(),
+            ]
         );
     }
 }

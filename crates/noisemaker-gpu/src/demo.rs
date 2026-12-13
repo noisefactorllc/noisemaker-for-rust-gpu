@@ -37,7 +37,7 @@ use noisemaker_dsl::{JsError, Object, Registry, Value};
 use noisemaker_host::text::{HostStyle, TextColor, TextFonts, TextParams, demo_canvas_size};
 
 use crate::error::RenderError;
-use crate::host::{CanvasRenderer, CompileOptions, TextureUpdateOptions};
+use crate::host::{CanvasRenderer, CompileOptions, MediaStep, TextureUpdateOptions};
 use crate::jsv::{to_js_string, to_number};
 use crate::png_io::{Rgba8Image, decode_png_rgba8};
 
@@ -102,8 +102,10 @@ impl Default for DemoHostOptions {
 /// One media step's input (`_mediaInputs`).
 #[derive(Clone, Debug)]
 pub struct MediaInput {
-    /// `'<externalTexture>_step_N'`.
+    /// Bound texture id from `get_media_steps()`, falling back to `'<externalTexture>_step_N'`.
     pub texture_id: String,
+    /// Effect's declared `externalTexture` uniform name (e.g. `'imageTex'`).
+    pub external_texture: String,
     /// The image shown (`media.source`).
     pub source: Option<Rc<Rgba8Image>>,
     /// The size the image was uploaded at (`media.size`), restored into
@@ -112,6 +114,19 @@ pub struct MediaInput {
     /// Which media section this is (a rebuilt control set makes new ones;
     /// a load started for an old one sets the old one's source).
     generation: u64,
+}
+
+/// Resolve the bound texture id for a step's `externalTexture` from
+/// [`CanvasRenderer::get_media_steps`].
+pub fn resolve_bound_texture_id(
+    media_steps: &[MediaStep],
+    step_index: usize,
+    external_texture: &str,
+) -> Option<String> {
+    media_steps
+        .iter()
+        .find(|s| s.step_index == step_index as f64 && s.uniform == external_texture)
+        .map(|s| s.texture_id.clone())
 }
 
 /// One text step's canvas state (`_textInputs`).
@@ -539,8 +554,65 @@ impl DemoHost {
         // and a still image is not uploaded again, so put back each media
         // step's uploaded size or the image stretches across the frame.
         self.restore_media_sizes()?;
+        self.follow_bound_texture_ids()?;
         self.sync_text_inputs_from_params()?;
         Ok(true)
+    }
+
+    fn bound_texture_id(&mut self, step_index: usize, external_texture: &str) -> Option<String> {
+        let steps = self.renderer_mut().get_media_steps();
+        resolve_bound_texture_id(&steps, step_index, external_texture)
+    }
+
+    /// After a compile that keeps the program's structure, follow each media
+    /// and text texture whose bound id changed (e.g. when a step gains, drops,
+    /// or renames `_id:`): update the tracked id and re-upload any loaded media
+    /// source (text inputs are re-rendered immediately after by
+    /// `sync_text_inputs_from_params`).
+    fn follow_bound_texture_ids(&mut self) -> Result<(), RenderError> {
+        let media_steps: Vec<(usize, String, String, bool)> = self
+            .media_inputs
+            .iter()
+            .map(|(&step, m)| {
+                (
+                    step,
+                    m.external_texture.clone(),
+                    m.texture_id.clone(),
+                    m.source.is_some(),
+                )
+            })
+            .collect();
+        for (step_index, ext_name, old_id, has_source) in media_steps {
+            let Some(bound) = self.bound_texture_id(step_index, &ext_name) else {
+                continue;
+            };
+            if bound == old_id {
+                continue;
+            }
+            if let Some(media) = self.media_inputs.get_mut(&step_index) {
+                media.texture_id = bound;
+            }
+            if has_source {
+                self.update_media_texture(step_index)?;
+            }
+        }
+        let text_steps: Vec<(usize, String)> = self
+            .text_inputs
+            .iter()
+            .map(|(&step, t)| (step, t.texture_id.clone()))
+            .collect();
+        for (step_index, old_id) in text_steps {
+            let Some(bound) = self.bound_texture_id(step_index, "textTex") else {
+                continue;
+            };
+            if bound == old_id {
+                continue;
+            }
+            if let Some(text) = self.text_inputs.get_mut(&step_index) {
+                text.texture_id = bound;
+            }
+        }
+        Ok(())
     }
 
     /// `_automationBindingsChanged(dsl)`.
@@ -664,11 +736,10 @@ impl DemoHost {
             // Media input section (externalTexture other than textTex).
             let external_texture = def.get("externalTexture");
             if external_texture.is_truthy() && external_texture.as_str() != Some("textTex") {
-                let texture_id = format!(
-                    "{}_step_{}",
-                    to_js_string(external_texture),
-                    info.step_index
-                );
+                let ext_name = to_js_string(external_texture);
+                let texture_id = self
+                    .bound_texture_id(info.step_index, &ext_name)
+                    .unwrap_or_else(|| format!("{ext_name}_step_{}", info.step_index));
                 let preserved = previous_media.get(&occurrence_key).cloned();
                 self.media_generation += 1;
                 let generation = self.media_generation;
@@ -676,6 +747,7 @@ impl DemoHost {
                     info.step_index,
                     MediaInput {
                         texture_id,
+                        external_texture: ext_name,
                         source: None,
                         size: None,
                         generation,
@@ -871,11 +943,14 @@ impl DemoHost {
     /// `_initTextCanvas(stepIndex, effectKey, effectDef)`: capture the step's
     /// text parameters and schedule the canvas render.
     fn init_text_canvas(&mut self, step_index: usize, effect_key: &str, external_texture: &str) {
+        let texture_id = self
+            .bound_texture_id(step_index, external_texture)
+            .unwrap_or_else(|| format!("{external_texture}_step_{step_index}"));
         let values = self.state.get_step_values(effect_key);
         self.text_inputs.insert(
             step_index,
             TextInput {
-                texture_id: format!("{external_texture}_step_{step_index}"),
+                texture_id,
                 effect_key: effect_key.to_owned(),
                 params: text_params_from_values(&values),
             },
@@ -945,8 +1020,14 @@ impl DemoHost {
         if self.renderer_mut().pipeline().is_none() {
             return Ok(());
         }
+        let tex_id = self
+            .bound_texture_id(step_index, &media.external_texture)
+            .unwrap_or_else(|| media.texture_id.clone());
+        if let Some(entry) = self.media_inputs.get_mut(&step_index) {
+            entry.texture_id = tex_id.clone();
+        }
         let (w, h) = self.renderer_mut().update_texture_from_source(
-            &media.texture_id,
+            &tex_id,
             source.width,
             source.height,
             &source.data,
@@ -1079,8 +1160,14 @@ impl DemoHost {
             w,
             h,
         );
+        let tex_id = self
+            .bound_texture_id(step_index, "textTex")
+            .unwrap_or_else(|| input.texture_id.clone());
+        if let Some(entry) = self.text_inputs.get_mut(&step_index) {
+            entry.texture_id = tex_id.clone();
+        }
         let (w, h) = self.renderer_mut().update_texture_from_source(
-            &input.texture_id,
+            &tex_id,
             image.width,
             image.height,
             &image.data,
@@ -1247,5 +1334,33 @@ mod tests {
         assert_eq!(empty.font, "undefined");
         assert!(empty.size.is_nan());
         assert_eq!(empty.color, TextColor::Hex("undefined".into()));
+    }
+
+    #[test]
+    fn resolve_bound_texture_id_prefers_media_steps_entry() {
+        let steps = vec![
+            MediaStep {
+                texture_id: "id_hero@synth.media_imageTex".into(),
+                uniform: "imageTex".into(),
+                step_index: 0.0,
+                effect: "synth.media".into(),
+            },
+            MediaStep {
+                texture_id: "id_title@filter.text_textTex".into(),
+                uniform: "textTex".into(),
+                step_index: 1.0,
+                effect: "filter.text".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_bound_texture_id(&steps, 0, "imageTex").as_deref(),
+            Some("id_hero@synth.media_imageTex")
+        );
+        assert_eq!(
+            resolve_bound_texture_id(&steps, 1, "textTex").as_deref(),
+            Some("id_title@filter.text_textTex")
+        );
+        assert_eq!(resolve_bound_texture_id(&steps, 0, "textTex"), None);
+        assert_eq!(resolve_bound_texture_id(&steps, 2, "imageTex"), None);
     }
 }

@@ -1124,9 +1124,7 @@ mod tests {
         assert_eq!(parse_declared_uniform_buffer_size(src), u64::MAX);
         // A second member rounds the saturated offset and stays at u64::MAX.
         assert_eq!(
-            compute_wgsl_struct_size(
-                "a: array<vec4<f32>, 1152921504606846976>, b: vec4<f32>",
-            ),
+            compute_wgsl_struct_size("a: array<vec4<f32>, 1152921504606846976>, b: vec4<f32>",),
             u64::MAX
         );
         // A nested array's stride saturates too.

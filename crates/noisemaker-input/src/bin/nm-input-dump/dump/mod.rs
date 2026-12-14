@@ -4,9 +4,7 @@
 //! cannot carry exactly (NaN, ±Infinity, -0) is `{"$num": "NaN" | "Infinity" |
 //! "-Infinity" | "-0"}`, and inputs write every number that is not a safe
 //! integer as `{"$num": "<decimal>"}`; `Float32Array` contents are arrays of
-//! their IEEE bit patterns (`u32`), except a NaN value, which carries the
-//! `{"$num": "NaN"}` marker because the reference's NaN payload depends on
-//! the Node build that runs it.
+//! their IEEE bit patterns (`u32`).
 
 pub mod analyser;
 pub mod audio;
@@ -49,9 +47,7 @@ pub fn read_num(value: &Value) -> Option<f64> {
     }
 }
 
-/// `Float32Array` contents as bit patterns; a NaN value carries the shared
-/// `{"$num": "NaN"}` marker instead, because the reference's NaN payload
-/// depends on the Node build that runs it.
+/// `Float32Array` contents as bit patterns.
 pub fn f32_bits(values: &[f32]) -> Value {
     Value::Array(
         values

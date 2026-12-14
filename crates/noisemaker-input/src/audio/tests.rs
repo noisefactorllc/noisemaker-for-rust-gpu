@@ -30,6 +30,21 @@ fn approx(actual: f64, expected: f64, tolerance: f64) {
 }
 
 #[test]
+fn a_short_analyser_buffer_stores_the_reference_undefined_nan() {
+    let mut audio = AudioState::without_device_registry();
+    let mut analyser = Constant {
+        bins: 0,
+        value: 0,
+        calls: 0,
+    };
+    audio.update_from_analyser(Some(&mut analyser), 5.0);
+    // The reference's out-of-range read reaches the Float32Array store as
+    // V8's undefined NaN; only its upper 32 bits survive the f32 store.
+    assert!(audio.fft.iter().all(|&bin| bin.to_bits() == 0xfff7_ffff));
+    assert!(audio.vol.is_nan());
+}
+
+#[test]
 fn reuses_the_frequency_buffer() {
     let mut audio = AudioState::without_device_registry();
     let mut analyser = Constant {

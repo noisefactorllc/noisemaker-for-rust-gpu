@@ -526,7 +526,9 @@ pub fn compute_wgsl_type_size(type_expr: &str) -> (u64, u64) {
         let count = parse_int(group(&caps, 2).unwrap(), 10) as u64;
         let (elem_size, elem_align) = compute_wgsl_type_size(elem_type);
         let stride = elem_size.max(16);
-        return (stride * count, elem_align.max(16));
+        // Saturate like the reference's double arithmetic grows past `u64`
+        // instead of panicking (debug) or wrapping to zero (release).
+        return (stride.saturating_mul(count), elem_align.max(16));
     }
     let t: String = type_expr
         .chars()
@@ -583,13 +585,13 @@ pub fn compute_wgsl_struct_size(body: &str) -> u64 {
         if size == 0 {
             continue;
         }
-        offset = offset.div_ceil(align) * align;
-        offset += size;
+        offset = offset.div_ceil(align).saturating_mul(align);
+        offset = offset.saturating_add(size);
         if align > max_align {
             max_align = align;
         }
     }
-    offset.div_ceil(max_align) * max_align
+    offset.div_ceil(max_align).saturating_mul(max_align)
 }
 
 fn strip_backend_wgsl_comments(source: &str) -> String {
@@ -1099,6 +1101,43 @@ mod tests {
         let src = "struct Uniforms { data: array<vec4<f32>, 3>, };\n\
                    @group(0) @binding(0) var<uniform> uniforms: Uniforms;";
         assert_eq!(parse_declared_uniform_buffer_size(src), 48);
+    }
+
+    #[test]
+    fn array_count_overflow_saturates_instead_of_wrapping() {
+        // 16 * 2^60 overflows `u64`; the reference's double arithmetic grows
+        // past `u64`, so the helpers saturate instead of panicking (debug) or
+        // wrapping to zero (release).
+        assert_eq!(
+            compute_wgsl_type_size("array<vec4<f32>, 1152921504606846976>"),
+            (u64::MAX, 16)
+        );
+        assert_eq!(
+            compute_wgsl_type_size("array<vec4<f32>, 18446744073709551616>"),
+            (u64::MAX, 16)
+        );
+        assert_eq!(
+            compute_wgsl_struct_size("data: array<vec4<f32>, 1152921504606846976>"),
+            u64::MAX
+        );
+        let src = "struct Uniforms { data: array<vec4<f32>, 1152921504606846976>, };\n                   @group(0) @binding(0) var<uniform> uniforms: Uniforms;";
+        assert_eq!(parse_declared_uniform_buffer_size(src), u64::MAX);
+        // A second member rounds the saturated offset and stays at u64::MAX.
+        assert_eq!(
+            compute_wgsl_struct_size(
+                "a: array<vec4<f32>, 1152921504606846976>, b: vec4<f32>",
+            ),
+            u64::MAX
+        );
+        // A nested array's stride saturates too.
+        assert_eq!(
+            compute_wgsl_type_size("array<array<vec4<f32>, 3>, 1152921504606846976>").0,
+            u64::MAX
+        );
+        // A count past the u64 range parses like the reference's double and
+        // saturates through the declared uniform buffer size.
+        let src = "struct Uniforms { data: array<vec4<f32>, 99999999999999999999>, };\n                   @group(0) @binding(0) var<uniform> uniforms: Uniforms;";
+        assert_eq!(parse_declared_uniform_buffer_size(src), u64::MAX);
     }
 
     #[test]

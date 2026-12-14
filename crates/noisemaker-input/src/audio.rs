@@ -368,11 +368,18 @@ impl AudioState {
         let step = (buf.len() / 16).max(1);
         let mut sum = 0.0;
         for i in 0..FFT_BINS {
-            // An index past the buffer reads `undefined`: NaN.
+            // An index past the buffer reads `undefined`: NaN. The reference's
+            // `undefined` reaches the Float32Array store as V8's undefined
+            // NaN, whose upper 32 bits are 0xfff7ffff, not the canonical
+            // quiet NaN.
             let v = buf
                 .get(i * step)
                 .map_or(f64::NAN, |&b| f64::from(b) / 255.0);
-            self.fft[i] = v as f32;
+            self.fft[i] = if v.is_nan() {
+                f32::from_bits(0xfff7_ffff)
+            } else {
+                v as f32
+            };
             sum += v;
         }
         self.vol = sum / 16.0;

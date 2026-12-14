@@ -20,7 +20,9 @@
 // `nm-input-dump` (crates/noisemaker-input/src/bin/nm-input-dump). JSON
 // conventions shared with it: a number JSON cannot carry exactly (NaN,
 // ±Infinity, -0) is {"$num": "NaN" | "Infinity" | "-Infinity" | "-0"};
-// Float32Array contents are arrays of IEEE bit patterns; JavaScript values in
+// Float32Array contents are arrays of IEEE bit patterns, except a NaN value,
+// which is {"$num": "NaN"} because the reference's NaN payload depends on the
+// Node build that runs it; JavaScript values in
 // automation scenarios may use {"$undefined": true}, {"$function": "source"},
 // and object identity {"$id": name, ...} / {"$ref": name} (including cycles).
 
@@ -62,7 +64,12 @@ export function readNum (value) {
 const f32 = new Float32Array(1)
 const u32 = new Uint32Array(f32.buffer)
 export function bits (array) {
-  return Array.from(array, v => { f32[0] = v; return u32[0] })
+  return Array.from(array, v => {
+    f32[0] = v
+    // A NaN bin carries the shared $num marker: the reference's NaN payload
+    // depends on the Node build that runs it, so bits would not compare.
+    return Number.isNaN(v) ? num(v) : u32[0]
+  })
 }
 
 // JSON with the $id/$ref/$num/$undefined/$function conventions -> JS value.

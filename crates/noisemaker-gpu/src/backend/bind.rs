@@ -47,15 +47,16 @@ pub fn strip_chain_scope(id: &str) -> String {
 /// The `GPUSize64` of a uniform buffer: the larger of the packed bytes and the
 /// declared struct size, at least 16 bytes. The declared size stays a double
 /// like the reference's, so this is the one checked conversion before
-/// allocation. A value a double cannot represent exactly, or one outside the
-/// `GPUSize64` range, is rejected instead of reaching `createBuffer`.
+/// allocation. A size outside the `GPUSize64` range is rejected instead of
+/// reaching `createBuffer`.
 fn uniform_buffer_size(packed_bytes: usize, declared: f64) -> Result<u64, RenderError> {
     // `f64::max` ignores a NaN operand, so an unparsed declared size falls back
     // to the packed bytes like the reference's `NaN || packed` arithmetic.
     let size = (packed_bytes as f64).max(declared).max(16.0).trunc();
-    // Every integer above 2^53 - 1 is not exactly representable as a double, so
-    // the reference value cannot be recovered and the request is out of range.
-    if !(0.0..=9_007_199_254_740_991.0).contains(&size) {
+    // WebIDL's `[EnforceRange] unsigned long long` accepts a truncated value up
+    // to 2^64 - 1, so 2^64 itself is the exclusive limit. Every double below it
+    // is an integer, so the conversion keeps the exact value.
+    if !(size < 18_446_744_073_709_551_616.0) {
         return Err(RenderError::type_error(
             "Uniform buffer size is outside the GPUSize64 range",
         ));
@@ -77,20 +78,38 @@ mod tests {
             (16, f64::NAN, 16),
             (16, f64::NEG_INFINITY, 16),
             (16, 48.5, 48),
-            (16, 9_007_199_254_740_991.0, 9_007_199_254_740_991),
+            (16, 9_007_199_254_740_992.0, 9_007_199_254_740_992),
+            (16, 18_446_744_073_709_549_568.0, 18_446_744_073_709_549_568),
         ] {
             assert_eq!(uniform_buffer_size(packed, declared).unwrap(), expected);
         }
     }
 
     #[test]
-    fn uniform_buffer_size_rejects_oversized_declarations() {
+    fn uniform_buffer_size_converts_the_parsed_double_without_loss() {
+        // The reference keeps the parsed double and passes it unmodified, so the
+        // only limit is the `GPUSize64` range. Each of these values is an exact
+        // double below that limit and must convert back to the same value.
         for declared in [
             9_007_199_254_740_992.0,
-            18446744073709551616.0,
-            1.6e21,
-            f64::INFINITY,
+            9_007_199_254_740_994.0,
+            18_446_744_073_709_549_568.0,
         ] {
+            let size = uniform_buffer_size(16, declared).unwrap();
+            assert_eq!(size as f64, declared, "{declared} lost its value");
+        }
+        // A decimal literal above 2^53 parses to a rounded double in the
+        // reference too, so the conversion never sees the odd integer. The port
+        // rounds at the same point and adds no rounding of its own.
+        assert_eq!(
+            noisemaker_dsl::js::parse_int("9007199254740993", 10),
+            9_007_199_254_740_992.0
+        );
+    }
+
+    #[test]
+    fn uniform_buffer_size_rejects_oversized_declarations() {
+        for declared in [18_446_744_073_709_551_616.0, 1.6e21, f64::INFINITY] {
             assert!(
                 matches!(uniform_buffer_size(16, declared), Err(crate::error::RenderError::Js(message)) if message.starts_with("TypeError:")),
                 "invalid declared size {declared} reached allocation sizing"

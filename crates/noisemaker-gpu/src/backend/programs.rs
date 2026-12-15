@@ -39,7 +39,7 @@ pub struct Program {
     /// `packedUniformLayout`: `spec.uniformLayout` or the parsed layout.
     pub packed_uniform_layout: Option<UniformLayout>,
     /// `declaredUniformBufferSize`.
-    pub declared_uniform_buffer_size: u64,
+    pub declared_uniform_buffer_size: f64,
     pub kind: ProgramKind,
 }
 

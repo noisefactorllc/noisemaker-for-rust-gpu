@@ -159,6 +159,46 @@ fn animation_rejects_existing_sequence_without_changing_user_files() {
 }
 
 #[test]
+fn animate_rejects_dimensions_outside_the_gpu_limit_without_creating_output() {
+    let cases: [(&[&str], &str, &str); 3] = [
+        (&["--size", "0"], "--size must be 1 to ", "got 0"),
+        (&["--size", "70000"], "--size must be 1 to ", "got 70000"),
+        (
+            &["--width", "16", "--height", "0"],
+            "--height must be 1 to ",
+            "got 0",
+        ),
+    ];
+    for (options, message, value) in cases {
+        let scratch = Scratch::new();
+        let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))
+            .current_dir(&scratch.0)
+            .args(["animate", "--dsl", "mesh.dsl", "--out-dir", "frames"])
+            .args(options)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{options:?}: {stderr}");
+        assert!(stderr.contains(message), "{options:?}: {stderr}");
+        assert!(stderr.contains(value), "{options:?}: {stderr}");
+        assert!(
+            stderr.contains("pixels on this GPU"),
+            "{options:?}: {stderr}"
+        );
+        assert!(
+            !scratch.0.join("frames").exists(),
+            "{options:?} created the out-dir"
+        );
+        let written: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".png"))
+            .collect();
+        assert!(written.is_empty(), "{options:?} wrote {written:?}");
+    }
+}
+
+#[test]
 fn zero_frame_animation_fails_without_creating_output() {
     let scratch = Scratch::new();
     let out = Command::new(env!("CARGO_BIN_EXE_nm-render"))

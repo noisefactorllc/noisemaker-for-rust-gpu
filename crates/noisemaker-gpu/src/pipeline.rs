@@ -1247,8 +1247,12 @@ impl Pipeline {
                 .and_then(|t| t.get(&format!("global_{name}")))
                 .cloned();
             if let Some(spec) = &tex_spec {
-                surface_width =
-                    self.resolve_dimension(spec.get_or_undefined("width"), self.width, &defaults, 1.0)?;
+                surface_width = self.resolve_dimension(
+                    spec.get_or_undefined("width"),
+                    self.width,
+                    &defaults,
+                    1.0,
+                )?;
                 surface_height = self.resolve_dimension(
                     spec.get_or_undefined("height"),
                     self.height,
@@ -1422,8 +1426,12 @@ impl Pipeline {
             };
             if self.resolve_dimension(spec.get_or_undefined("width"), self.width, defaults, 1.0)?
                 != width
-                || self.resolve_dimension(spec.get_or_undefined("height"), self.height, defaults, 1.0)?
-                    != height
+                || self.resolve_dimension(
+                    spec.get_or_undefined("height"),
+                    self.height,
+                    defaults,
+                    1.0,
+                )? != height
             {
                 return Ok(false);
             }
@@ -1493,8 +1501,12 @@ impl Pipeline {
             }
             let width =
                 self.resolve_dimension(spec.get_or_undefined("width"), self.width, uniforms, 1.0)?;
-            let height =
-                self.resolve_dimension(spec.get_or_undefined("height"), self.height, uniforms, 1.0)?;
+            let height = self.resolve_dimension(
+                spec.get_or_undefined("height"),
+                self.height,
+                uniforms,
+                1.0,
+            )?;
             if is_global {
                 let Some(name) = parse_global_name(&Value::from(tex_id.as_str())) else {
                     continue;
@@ -1546,8 +1558,12 @@ impl Pipeline {
                     if !is_3d {
                         continue;
                     }
-                    let depth =
-                        self.resolve_dimension(spec.get_or_undefined("depth"), width, uniforms, 1.0)?;
+                    let depth = self.resolve_dimension(
+                        spec.get_or_undefined("depth"),
+                        width,
+                        uniforms,
+                        1.0,
+                    )?;
                     if existing.depth == Some(depth) {
                         continue;
                     }
@@ -1556,8 +1572,12 @@ impl Pipeline {
                 new_spec.insert("width", Value::Number(width));
                 new_spec.insert("height", Value::Number(height));
                 if is_3d {
-                    let depth =
-                        self.resolve_dimension(spec.get_or_undefined("depth"), width, uniforms, 1.0)?;
+                    let depth = self.resolve_dimension(
+                        spec.get_or_undefined("depth"),
+                        width,
+                        uniforms,
+                        1.0,
+                    )?;
                     new_spec.insert("depth", Value::Number(depth));
                     self.backend.destroy_texture(tex_id);
                     self.backend.create_texture_3d(tex_id, &new_spec)?;
@@ -2033,20 +2053,36 @@ impl Pipeline {
         uniforms: &Object,
         min: f64,
     ) -> Result<f64, RenderError> {
+        // `const fallback = Number.isFinite(screenSize) ? Math.max(min,
+        // Math.floor(screenSize)) : min`: the value every non-numeric form
+        // falls back to, already floored and bounded by `min`.
+        let fallback = if screen.is_finite() {
+            math_max(min, screen.floor())
+        } else {
+            min
+        };
         if let Value::Number(n) = spec {
-            return Ok(math_max(min, n.floor()));
+            return Ok(if n.is_finite() {
+                math_max(min, n.floor())
+            } else {
+                fallback
+            });
         }
         if matches!(
             spec.as_str(),
             Some("screen" | "auto" | "input" | "resolution")
         ) {
-            return Ok(screen);
+            return Ok(fallback);
         }
         if let Some(s) = spec.as_str()
             && s.ends_with('%')
         {
-            let percent = parse_float(s);
-            return Ok(math_max(min, (screen * percent / 100.0).floor()));
+            let computed = screen * parse_float(s) / 100.0;
+            return Ok(if computed.is_finite() {
+                math_max(min, computed.floor())
+            } else {
+                fallback
+            });
         }
         if spec.is_null() {
             return Err(RenderError::type_error(
@@ -2101,7 +2137,12 @@ impl Pipeline {
                         }
                     }
                 }
-                return Ok(math_max(min, to_number(&value).floor()));
+                let resolved = to_number(&value);
+                return Ok(if resolved.is_finite() {
+                    math_max(min, resolved.floor())
+                } else {
+                    fallback
+                });
             }
             let screen_divide = spec.get("screenDivide");
             if !screen_divide.is_undefined() {
@@ -2120,7 +2161,12 @@ impl Pipeline {
                         spec.get("default").clone()
                     };
                 }
-                return Ok(math_max(min, math_round(screen / to_number(&divisor))));
+                let resolved = math_round(screen / to_number(&divisor));
+                return Ok(if resolved.is_finite() {
+                    math_max(min, resolved)
+                } else {
+                    fallback
+                });
             }
             let scale = spec.get("scale");
             if !scale.is_undefined() {
@@ -2134,7 +2180,11 @@ impl Pipeline {
                         computed = math_min(to_number(clamp.get("max")), computed);
                     }
                 }
-                return Ok(math_max(min, computed));
+                return Ok(if computed.is_finite() {
+                    math_max(min, computed.floor())
+                } else {
+                    fallback
+                });
             }
         }
         if !spec.is_nullish() {
@@ -2153,7 +2203,9 @@ impl Pipeline {
                 self.diagnostics.add(Value::Object(record));
             }
         }
-        Ok(screen)
+        // Unknown forms keep the historical screen-size fallback, floored and
+        // bounded by `min` like every other fallback in the authority.
+        Ok(fallback)
     }
 
     /// `syncTime(time)`.

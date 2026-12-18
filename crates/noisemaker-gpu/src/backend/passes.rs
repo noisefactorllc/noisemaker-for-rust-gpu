@@ -591,6 +591,9 @@ impl WebGpuBackend {
             draw_mode == Some("triangles"),
         )?;
         let viewport_tex = targets[0].clone();
+        // `resolveViewport(pass, viewportTex)`: an authored viewport applies to
+        // the MRT pass too, and clipping keeps the attachment outside it intact.
+        let viewport = Self::resolve_viewport(pass, &viewport_tex);
         let load = if pass::get(pass, "clear").is_truthy() {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
@@ -668,14 +671,9 @@ impl WebGpuBackend {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        render_pass.set_viewport(
-            0.0,
-            0.0,
-            viewport_tex.width as f32,
-            viewport_tex.height as f32,
-            0.0,
-            1.0,
-        );
+        if let Some(vp) = viewport {
+            render_pass.set_viewport(vp.x as f32, vp.y as f32, vp.w as f32, vp.h as f32, 0.0, 1.0);
+        }
         render_pass.set_pipeline(&pipeline);
         if let Some(data) = &immediates {
             render_pass.set_immediates(0, data);
@@ -685,17 +683,11 @@ impl WebGpuBackend {
         Ok(())
     }
 
-    /// `resolveViewport(pass, tex)`: the texture's full size, else the pass's
-    /// resolved (or raw) viewport.
+    /// `resolveViewport(pass, tex)`: the pass's resolved (or raw) viewport,
+    /// else the texture's full size.
     pub fn resolve_viewport(pass: &Object, tex: &TextureRecord) -> Option<Viewport> {
-        if tex.has_size() {
-            return Some(Viewport {
-                x: 0.0,
-                y: 0.0,
-                w: tex.width,
-                h: tex.height,
-            });
-        }
+        // `pass.viewportResolved || pass.viewport` takes precedence, so an
+        // authored viewport is never widened to the whole attachment.
         let resolved = pass::get(pass, "viewportResolved");
         let viewport = if resolved.is_truthy() {
             resolved
@@ -708,6 +700,14 @@ impl WebGpuBackend {
                 y: to_number(viewport.get("y")),
                 w: to_number(viewport.get("w")),
                 h: to_number(viewport.get("h")),
+            });
+        }
+        if tex.has_size() {
+            return Some(Viewport {
+                x: 0.0,
+                y: 0.0,
+                w: tex.width,
+                h: tex.height,
             });
         }
         None

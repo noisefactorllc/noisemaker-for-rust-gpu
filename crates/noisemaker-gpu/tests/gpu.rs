@@ -749,3 +749,193 @@ fn render_cubemap_renders_each_face_basis() {
     assert_eq!((out.width, out.height), (4, 4));
     assert_eq!(renderer.device_errors(), 0);
 }
+
+/// The pixel at `(x, y)` of a `width`-wide RGBA readback.
+fn texel(data: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let i = (y * width + x) * 4;
+    data[i..i + 4].try_into().unwrap()
+}
+
+/// Render one frame and return the renderer, asserting that the device logged
+/// no validation errors.
+fn render_once(graph: Graph, size: u32) -> Renderer {
+    let device = device();
+    let mut renderer =
+        Renderer::new(&device, graph, size, size, RendererOptions::default()).unwrap();
+    renderer.render(0.25).unwrap();
+    assert_eq!(
+        renderer.device_errors(),
+        0,
+        "{:#?}",
+        renderer.pipeline().backend.device_error_log
+    );
+    renderer
+}
+
+/// The `viewportResolved` the pipeline recorded on pass `id`.
+fn resolved_viewport(renderer: &Renderer, id: &str) -> Value {
+    renderer
+        .pipeline()
+        .graph
+        .passes
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+        .and_then(|p| p.get("viewportResolved"))
+        .cloned()
+        .expect("a resolved viewport")
+}
+
+const FILL_WGSL: &str = r#"
+    @group(0) @binding(0) var<uniform> color: vec4<f32>;
+    @fragment fn main() -> @location(0) vec4<f32> { return color; }"#;
+
+const MRT_FILL_WGSL: &str = r#"
+    @group(0) @binding(0) var<uniform> color: vec4<f32>;
+    struct Out { @location(0) a: vec4<f32>, @location(1) b: vec4<f32>, }
+    @fragment fn main() -> Out { return Out(color, color); }"#;
+
+const VOLUME_FILL_WGSL: &str = r#"
+    struct Params { color: vec4<f32>, volumeSize: f32, _a: f32, _b: f32, }
+    @group(0) @binding(0) var<uniform> params: Params;
+    @fragment fn main() -> @location(0) vec4<f32> { return params.color; }"#;
+
+/// `node_canvas`: a screen-sized texture the two fill passes write in order.
+const CANVAS: &str = r#"{"node_canvas":{"width":"screen","height":"screen","format":"rgba16f",
+    "usage":["render","sample","copySrc","copyDst"]}}"#;
+
+#[test]
+fn single_output_numeric_viewport_limits_rasterization() {
+    // Pass `a` fills the whole 64x64 canvas red; pass `b` fills green with
+    // `clear: false` and `{ x: 0, y: 0, w: 32, h: 32 }`, so the top-left 32x32
+    // rectangle turns green and the red outside it survives.
+    let g = graph(
+        r#"[{"id":"a","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[1,0,0,1]},"clear":true},
+            {"id":"b","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[0,1,0,1]},"clear":false,"viewport":{"x":0,"y":0,"w":32,"h":32}},
+            {"id":"c","program":"fill","inputs":{},"outputs":{"color":"global_o0"},"uniforms":{"color":[0,0,1,1]},"clear":true}]"#,
+        &format!(r#"{{"fill":{{"wgsl":{}}}}}"#, wgsl(FILL_WGSL)),
+        CANVAS,
+    );
+    let mut renderer = render_once(g, 64);
+    let px = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("node_canvas")
+        .unwrap();
+    assert_eq!(
+        texel(&px.data, 64, 8, 8),
+        [0, 255, 0, 255],
+        "inside viewport"
+    );
+    assert_eq!(
+        texel(&px.data, 64, 31, 31),
+        [0, 255, 0, 255],
+        "last texel inside"
+    );
+    assert_eq!(
+        texel(&px.data, 64, 48, 48),
+        [255, 0, 0, 255],
+        "outside viewport"
+    );
+    assert_eq!(texel(&px.data, 64, 40, 8), [255, 0, 0, 255], "right of it");
+    assert_eq!(texel(&px.data, 64, 8, 40), [255, 0, 0, 255], "below it");
+}
+
+#[test]
+fn single_output_dimension_grammar_viewport_limits_rasterization() {
+    // `{ width: "50%", height: "50%" }` resolves to origin 0, not 1, with a
+    // 32x32 extent at 64x64.
+    let g = graph(
+        r#"[{"id":"a","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[1,0,0,1]},"clear":true},
+            {"id":"b","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[0,1,0,1]},"clear":false,"viewport":{"width":"50%","height":"50%"}},
+            {"id":"c","program":"fill","inputs":{},"outputs":{"color":"global_o0"},"uniforms":{"color":[0,0,1,1]},"clear":true}]"#,
+        &format!(r#"{{"fill":{{"wgsl":{}}}}}"#, wgsl(FILL_WGSL)),
+        CANVAS,
+    );
+    let mut renderer = render_once(g, 64);
+    let resolved = resolved_viewport(&renderer, "b");
+    assert_eq!(resolved.get("x").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("y").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("w").as_f64(), Some(32.0), "{resolved:?}");
+    assert_eq!(resolved.get("h").as_f64(), Some(32.0), "{resolved:?}");
+    let px = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("node_canvas")
+        .unwrap();
+    assert_eq!(
+        texel(&px.data, 64, 8, 8),
+        [0, 255, 0, 255],
+        "inside viewport"
+    );
+    assert_eq!(
+        texel(&px.data, 64, 48, 48),
+        [255, 0, 0, 255],
+        "outside viewport"
+    );
+}
+
+#[test]
+fn mrt_partial_viewport_preserves_attachment_contents() {
+    // Both attachments keep the red of the clearing pass outside the 32x32
+    // viewport of the second MRT pass.
+    let textures = r#"{"first":{"width":64,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "second":{"width":64,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}}"#;
+    let g = graph(
+        r#"[{"id":"a","program":"mrt","inputs":{},"outputs":{"a":"first","b":"second"},"uniforms":{"color":[1,0,0,1]},"clear":true,"drawBuffers":2},
+            {"id":"b","program":"mrt","inputs":{},"outputs":{"a":"first","b":"second"},"uniforms":{"color":[0,1,0,1]},"clear":false,"drawBuffers":2,"viewport":{"x":0,"y":0,"w":32,"h":32}},
+            {"id":"c","program":"fill","inputs":{},"outputs":{"color":"global_o0"},"uniforms":{"color":[0,0,1,1]},"clear":true}]"#,
+        &format!(
+            r#"{{"mrt":{{"wgsl":{}}},"fill":{{"wgsl":{}}}}}"#,
+            wgsl(MRT_FILL_WGSL),
+            wgsl(FILL_WGSL)
+        ),
+        textures,
+    );
+    let mut renderer = render_once(g, 64);
+    for id in ["first", "second"] {
+        let px = renderer.pipeline_mut().backend.read_pixels(id).unwrap();
+        assert_eq!(texel(&px.data, 64, 8, 8), [0, 255, 0, 255], "{id} inside");
+        assert_eq!(
+            texel(&px.data, 64, 48, 48),
+            [255, 0, 0, 255],
+            "{id} outside"
+        );
+    }
+}
+
+#[test]
+fn parameterized_full_atlas_viewport_stays_within_bounds() {
+    // A full-atlas 3D effect: `viewport: { width: { param: "volumeSize" },
+    // height: { param: "volumeSize", power: 2 } }` on an 8-wide, 64-tall volume
+    // atlas resolves to the whole texture with origin 0 and covers it.
+    let textures = r#"{"node_atlas":{"width":8,"height":64,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}}"#;
+    let g = graph(
+        r#"[{"id":"a","program":"volume","inputs":{},"outputs":{"color":"node_atlas"},"uniforms":{"color":[1,0,0,1],"volumeSize":8},"clear":true},
+            {"id":"b","program":"volume","inputs":{},"outputs":{"color":"node_atlas"},"uniforms":{"color":[0,1,0,1],"volumeSize":8},"clear":false,"viewport":{"width":{"param":"volumeSize"},"height":{"param":"volumeSize","power":2}}},
+            {"id":"c","program":"fill","inputs":{},"outputs":{"color":"global_o0"},"uniforms":{"color":[0,0,1,1]},"clear":true}]"#,
+        &format!(
+            r#"{{"volume":{{"wgsl":{}}},"fill":{{"wgsl":{}}}}}"#,
+            wgsl(VOLUME_FILL_WGSL),
+            wgsl(FILL_WGSL)
+        ),
+        textures,
+    );
+    let mut renderer = render_once(g, 64);
+    let resolved = resolved_viewport(&renderer, "b");
+    assert_eq!(resolved.get("x").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("y").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("w").as_f64(), Some(8.0), "{resolved:?}");
+    assert_eq!(resolved.get("h").as_f64(), Some(64.0), "{resolved:?}");
+    let px = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("node_atlas")
+        .unwrap();
+    for (x, y) in [(0, 0), (7, 0), (0, 63), (7, 63), (4, 32)] {
+        assert_eq!(
+            texel(&px.data, 8, x, y),
+            [0, 255, 0, 255],
+            "atlas texel ({x}, {y})"
+        );
+    }
+}

@@ -387,7 +387,6 @@ pub struct CanvasRenderer {
     uniform_bindings: IndexMap<String, Vec<UniformBinding>>,
     midi_state: Option<SharedMidiState>,
     audio_state: Option<SharedAudioState>,
-    tile_region: Option<([f64; 2], [f64; 2], Option<f64>)>,
     /// `_meshCache`: packed meshes re-uploaded to every new pipeline.
     mesh_cache: IndexMap<String, PackedMesh>,
     /// The pipeline's passes as ProgramState sees them (`graph_passes`),
@@ -434,7 +433,6 @@ impl CanvasRenderer {
             uniform_bindings: IndexMap::new(),
             midi_state: None,
             audio_state: None,
-            tile_region: None,
             mesh_cache: IndexMap::new(),
             program_passes: None,
             frame_times: FrameTimes::default(),
@@ -710,7 +708,6 @@ impl CanvasRenderer {
         full_resolution: [f64; 2],
         render_scale: Option<f64>,
     ) {
-        self.tile_region = Some((offset, full_resolution, render_scale));
         if let Some(p) = self.pipeline_mut() {
             p.set_tile_region(offset, full_resolution, render_scale);
         }
@@ -718,7 +715,6 @@ impl CanvasRenderer {
 
     /// `clearTileRegion()`.
     pub fn clear_tile_region(&mut self) {
-        self.tile_region = None;
         if let Some(p) = self.pipeline_mut() {
             p.clear_tile_region();
         }
@@ -933,9 +929,6 @@ impl CanvasRenderer {
                 Ok(mut pipeline) => {
                     pipeline.set_midi_state(self.midi_state.clone());
                     pipeline.set_audio_state(self.audio_state.clone());
-                    if let Some((offset, full_resolution, render_scale)) = self.tile_region {
-                        pipeline.set_tile_region(offset, full_resolution, render_scale);
-                    }
                     self.pipeline = Some(pipeline);
                     Ok(())
                 }

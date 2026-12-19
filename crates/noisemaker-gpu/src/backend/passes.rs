@@ -8,6 +8,7 @@ use noisemaker_dsl::{Object, Value};
 use super::programs::topology_of;
 use super::{
     DEFAULT_FRAGMENT_ENTRY_POINT, FrameState, Program, TextureRecord, WebGpuBackend, gpu_format_of,
+    resolve_format,
 };
 use crate::error::RenderError;
 use crate::graph::pass;
@@ -488,8 +489,18 @@ impl WebGpuBackend {
         };
         let resolved_format = match &output_tex.gpu_format {
             Some(f) if !f.is_empty() => f.clone(),
-            _ if output_tex.format.is_truthy() => to_js_string(&output_tex.format),
-            _ => to_js_string(&program.render().unwrap().output_format),
+            // `resolveFormat(outputTex.format || program.outputFormat || 'rgba16float')`.
+            _ => {
+                let render = program.render().expect("render program");
+                let source = if output_tex.format.is_truthy() {
+                    output_tex.format.clone()
+                } else if render.output_format.is_truthy() {
+                    render.output_format.clone()
+                } else {
+                    Value::from("rgba16float")
+                };
+                to_js_string(&resolve_format(&source))
+            }
         };
         let draw_mode = pass::draw_mode(pass);
         let blend = pass::get(pass, "blend");
@@ -559,7 +570,14 @@ impl WebGpuBackend {
                 wgpu::RenderPassDepthStencilAttachment {
                     view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        // `pass.clear !== false ? 'clear' : 'load'`: a mesh pass
+                        // that keeps accumulation loads the depth of the
+                        // previous batch.
+                        load: if matches!(pass::get(pass, "clear"), Value::Bool(false)) {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(1.0)
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,

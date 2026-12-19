@@ -86,11 +86,12 @@ pub fn effect_instance(config: &Object) -> Object {
     instance
 }
 
-/// `getUniformCategory(spec)`: `spec?.ui?.category || DEFAULT_CATEGORY` (the
-/// category value itself, whatever its type).
+/// `getUniformCategory(spec)`: a non-empty string `spec?.ui?.category`, else
+/// `DEFAULT_CATEGORY`. Every other category value falls back, so a control
+/// whose category is not a string keeps its place in `general`.
 pub fn get_uniform_category(spec: &Value) -> Value {
     let category = get_opt(&get_opt(spec, "ui"), "category");
-    if category.is_truthy() {
+    if matches!(&category, Value::String(s) if !s.is_empty()) {
         category
     } else {
         Value::from(DEFAULT_CATEGORY)
@@ -207,10 +208,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(
-            get_categories(&globals).unwrap(),
-            ["7", "general", "effect"]
-        );
+        assert_eq!(get_categories(&globals).unwrap(), ["general", "effect"]);
         let all = group_globals_by_category(
             &globals,
             GroupOptions {
@@ -221,6 +219,11 @@ mod tests {
         assert_eq!(
             all.get("effect").map(|v| v.as_array().map(Vec::len)),
             Some(Some(2))
+        );
+        // A non-string category falls back to general without losing the control.
+        assert_eq!(
+            all.get("general").map(|v| v.as_array().map(Vec::len)),
+            Some(Some(3))
         );
         let bad = Value::from_json(r#"{"a": {"ui": {"category": "toString"}}}"#).unwrap();
         assert!(get_categories(&bad).is_err());

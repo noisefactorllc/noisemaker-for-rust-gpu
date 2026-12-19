@@ -246,6 +246,27 @@ fn is_obj(v: &Value) -> bool {
     matches!(v, Value::Object(_))
 }
 
+/// `Object.prototype.toString.call(value)`: the tag reported for a value whose
+/// `String()` throws (an object with a non-callable `toString`).
+fn object_tag_string(v: &Value) -> &'static str {
+    match v {
+        Value::Array(_) => "[object Array]",
+        _ => "[object Object]",
+    }
+}
+
+/// `formatDiagnosticValue(value)`: a diagnostic string that never throws.
+/// `String(value)` where it succeeds, else the `Object.prototype.toString` tag.
+fn format_diagnostic_value(v: &Value) -> String {
+    if let Value::String(s) = v {
+        return s.clone();
+    }
+    match to_string(v) {
+        Ok(s) => s,
+        Err(_) => object_tag_string(v).to_string(),
+    }
+}
+
 /// `typeof v === 'string' && v` (a non-empty string).
 fn non_empty_string(v: &Value) -> bool {
     matches!(v, Value::String(s) if !s.is_empty())
@@ -700,16 +721,16 @@ fn check_layout_conflicts(
             if ac == bc {
                 errors.push(format!(
                     "{label}: duplicate layout entries '{}' and '{}' claim slot {} components '{ac}'",
-                    to_string(&a.name)?,
-                    to_string(&b.name)?,
+                    format_diagnostic_value(&a.name),
+                    format_diagnostic_value(&b.name),
                     number_to_string(num(&a.slot))
                 ));
             } else if overlap {
                 errors.push(format!(
                     "{label}: layout conflict at slot {}: '{}' ({ac}) overlaps '{}' ({bc})",
                     number_to_string(num(&a.slot)),
-                    to_string(&a.name)?,
-                    to_string(&b.name)?
+                    format_diagnostic_value(&a.name),
+                    format_diagnostic_value(&b.name)
                 ));
             }
         }
@@ -830,7 +851,7 @@ fn validate_ui(
     {
         errors.push(format!(
             "{label}: unknown control '{}'",
-            to_string(&control)?
+            format_diagnostic_value(&control)
         ));
     }
     let category = at(ui, "category");
@@ -1065,7 +1086,10 @@ fn validate_globals(
         if !ty.is_truthy() {
             errors.push(format!("{label}: Missing \"type\""));
         } else if !includes(GLOBAL_TYPES, &ty) {
-            errors.push(format!("{label}: Unknown type '{}'", to_string(&ty)?));
+            errors.push(format!(
+                "{label}: Unknown type '{}'",
+                format_diagnostic_value(&ty)
+            ));
         }
 
         if !at(&spec, "default").is_undefined() {
@@ -1226,7 +1250,10 @@ fn validate_texture_map(
         }
         let format = at(&spec, "format");
         if !format.is_undefined() && !includes(FORMATS, &format) {
-            errors.push(format!("{label}: unknown format '{}'", to_string(&format)?));
+            errors.push(format!(
+                "{label}: unknown format '{}'",
+                format_diagnostic_value(&format)
+            ));
         }
         let is3d = at(&spec, "is3D");
         if !is3d.is_undefined() && !matches!(is3d, Value::Bool(_)) {
@@ -1241,7 +1268,7 @@ fn validate_texture_map(
             } else if !includes(TEXTURE_FILTERS, &filter) {
                 errors.push(format!(
                     "{label}: unknown filter '{}' (expected 'nearest' or 'linear')",
-                    to_string(&filter)?
+                    format_diagnostic_value(&filter)
                 ));
             }
         }
@@ -1303,14 +1330,14 @@ fn validate_pass(
     if !pass_type.is_undefined() && !includes(PASS_TYPES, &pass_type) {
         errors.push(format!(
             "{label}: unknown pass type '{}'",
-            to_string(&pass_type)?
+            format_diagnostic_value(&pass_type)
         ));
     }
     let draw_mode = at(pass, "drawMode");
     if !draw_mode.is_undefined() && !includes(DRAW_MODES, &draw_mode) {
         errors.push(format!(
             "{label}: unknown drawMode '{}'",
-            to_string(&draw_mode)?
+            format_diagnostic_value(&draw_mode)
         ));
     }
     let draw_buffers = at(pass, "drawBuffers");
@@ -1509,15 +1536,19 @@ fn validate_pass(
         }
     }
 
-    let or_empty = |v: Value| {
-        if v.is_truthy() {
-            v
+    // Only an object container declares texture names: a malformed container
+    // (`null`, a string, an array) declares nothing, so a numbered reference
+    // stays unsupported instead of matching a code unit or an element.
+    let declared_of = |key: &str| {
+        let container = source.get(key);
+        if is_obj(&container) {
+            keys(&container)
         } else {
-            Value::Object(Object::new())
+            Vec::new()
         }
     };
-    let mut declared_textures = keys(&or_empty(source.get("textures")));
-    declared_textures.extend(keys(&or_empty(source.get("textures3d"))));
+    let mut declared_textures = declared_of("textures");
+    declared_textures.extend(declared_of("textures3d"));
     let external_texture = source.get("externalTexture");
 
     let inputs = at(pass, "inputs");
@@ -2067,5 +2098,108 @@ mod tests {
             errors(&def),
             vec!["Global 'amount': default 2 is outside the declared range [0, 1]"]
         );
+    }
+
+    /// An object whose `toString` is not callable makes `String()` throw.
+    fn unprintable() -> Value {
+        Value::from_json(r#"{"toString": 5}"#).unwrap()
+    }
+
+    #[test]
+    fn diagnostics_report_values_whose_string_conversion_throws() {
+        for value in [unprintable(), Value::object()] {
+            let mut def = valid_definition();
+            def.get_mut("globals")
+                .unwrap()
+                .get_mut("amount")
+                .unwrap()
+                .get_mut("ui")
+                .unwrap()
+                .set("control", value.clone());
+            def.get_mut("globals")
+                .unwrap()
+                .get_mut("mode")
+                .unwrap()
+                .set("type", value.clone());
+            def.get_mut("textures")
+                .unwrap()
+                .get_mut("scratch")
+                .unwrap()
+                .set("format", value.clone());
+            let mut volume = Object::new();
+            volume.insert("width", Value::Number(8.0));
+            volume.insert("height", Value::Number(8.0));
+            volume.insert("depth", Value::Number(8.0));
+            volume.insert("filter", value.clone());
+            let mut textures3d = Object::new();
+            textures3d.insert("volume", Value::Object(volume));
+            def.set("textures3d", Value::Object(textures3d));
+            if let Some(Value::Array(passes)) = def.get_mut("passes")
+                && let Some(Value::Object(pass)) = passes.first_mut()
+            {
+                pass.insert("type", value.clone());
+                pass.insert("drawMode", value.clone());
+            }
+            let mut claim = Object::new();
+            claim.insert("name", value.clone());
+            claim.insert("slot", Value::Number(0.0));
+            claim.insert("components", Value::from("xy"));
+            let mut other = Object::new();
+            other.insert("name", Value::from("time"));
+            other.insert("slot", Value::Number(0.0));
+            other.insert("components", Value::from("y"));
+            def.set(
+                "uniformLayout",
+                Value::Array(vec![Value::Object(claim), Value::Object(other)]),
+            );
+
+            let messages = errors(&def);
+            for needle in [
+                "unknown control",
+                "Unknown type",
+                "unknown format",
+                "unknown filter",
+                "unknown pass type",
+                "unknown drawMode",
+                "layout conflict",
+            ] {
+                assert!(
+                    messages.iter().any(|error| error.contains(needle)),
+                    "{needle} missing from {messages:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_texture_containers_declare_no_names() {
+        for invalid in [
+            Value::from("abc"),
+            Value::Array(vec![Value::object(), Value::object()]),
+        ] {
+            for key in ["textures", "textures3d"] {
+                let mut def = valid_definition();
+                def.set(key, invalid.clone());
+                let mut pass = Object::new();
+                pass.insert("program", Value::from("probe"));
+                pass.insert("inputs", Value::from_json(r#"{"tex": "0"}"#).unwrap());
+                pass.insert("outputs", Value::from_json(r#"{"color": "1"}"#).unwrap());
+                def.set("passes", Value::Array(vec![Value::Object(pass)]));
+
+                let messages = errors(&def);
+                assert!(
+                    messages
+                        .iter()
+                        .any(|error| error.contains("unsupported texture '0'")),
+                    "{key}: {messages:?}"
+                );
+                assert!(
+                    messages
+                        .iter()
+                        .any(|error| error.contains("unsupported output '1'")),
+                    "{key}: {messages:?}"
+                );
+            }
+        }
     }
 }

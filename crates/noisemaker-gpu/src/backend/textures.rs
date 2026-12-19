@@ -192,6 +192,111 @@ fn encode_rgba8_pixel(format: wgpu::TextureFormat, px: &[u8], out: &mut Vec<u8>)
     }
 }
 
+/// Convert a mapped texture staging buffer into RGBA8 rows for `readPixels`.
+/// `bytes_per_row` is the padded staging stride; rows are packed to `width * 4`.
+pub(crate) fn decode_read_pixels(
+    format_key: &str,
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    src: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for row in 0..height {
+        let row_bytes = &src[row * bytes_per_row..];
+        match format_key {
+            "rgba16float" => {
+                for col in 0..width {
+                    for c in 0..4 {
+                        let i = (col * 4 + c) * 2;
+                        let h = u16::from_le_bytes([row_bytes[i], row_bytes[i + 1]]);
+                        out[(row * width + col) * 4 + c] = unit_to_byte(float16_to_float32(h));
+                    }
+                }
+            }
+            "rgba32float" => {
+                for col in 0..width {
+                    for c in 0..4 {
+                        let i = (col * 4 + c) * 4;
+                        let f = f32::from_le_bytes(row_bytes[i..i + 4].try_into().unwrap());
+                        out[(row * width + col) * 4 + c] = unit_to_byte(f as f64);
+                    }
+                }
+            }
+            "r32float" | "r16float" => {
+                for col in 0..width {
+                    let raw = if format_key == "r16float" {
+                        let i = col * 2;
+                        float16_to_float32(u16::from_le_bytes([row_bytes[i], row_bytes[i + 1]]))
+                    } else {
+                        let i = col * 4;
+                        f32::from_le_bytes(row_bytes[i..i + 4].try_into().unwrap()) as f64
+                    };
+                    let v = unit_to_byte(raw);
+                    out[(row * width + col) * 4..(row * width + col + 1) * 4]
+                        .copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            "rg16float" | "rg32float" => {
+                let is_half = format_key == "rg16float";
+                let element = if is_half { 2 } else { 4 };
+                for col in 0..width {
+                    let mut channels = [0u8; 2];
+                    for (c, channel) in channels.iter_mut().enumerate() {
+                        let i = (col * 2 + c) * element;
+                        let raw = if is_half {
+                            float16_to_float32(u16::from_le_bytes([row_bytes[i], row_bytes[i + 1]]))
+                        } else {
+                            f32::from_le_bytes(row_bytes[i..i + 4].try_into().unwrap()) as f64
+                        };
+                        *channel = unit_to_byte(raw);
+                    }
+                    out[(row * width + col) * 4..(row * width + col + 1) * 4].copy_from_slice(&[
+                        channels[0],
+                        channels[1],
+                        0,
+                        255,
+                    ]);
+                }
+            }
+            "r8unorm" | "rg8unorm" => {
+                let single_channel = format_key == "r8unorm";
+                let bpp = if single_channel { 1 } else { 2 };
+                for col in 0..width {
+                    let src_pixel = col * bpp;
+                    let red = row_bytes[src_pixel];
+                    out[(row * width + col) * 4..(row * width + col + 1) * 4].copy_from_slice(&[
+                        red,
+                        if single_channel {
+                            red
+                        } else {
+                            row_bytes[src_pixel + 1]
+                        },
+                        if single_channel { red } else { 0 },
+                        255,
+                    ]);
+                }
+            }
+            "bgra8unorm" => {
+                for col in 0..width {
+                    let i = col * 4;
+                    out[(row * width + col) * 4..(row * width + col + 1) * 4].copy_from_slice(&[
+                        row_bytes[i + 2],
+                        row_bytes[i + 1],
+                        row_bytes[i],
+                        row_bytes[i + 3],
+                    ]);
+                }
+            }
+            _ => {
+                out[row * width * 4..(row + 1) * width * 4]
+                    .copy_from_slice(&row_bytes[..width * 4]);
+            }
+        }
+    }
+    out
+}
+
 impl WebGpuBackend {
     fn texture_size(spec: &Object, depth: u32) -> Result<wgpu::Extent3d, RenderError> {
         let width = enforce_range_u32(spec.get_or_undefined("width")).map_err(|e| {
@@ -725,7 +830,8 @@ impl WebGpuBackend {
     }
 
     /// `copyTexture(srcId, dstId)`: a texture-to-texture copy submitted immediately,
-    /// or a resampling copy when sizes differ or either side has a mip chain.
+    /// a resampling copy when sizes or formats differ, and a direct copy for
+    /// compatible 3D textures.
     pub fn copy_texture(&mut self, src_id: &str, dst_id: &str) {
         let (Some(src), Some(dst)) = (
             self.textures.get(src_id).cloned(),
@@ -733,10 +839,32 @@ impl WebGpuBackend {
         ) else {
             return;
         };
-        if src.width != dst.width
+        let src_format = crate::jsv::to_js_string(&src.resolved_gpu_format());
+        let dst_format = crate::jsv::to_js_string(&dst.resolved_gpu_format());
+        let src_usage = src.usage.unwrap_or_else(|| src.handle.usage());
+        let dst_usage = dst.usage.unwrap_or_else(|| dst.handle.usage());
+        let missing_copy_src =
+            !src_usage.is_empty() && !src_usage.contains(wgpu::TextureUsages::COPY_SRC);
+        let missing_copy_dst =
+            !dst_usage.is_empty() && !dst_usage.contains(wgpu::TextureUsages::COPY_DST);
+        let incompatible = src_format != dst_format || missing_copy_src || missing_copy_dst;
+        if src.is_3d || dst.is_3d {
+            if !src.is_3d
+                || !dst.is_3d
+                || incompatible
+                || src.width != dst.width
+                || src.height != dst.height
+                || src.depth != dst.depth
+                || !src.depth.is_some_and(|d| d.is_finite() && d.fract() == 0.0)
+                || !src.depth.is_some_and(|d| d > 0.0)
+            {
+                return;
+            }
+        } else if src.width != dst.width
             || src.height != dst.height
             || src.has_mip_chain()
             || dst.has_mip_chain()
+            || incompatible
         {
             self.copy_texture_scaled(src_id, dst_id);
             return;
@@ -744,7 +872,13 @@ impl WebGpuBackend {
         let size = wgpu::Extent3d {
             width: crate::jsv::enforce_range_u32(&Value::Number(src.width)).unwrap_or(0),
             height: crate::jsv::enforce_range_u32(&Value::Number(src.height)).unwrap_or(0),
-            depth_or_array_layers: 1,
+            depth_or_array_layers: if src.is_3d {
+                src.depth
+                    .and_then(|d| crate::jsv::enforce_range_u32(&Value::Number(d)).ok())
+                    .unwrap_or(0)
+            } else {
+                1
+            },
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(
@@ -962,20 +1096,22 @@ impl WebGpuBackend {
     }
 
     /// `readPixels(textureId)`: copy the texture (first layer) into a staging buffer
-    /// and convert it to RGBA8 the reference way (rgba16float and rgba32float:
-    /// `round(v * 255)` clamped; anything else: the first `width * 4` bytes of each
-    /// row).
+    /// and convert it to RGBA8 the reference way per resolved format: float
+    /// formats scale by 255, single- and two-channel formats expand, bgra swaps.
     pub fn read_pixels(&mut self, texture_id: &str) -> Result<PixelData, RenderError> {
         let tex = self
             .textures
             .get(texture_id)
             .cloned()
             .ok_or_else(|| RenderError::Js(format!("Error: Texture {texture_id} not found")))?;
-        let gpu_format = tex.gpu_format.as_deref();
-        let bytes_per_pixel: u32 = match gpu_format {
-            Some("rgba16float") => 8,
-            Some("rgba32float") => 16,
-            Some("r16float") => 2,
+        let format_value = tex.resolved_gpu_format();
+        let gpu_format = crate::jsv::to_js_string(&format_value);
+        let format_key = gpu_format.as_str();
+        let bytes_per_pixel: u32 = match format_key {
+            "rgba32float" => 16,
+            "rgba16float" | "rg32float" => 8,
+            "r16float" | "rg8unorm" => 2,
+            "r8unorm" => 1,
             _ => 4,
         };
         let width =
@@ -1023,52 +1159,13 @@ impl WebGpuBackend {
                 .get_mapped_range()
                 .map_err(|e| RenderError::Js(format!("getMappedRange: {e:?}")))?;
             let src: &[u8] = &range;
-            let mut out = vec![0u8; (width * height * 4) as usize];
-            let w = width as usize;
-            for row in 0..height as usize {
-                let row_bytes = &src[row * bytes_per_row as usize..];
-                match gpu_format {
-                    Some("rgba16float") => {
-                        for col in 0..w {
-                            for c in 0..4 {
-                                let i = (col * 4 + c) * 2;
-                                let h = u16::from_le_bytes([row_bytes[i], row_bytes[i + 1]]);
-                                out[(row * w + col) * 4 + c] = unit_to_byte(float16_to_float32(h));
-                            }
-                        }
-                    }
-                    Some("rgba32float") => {
-                        for col in 0..w {
-                            for c in 0..4 {
-                                let i = (col * 4 + c) * 4;
-                                let f = f32::from_le_bytes(row_bytes[i..i + 4].try_into().unwrap());
-                                out[(row * w + col) * 4 + c] = unit_to_byte(f as f64);
-                            }
-                        }
-                    }
-                    Some("r32float" | "r16float") => {
-                        for col in 0..w {
-                            let raw = if gpu_format == Some("r16float") {
-                                let i = col * 2;
-                                float16_to_float32(u16::from_le_bytes([
-                                    row_bytes[i],
-                                    row_bytes[i + 1],
-                                ]))
-                            } else {
-                                let i = col * 4;
-                                f32::from_le_bytes(row_bytes[i..i + 4].try_into().unwrap()) as f64
-                            };
-                            let v = unit_to_byte(raw);
-                            out[(row * w + col) * 4..(row * w + col + 1) * 4]
-                                .copy_from_slice(&[v, v, v, 255]);
-                        }
-                    }
-                    _ => {
-                        out[row * w * 4..(row + 1) * w * 4].copy_from_slice(&row_bytes[..w * 4]);
-                    }
-                }
-            }
-            out
+            decode_read_pixels(
+                format_key,
+                width as usize,
+                height as usize,
+                bytes_per_row as usize,
+                src,
+            )
         };
         staging.unmap();
         staging.destroy();
@@ -1159,5 +1256,91 @@ mod tests {
         assert_eq!(mip_level_count(255.0, 1.0), 8);
         assert_eq!(mip_level_size(256.0, 3), 32.0);
         assert_eq!(mip_level_size(5.0, 4), 1.0);
+    }
+
+    #[test]
+    fn read_pixel_decoding_handles_half_and_byte_formats_with_padded_rows() {
+        // rg16float: two pixels per row, each two half floats.
+        let mut src = vec![0xAAu8; 2 * 256];
+        let half = |v: f32| f16::from_f32(v).to_bits().to_le_bytes();
+        src[0..2].copy_from_slice(&half(1.0));
+        src[2..4].copy_from_slice(&half(0.0));
+        src[4..6].copy_from_slice(&half(0.5));
+        src[6..8].copy_from_slice(&half(1.0));
+        src[256..258].copy_from_slice(&half(0.0));
+        src[258..260].copy_from_slice(&half(1.0));
+        src[260..262].copy_from_slice(&half(0.5));
+        src[262..264].copy_from_slice(&half(0.5));
+        assert_eq!(
+            decode_read_pixels("rg16float", 2, 2, 256, &src),
+            vec![
+                255, 0, 0, 255, 128, 255, 0, 255, 0, 255, 0, 255, 128, 128, 0, 255
+            ]
+        );
+
+        // rg8unorm: two bytes per pixel; padding bytes are not read.
+        let mut src = vec![0xAAu8; 2 * 256];
+        src[0..4].copy_from_slice(&[10, 20, 30, 40]);
+        src[256..260].copy_from_slice(&[50, 60, 70, 80]);
+        assert_eq!(
+            decode_read_pixels("rg8unorm", 2, 2, 256, &src),
+            vec![
+                10, 20, 0, 255, 30, 40, 0, 255, 50, 60, 0, 255, 70, 80, 0, 255
+            ]
+        );
+
+        // r8unorm expands one channel to opaque gray.
+        let mut src = vec![0xAAu8; 2 * 256];
+        src[0..2].copy_from_slice(&[10, 20]);
+        src[256..258].copy_from_slice(&[30, 40]);
+        assert_eq!(
+            decode_read_pixels("r8unorm", 2, 2, 256, &src),
+            vec![
+                10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255, 40, 40, 40, 255
+            ]
+        );
+
+        // bgra8unorm swaps red and blue and keeps alpha.
+        let mut src = vec![0xAAu8; 2 * 256];
+        src[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        src[256..264].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(
+            decode_read_pixels("bgra8unorm", 2, 2, 256, &src),
+            vec![3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16]
+        );
+
+        // rg32float scales two 32-bit floats and expands to RGBA8.
+        let mut src = vec![0u8; 256];
+        src[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        src[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        let decoded = decode_read_pixels("rg32float", 1, 1, 256, &src);
+        assert_eq!(decoded, vec![128, 255, 0, 255]);
+
+        // r16float expands one half float to opaque gray.
+        let mut src = vec![0u8; 256];
+        src[0..2].copy_from_slice(&half(1.0));
+        src[2..4].copy_from_slice(&half(0.5));
+        assert_eq!(
+            decode_read_pixels("r16float", 2, 1, 256, &src),
+            vec![255, 255, 255, 255, 128, 128, 128, 255]
+        );
+
+        // rgba16float and rgba32float scale four channels.
+        let mut src = vec![0u8; 256];
+        for (i, v) in [0.0f32, 0.5, 1.0, 1.0].into_iter().enumerate() {
+            src[i * 2..i * 2 + 2].copy_from_slice(&half(v));
+        }
+        assert_eq!(
+            decode_read_pixels("rgba16float", 1, 1, 256, &src),
+            vec![0, 128, 255, 255]
+        );
+        let mut src = vec![0u8; 256];
+        for (i, v) in [0.0f32, 0.5, 1.0, 1.0].into_iter().enumerate() {
+            src[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            decode_read_pixels("rgba32float", 1, 1, 256, &src),
+            vec![0, 128, 255, 255]
+        );
     }
 }

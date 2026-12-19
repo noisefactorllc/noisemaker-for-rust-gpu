@@ -229,9 +229,13 @@ impl AudioState {
     }
 
     /// `setDeviceInventory(devices)`: complete device discovery, independent of
-    /// the devices being captured. Disconnected and unnamed entries are
-    /// skipped; a name seen with two ids becomes ambiguous.
-    pub fn set_device_inventory(&mut self, devices: &[AudioDeviceInfo]) {
+    /// the devices being captured. `None` clears the inventory. Disconnected and
+    /// unnamed entries are skipped; a name seen with two ids becomes ambiguous.
+    pub fn set_device_inventory(&mut self, devices: Option<&[AudioDeviceInfo]>) {
+        let Some(devices) = devices else {
+            self.device_inventory = None;
+            return;
+        };
         let mut names: IndexMap<String, Option<String>> = IndexMap::new();
         for device in devices {
             if !device.connected || device.id.is_empty() || device.name.is_empty() {

@@ -330,11 +330,11 @@ fn inventory_blocks_ambiguous_names() {
         connected,
         channel_count: 1,
     };
-    audio.set_device_inventory(&[device("left", true), device("right", true)]);
+    audio.set_device_inventory(Some(&[device("left", true), device("right", true)]));
     assert!(audio.get_device_channel_state(&name_only).is_none());
-    audio.set_device_inventory(&[device("left", true), device("right", false)]);
+    audio.set_device_inventory(Some(&[device("left", true), device("right", false)]));
     assert!(audio.get_device_channel_state(&name_only).is_some());
-    audio.set_device_inventory(&[device("right", true)]);
+    audio.set_device_inventory(Some(&[device("right", true)]));
     assert!(audio.get_device_channel_state(&name_only).is_none());
 }
 

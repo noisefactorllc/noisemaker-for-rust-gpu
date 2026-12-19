@@ -2741,10 +2741,25 @@ impl<'r> Validator<'r> {
         // array with its source form recorded.
         if node.truthy() && ntype.is_str("ArrayLiteral") {
             let mut value = Vec::new();
+            let mut non_finite = false;
             let elements = iterate(&node.get("elements")?, Some("node.elements"))?;
             for el in elements {
                 if el.get("type")?.is_str("Number") {
-                    value.push(el.get("value")?);
+                    let number = el.get("value")?;
+                    let finite = matches!(&number, V::Num(n) if n.is_finite());
+                    if !finite {
+                        self.push_diag(
+                            "S002",
+                            &el,
+                            Some(format!(
+                                "Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)",
+                                number.to_js_string()
+                            )),
+                        )?;
+                        non_finite = true;
+                    } else {
+                        value.push(number);
+                    }
                 } else {
                     self.push_diag(
                         "S002",
@@ -2756,49 +2771,74 @@ impl<'r> Validator<'r> {
                     value.push(V::num(0.0));
                 }
             }
+            if non_finite {
+                return Ok(Some(if matches!(def_default, Value::Array(_)) {
+                    V::from_value(def_default).slice("def.default", None)?
+                } else {
+                    V::from_value(def_default)
+                }));
+            }
             let sources = arg_sources.get_or_insert_with(V::new_object);
             sources.set(arg_key, V::str("array"))?;
             return Ok(Some(V::array_from(value)));
         }
 
-        // vec2(x, y) on a vec2 parameter, and vec3()/vec4() on a color
-        // parameter. The loader registers vec4 parameters as `color`. Color
-        // constructors preserve the supplied components, independently of the
-        // parameter's default length. Invalid constructor arity takes the
-        // branches below.
+        // vec3()/vec4() on a color parameter. The loader registers vec4
+        // parameters as `color`. Color constructors preserve the supplied
+        // components, independently of the parameter's default length.
+        // Invalid constructor arity takes the branches below.
         let def_type = def.get("type").as_str();
-        if def_type != Some("surface") && node.truthy() && ntype.is_str("Call") {
+        if def_type == Some("color")
+            && node.truthy()
+            && ntype.is_str("Call")
+            && !node.get("kwargs")?.truthy()
+        {
             let call_args = node.get("args")?;
             let args_len = call_args.get_opt("length");
             let callee = node.get("name")?.to_js_string();
-            let expected_len = if callee == "vec2" {
-                2.0
-            } else if callee == "vec3" {
-                3.0
-            } else {
-                4.0
-            };
-            let paired = (def_type == Some("vec2") && callee == "vec2")
-                || (def_type == Some("color")
-                    && !node.get("kwargs")?.truthy()
-                    && (callee == "vec3" || callee == "vec4"));
-            if paired && args_len.strict_equals(&V::num(expected_len)) {
-                let mut out = Vec::new();
-                for arg in iterate(&call_args, Some("node.args"))? {
-                    if arg.get("type")?.is_str("Number") {
-                        out.push(arg.get("value")?);
-                    } else {
-                        self.push_diag(
-                            "S002",
-                            &arg,
-                            Some(format!(
-                                "Argument out of range for '{shown_def}' in {shown_call}()"
-                            )),
-                        )?;
-                        out.push(V::num(0.0));
+            if callee == "vec3" || callee == "vec4" {
+                let expected_len = if callee == "vec3" { 3.0 } else { 4.0 };
+                if args_len.strict_equals(&V::num(expected_len)) {
+                    let mut out = Vec::new();
+                    let mut non_finite = false;
+                    for arg in iterate(&call_args, Some("node.args"))? {
+                        if arg.get("type")?.is_str("Number") {
+                            let number = arg.get("value")?;
+                            let finite = matches!(&number, V::Num(n) if n.is_finite());
+                            if !finite {
+                                self.push_diag(
+                                    "S002",
+                                    &arg,
+                                    Some(format!(
+                                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)",
+                                        number.to_js_string()
+                                    )),
+                                )?;
+                                non_finite = true;
+                                out.push(V::num(0.0));
+                            } else {
+                                out.push(number);
+                            }
+                        } else {
+                            self.push_diag(
+                                "S002",
+                                &arg,
+                                Some(format!(
+                                    "Argument out of range for '{shown_def}' in {shown_call}()"
+                                )),
+                            )?;
+                            out.push(V::num(0.0));
+                        }
                     }
+                    if non_finite {
+                        return Ok(Some(if matches!(def_default, Value::Array(_)) {
+                            V::from_value(def_default).slice("def.default", None)?
+                        } else {
+                            V::from_value(def_default)
+                        }));
+                    }
+                    return Ok(Some(V::array_from(out)));
                 }
-                return Ok(Some(V::array_from(out)));
             }
         }
 
@@ -2951,6 +2991,78 @@ impl<'r> Validator<'r> {
                 };
                 Ok(Some(value))
             }
+            Some("vec2") => {
+                let default_copy = || -> Result<V, JsError> {
+                    if matches!(def_default, Value::Array(_)) {
+                        V::from_value(def_default).slice("def.default", None)
+                    } else {
+                        Ok(V::array_from(vec![V::num(0.0), V::num(0.0)]))
+                    }
+                };
+                if is_string_node {
+                    self.push_diag(
+                        "S001",
+                        node,
+                        Some(format!(
+                            "String literal not allowed for vec2 parameter '{shown_def}'"
+                        )),
+                    )?;
+                    return Ok(Some(default_copy()?));
+                }
+                let node_args = if node.truthy() {
+                    node.get("args")?
+                } else {
+                    V::Undefined
+                };
+                let value = if node.truthy()
+                    && ntype.is_str("Call")
+                    && node.get("name")?.is_str("vec2")
+                    && !node.get("kwargs")?.truthy()
+                    && node_args.truthy()
+                    && node_args.get("length")?.strict_equals(&V::num(2.0))
+                {
+                    let mut value = Vec::new();
+                    let mut has_non_finite = false;
+                    for arg in array_for(&node_args, "node.args", "map")? {
+                        if arg.get("type")?.is_str("Number") {
+                            let number = arg.get("value")?;
+                            let finite = matches!(&number, V::Num(n) if n.is_finite());
+                            if !finite {
+                                self.push_diag(
+                                    "S002",
+                                    &arg,
+                                    Some(format!(
+                                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)",
+                                        number.to_js_string()
+                                    )),
+                                )?;
+                                has_non_finite = true;
+                            } else {
+                                value.push(number);
+                            }
+                        } else {
+                            self.push_diag("S002", &arg, Some(out_of_range()))?;
+                            value.push(V::num(0.0));
+                        }
+                    }
+                    if has_non_finite {
+                        default_copy()?
+                    } else {
+                        V::array_from(value)
+                    }
+                } else {
+                    if node.truthy()
+                        && ntype.is_str("Ident")
+                        && !has_str(STATE_VALUES, &node.get("name")?)
+                    {
+                        self.push_diag("S003", node, None)?;
+                    } else if node.truthy() && ntype.truthy() {
+                        self.push_diag("S002", node, Some(out_of_range()))?;
+                    }
+                    default_copy()?
+                };
+                Ok(Some(value))
+            }
             Some(vec @ ("vec3" | "vec4")) => {
                 let (n, zero): (usize, Vec<f64>) = if vec == "vec3" {
                     (3, vec![0.0, 0.0, 0.0])
@@ -2986,15 +3098,34 @@ impl<'r> Validator<'r> {
                     && node_args.get("length")?.strict_equals(&V::num(n as f64))
                 {
                     let mut value = Vec::new();
+                    let mut non_finite = false;
                     for arg in array_for(&node_args, "node.args", "map")? {
                         if arg.get("type")?.is_str("Number") {
-                            value.push(arg.get("value")?);
+                            let number = arg.get("value")?;
+                            let finite = matches!(&number, V::Num(n) if n.is_finite());
+                            if !finite {
+                                self.push_diag(
+                                    "S002",
+                                    &arg,
+                                    Some(format!(
+                                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)",
+                                        number.to_js_string()
+                                    )),
+                                )?;
+                                non_finite = true;
+                            } else {
+                                value.push(number);
+                            }
                         } else {
                             self.push_diag("S002", &arg, Some(out_of_range()))?;
                             value.push(V::num(0.0));
                         }
                     }
-                    V::array_from(value)
+                    if non_finite {
+                        default_copy()?
+                    } else {
+                        V::array_from(value)
+                    }
                 } else if node.truthy() && ntype.is_str("Color") {
                     // `node.value.slice(0, 3)` (vec3), `node.value.slice()` (vec4)
                     let end = if vec == "vec3" { Some(3) } else { None };
@@ -3361,19 +3492,49 @@ impl<'r> Validator<'r> {
             } else {
                 node.get("value")?
             };
-            let clamped = clamp(&value, def_min, def_max);
-            if !clamped.strict_equals(&value) {
+            let finite = matches!(&value, V::Num(n) if n.is_finite());
+            let mut value = if !finite {
                 self.push_diag(
                     "S002",
                     node,
                     Some(format!(
-                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, clamped to {})",
-                        value.to_js_string(),
-                        clamped.to_js_string()
+                        "Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)",
+                        value.to_js_string()
                     )),
                 )?;
-            }
-            let mut value = clamped;
+                let default_from = def.get("defaultFrom");
+                if default_from.is_truthy() {
+                    let reference = spec_args
+                        .iter()
+                        .find(|d| values_strict_equal(d.get("name"), default_from));
+                    let ref_key = match reference {
+                        Some(r) => crate::js::value_to_property_key(r.get("name")),
+                        None => crate::js::value_to_property_key(default_from),
+                    };
+                    let current = args.get(&ref_key)?;
+                    if !current.is_undefined() {
+                        current
+                    } else {
+                        V::from_value(def_default)
+                    }
+                } else {
+                    V::from_value(def_default)
+                }
+            } else {
+                let clamped = clamp(&value, def_min, def_max);
+                if !clamped.strict_equals(&value) {
+                    self.push_diag(
+                        "S002",
+                        node,
+                        Some(format!(
+                            "Argument out of range for '{shown_def}' in {shown_call}() (got {}, clamped to {})",
+                            value.to_js_string(),
+                            clamped.to_js_string()
+                        )),
+                    )?;
+                }
+                clamped
+            };
             // Preserve the variable reference marker for the unparser round trip.
             let var_ref = node.get("_varRef")?;
             if var_ref.truthy() {
@@ -3782,6 +3943,116 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Missing required 'search' directive")
+        );
+    }
+
+    #[test]
+    fn non_finite_arguments_fall_back_to_copied_finite_defaults() {
+        let mut reg = Registry::new();
+        reg.register_op(
+            "synth.finiteprobe",
+            Value::from_json(
+                r#"{
+                    "name": "finiteprobe",
+                    "args": [
+                        {"name": "f", "type": "float", "default": 1},
+                        {"name": "fb", "type": "float", "default": 1, "min": 0, "max": 10},
+                        {"name": "i", "type": "int", "default": 1, "min": 0, "max": 10},
+                        {"name": "v2", "type": "vec2", "default": [0, 0]},
+                        {"name": "v3", "type": "vec3", "default": [0, 0, 0]},
+                        {"name": "v4", "type": "vec4", "default": [0, 0, 0, 1]},
+                        {"name": "col", "type": "color", "default": [1, 1, 1]}
+                    ]
+                }"#,
+            )
+            .unwrap(),
+        );
+        reg.register_starter_ops(&["synth.finiteprobe"]);
+
+        let cases = [
+            ("f", "finiteprobe(f: 1 / 0)", "1"),
+            ("f", "finiteprobe(f: -1 / 0)", "1"),
+            ("f", "finiteprobe(f: 0 / 0)", "1"),
+            ("fb", "finiteprobe(fb: 0 / 0)", "1"),
+            ("fb", "finiteprobe(fb: 1 / 0)", "1"),
+            ("i", "finiteprobe(i: 1 / 0)", "1"),
+            ("i", "finiteprobe(i: 0 / 0)", "1"),
+            ("v2", "finiteprobe(v2: vec2(1 / 0, 0 / 0))", "[0,0]"),
+            ("v3", "finiteprobe(v3: vec3(1 / 0, 0 / 0, 1))", "[0,0,0]"),
+            (
+                "v4",
+                "finiteprobe(v4: vec4(1 / 0, 0 / 0, 1, 1))",
+                "[0,0,0,1]",
+            ),
+            ("col", "finiteprobe(col: [1 / 0, 0 / 0, 0])", "[1,1,1]"),
+            ("col", "finiteprobe(col: vec3(1 / 0, 0 / 0, 0))", "[1,1,1]"),
+            (
+                "col",
+                "finiteprobe(col: vec4(1 / 0, 0 / 0, 0, 1))",
+                "[1,1,1]",
+            ),
+        ];
+        for (key, call, expected) in cases {
+            let src = format!("search synth\n{call}.write(o0)\nrender(o0)");
+            let result = crate::compile(&src, &reg).unwrap();
+            let diagnostics = result.get("diagnostics").as_array().unwrap();
+            assert!(!diagnostics.is_empty(), "{call}: expected a diagnostic");
+            for diag in diagnostics {
+                let diag = diag.as_object().unwrap();
+                assert_eq!(diag.get("code").unwrap().as_str(), Some("S002"), "{call}");
+                let message = diag.get("message").unwrap().as_str().unwrap();
+                assert!(
+                    message.contains("requires a finite number"),
+                    "{call}: {message}"
+                );
+                assert!(!message.contains("clamped to NaN"), "{call}: {message}");
+            }
+            let plans = result.get("plans").as_array().unwrap();
+            let chain = plans[0]
+                .as_object()
+                .unwrap()
+                .get("chain")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let args = chain[0].as_object().unwrap().get("args").unwrap();
+            let actual = args.as_object().unwrap().get(key).unwrap();
+            assert_eq!(
+                actual,
+                &Value::from_json(expected).unwrap(),
+                "{call} key {key}"
+            );
+        }
+
+        let src = "search synth\nlet z = 1 / 0\nfiniteprobe(f: z).write(o0)\nrender(o0)";
+        let result = crate::compile(src, &reg).unwrap();
+        let diagnostics = result.get("diagnostics").as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let diag = diagnostics[0].as_object().unwrap();
+        assert_eq!(diag.get("code").unwrap().as_str(), Some("S002"));
+        assert_eq!(
+            diag.get("message").unwrap().as_str(),
+            Some(
+                "Argument out of range for 'f' in finiteprobe() (got Infinity, requires a finite number)"
+            )
+        );
+        let plans = result.get("plans").as_array().unwrap();
+        let chain = plans[0]
+            .as_object()
+            .unwrap()
+            .get("chain")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let args = chain[0].as_object().unwrap().get("args").unwrap();
+        assert_eq!(
+            args.as_object()
+                .unwrap()
+                .get("f")
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            r#"{"_varRef":"z","value":1}"#
         );
     }
 }

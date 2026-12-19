@@ -128,17 +128,19 @@ impl AudioBackend for CpalBackend {
         open(&device, sink)
     }
 
-    fn enumerate(&mut self) -> Vec<AudioInputDevice> {
+    fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>> {
         let Ok(devices) = self.host.input_devices() else {
-            return Vec::new();
+            return None;
         };
-        devices
-            .filter_map(|device| {
-                Some(AudioInputDevice {
-                    id: device_id(&device)?,
-                    name: device_name(&device),
+        Some(
+            devices
+                .filter_map(|device| {
+                    Some(AudioInputDevice {
+                        id: device_id(&device)?,
+                        name: device_name(&device),
+                    })
                 })
-            })
-            .collect()
+                .collect(),
+        )
     }
 }

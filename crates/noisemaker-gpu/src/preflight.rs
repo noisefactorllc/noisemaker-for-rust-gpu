@@ -88,8 +88,38 @@ pub struct PreflightReport {
     pub clamps: Vec<Clamp>,
 }
 
-/// `preflightEffect(definition, capabilities, shaders)` over a pass list, texture
-/// specs and per-program shader buckets (`None`: source availability unknown).
+/// `definitionTextures(definition)`: merge the 2D `textures` and `textures3d`
+/// maps in definition order into one texture-spec map.
+pub fn definition_textures(
+    textures: Option<&IndexMap<String, Object>>,
+    textures3d: Option<&IndexMap<String, Object>>,
+) -> Option<IndexMap<String, Object>> {
+    let mut result = IndexMap::new();
+    for source in [textures, textures3d] {
+        if let Some(source) = source {
+            for (id, spec) in source {
+                result.insert(id.clone(), spec.clone());
+            }
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+/// `preflightEffect(definition, capabilities, shaders)` with the definition's
+/// separate `textures` and `textures3d` maps.
+pub fn preflight_definition(
+    passes: &[Object],
+    textures: Option<&IndexMap<String, Object>>,
+    textures3d: Option<&IndexMap<String, Object>>,
+    caps: &Capabilities,
+    shaders: Option<&IndexMap<String, Value>>,
+) -> PreflightReport {
+    let merged = definition_textures(textures, textures3d);
+    preflight_effect(passes, merged.as_ref(), caps, shaders)
+}
+
+/// `preflightEffect(definition, capabilities, shaders)` over a pass list, merged
+/// texture specs and per-program shader buckets (`None`: source availability unknown).
 pub fn preflight_effect(
     passes: &[Object],
     textures: Option<&IndexMap<String, Object>>,
@@ -102,6 +132,12 @@ pub fn preflight_effect(
     let mut format_changes = Vec::new();
     let mut clamps = Vec::new();
     let budget = caps.max_color_bytes_per_sample;
+    let mut effective_formats: IndexMap<String, Value> = IndexMap::new();
+    if let Some(textures) = textures {
+        for (tex_id, spec) in textures {
+            effective_formats.insert(tex_id.clone(), spec.get_or_undefined("format").clone());
+        }
+    }
     for pass in passes {
         let program = pass.get_or_undefined("program");
         if !program.is_truthy() {
@@ -147,18 +183,25 @@ pub fn preflight_effect(
                 .unwrap()
                 .values()
                 .map(|id| {
-                    let spec = textures.and_then(|t| t.get(&crate::jsv::to_js_string(id)));
+                    let key = crate::jsv::to_js_string(id);
+                    let spec = textures.and_then(|t| t.get(&key));
                     (id.clone(), spec)
                 })
                 .collect();
+            let format_of = |effective: &IndexMap<String, Value>,
+                             tex_id: &Value,
+                             spec: Option<&Object>|
+             -> Value {
+                let key = crate::jsv::to_js_string(tex_id);
+                effective.get(&key).cloned().unwrap_or_else(|| {
+                    spec.map(|s| s.get_or_undefined("format"))
+                        .unwrap_or(&Value::Undefined)
+                        .clone()
+                })
+            };
             let mut total: u32 = entries
                 .iter()
-                .map(|(_, spec)| {
-                    mrt_format_bytes(
-                        spec.map(|s| s.get_or_undefined("format"))
-                            .unwrap_or(&Value::Undefined),
-                    )
-                })
+                .map(|(id, spec)| mrt_format_bytes(&format_of(&effective_formats, id, *spec)))
                 .sum();
             if total > budget {
                 for (tex_id, spec) in entries.iter().rev() {
@@ -166,7 +209,7 @@ pub fn preflight_effect(
                         break;
                     }
                     let Some(spec) = spec else { continue };
-                    let format = spec.get_or_undefined("format");
+                    let format = format_of(&effective_formats, tex_id, Some(spec));
                     if matches!(format.as_str(), Some("rgba32f" | "rgba32float")) {
                         let pass_label = if name.is_truthy() {
                             name.clone()
@@ -182,6 +225,8 @@ pub fn preflight_effect(
                             to: "rgba16f".into(),
                             budget,
                         });
+                        effective_formats
+                            .insert(crate::jsv::to_js_string(tex_id), Value::from("rgba16f"));
                         total -= 8;
                     }
                 }
@@ -241,6 +286,47 @@ mod tests {
         ] {
             assert_eq!(mrt_format_bytes(&Value::from(format)), bytes, "{format}");
         }
+    }
+
+    #[test]
+    fn textures3d_join_the_mrt_budget_and_demotion_loop() {
+        let passes = vec![
+            bucket(r#"{"program":"main","outputs":{"color":"tex2d","volume":"tex3d"}}"#)
+                .as_object()
+                .unwrap()
+                .clone(),
+        ];
+        let tex2d: IndexMap<String, Object> = [(
+            "tex2d".to_string(),
+            bucket(r#"{"format":"rgba32f"}"#)
+                .as_object()
+                .unwrap()
+                .clone(),
+        )]
+        .into_iter()
+        .collect();
+        let tex3d: IndexMap<String, Object> = [(
+            "tex3d".to_string(),
+            bucket(r#"{"format":"rgba32f","is3D":true}"#)
+                .as_object()
+                .unwrap()
+                .clone(),
+        )]
+        .into_iter()
+        .collect();
+        let caps = Capabilities {
+            max_color_bytes_per_sample: 24,
+            ..Default::default()
+        };
+        let report = preflight_definition(&passes, Some(&tex2d), Some(&tex3d), &caps, None);
+        assert_eq!(report.format_changes.len(), 1);
+        let change = &report.format_changes[0];
+        assert_eq!(change.texture, Value::from("tex3d"));
+        assert_eq!(change.from, Value::from("rgba32f"));
+        assert_eq!(change.to, "rgba16f");
+        // Without the 3D map, the 2D-only total fits the budget.
+        let without_3d = preflight_definition(&passes, Some(&tex2d), None, &caps, None);
+        assert!(without_3d.format_changes.is_empty());
     }
 
     #[test]

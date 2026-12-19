@@ -140,18 +140,22 @@ pub fn step(root: &mut AudioState, step: &Value) -> Result<Value, String> {
             Value::Null
         }
         "setDeviceInventory" => {
-            let devices = array_field(step, "devices")?
-                .iter()
-                .map(|d| {
-                    Ok(AudioDeviceInfo {
-                        id: str_field(d, "id")?.to_string(),
-                        name: str_field(d, "name")?.to_string(),
-                        connected: d.get("connected").and_then(Value::as_bool).unwrap_or(true),
-                        channel_count: 1,
+            if step.get("devices").is_none_or(Value::is_null) {
+                root.set_device_inventory(None);
+            } else {
+                let devices = array_field(step, "devices")?
+                    .iter()
+                    .map(|d| {
+                        Ok(AudioDeviceInfo {
+                            id: str_field(d, "id")?.to_string(),
+                            name: str_field(d, "name")?.to_string(),
+                            connected: d.get("connected").and_then(Value::as_bool).unwrap_or(true),
+                            channel_count: 1,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            root.set_device_inventory(&devices);
+                    .collect::<Result<Vec<_>, String>>()?;
+                root.set_device_inventory(Some(&devices));
+            }
             Value::Null
         }
         "registerDefaultChannels" => json!(root.register_default_channels(num_field(step, "count")? as u32)),

@@ -13,11 +13,14 @@ const TIME_LEVELS: [u8; 4] = [255, 128, 160, 96];
 struct FixtureAnalyser {
     freq: u8,
     time: u8,
+    smoothing_log: Arc<Mutex<Vec<f64>>>,
 }
 
 impl CaptureAnalyser for FixtureAnalyser {
     fn write(&mut self, _interleaved: &[f32], _channels: usize) {}
-    fn set_smoothing_time_constant(&mut self, _value: f64) {}
+    fn set_smoothing_time_constant(&mut self, value: f64) {
+        self.smoothing_log.lock().unwrap().push(value);
+    }
     fn get_byte_frequency_data(&mut self, array: &mut [u8]) {
         array.fill(self.freq);
     }
@@ -30,8 +33,10 @@ impl CaptureAnalyser for FixtureAnalyser {
 struct FixtureBackend {
     analysers: usize,
     opened: Arc<Mutex<Vec<String>>>,
+    smoothing_log: Arc<Mutex<Vec<f64>>>,
     deviceless: bool,
     no_inventory: bool,
+    inventory_unavailable: bool,
 }
 
 const FIXTURE_DEVICES: [(&str, &str); 4] = [
@@ -81,17 +86,22 @@ impl AudioBackend for FixtureBackend {
         ))
     }
 
-    fn enumerate(&mut self) -> Vec<AudioInputDevice> {
-        if self.no_inventory {
-            return Vec::new();
+    fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>> {
+        if self.inventory_unavailable {
+            return None;
         }
-        FIXTURE_DEVICES
-            .iter()
-            .map(|(id, name)| AudioInputDevice {
-                id: id.to_string(),
-                name: name.to_string(),
-            })
-            .collect()
+        if self.no_inventory {
+            return Some(Vec::new());
+        }
+        Some(
+            FIXTURE_DEVICES
+                .iter()
+                .map(|(id, name)| AudioInputDevice {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                })
+                .collect(),
+        )
     }
 
     fn create_analyser(&mut self, _smoothing: f64) -> Box<dyn CaptureAnalyser> {
@@ -100,6 +110,7 @@ impl AudioBackend for FixtureBackend {
         Box::new(FixtureAnalyser {
             freq: FREQ_LEVELS[index % 4],
             time: TIME_LEVELS[index % 4],
+            smoothing_log: self.smoothing_log.clone(),
         })
     }
 }
@@ -137,7 +148,7 @@ fn with_requirements(
     }
 }
 
-fn warnings(manager: &mut AudioInputManager<FixtureBackend>) -> Arc<Mutex<Vec<String>>> {
+fn warnings<B: AudioBackend>(manager: &mut AudioInputManager<B>) -> Arc<Mutex<Vec<String>>> {
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let sink = warnings.clone();
     manager.on_warning(move |message| sink.lock().unwrap().push(message.to_string()));
@@ -416,8 +427,8 @@ fn real_analysers_route_channels_through_the_splitter() {
         ) -> Result<((), CaptureInfo), String> {
             Err("none".into())
         }
-        fn enumerate(&mut self) -> Vec<AudioInputDevice> {
-            Vec::new()
+        fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>> {
+            Some(Vec::new())
         }
     }
     let mut audio = AudioState::new();
@@ -431,4 +442,194 @@ fn real_analysers_route_channels_through_the_splitter() {
     assert_eq!(two.raw, (160.0 - 128.0) / 127.5);
     // The aggregate analyser down-mixes the stereo pair: 0.125 -> byte 144.
     assert_eq!(audio.raw, (144.0 - 128.0) / 127.5);
+}
+
+#[test]
+fn keeps_selected_captures_open_across_sync_ticks_and_propagates_smoothing() {
+    let mut audio = AudioState::new();
+    let backend = FixtureBackend::default();
+    let opened = backend.opened.clone();
+    let smoothing_log = backend.smoothing_log.clone();
+    let selected = Arc::new(Mutex::new(vec![requirement(
+        Some("other-device"),
+        Some("Other Interface"),
+        1,
+        false,
+    )]));
+    let provider_selected = selected.clone();
+    let mut manager = AudioInputManager::new(backend);
+    manager.set_requirements_provider(move || {
+        Some(AudioInputRequirements {
+            needs_legacy: true,
+            needs_legacy_raw: false,
+            selected: provider_selected.lock().unwrap().clone(),
+        })
+    });
+    assert!(manager.enable(&mut audio));
+    assert_eq!(
+        *opened.lock().unwrap(),
+        vec!["default".to_string(), "other-device".to_string()]
+    );
+    assert!(
+        manager
+            .capture_ids()
+            .contains(&Some("other-device".to_string()))
+    );
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(None, Some("other-device"), Some(1)))
+            .is_some()
+    );
+
+    smoothing_log.lock().unwrap().clear();
+    manager.set_smoothing(0.25);
+    assert_eq!(manager.smoothing(), 0.25);
+    assert_eq!(*smoothing_log.lock().unwrap(), vec![0.25; 5]);
+
+    manager.sync_captures(&mut audio);
+    manager.sync_captures(&mut audio);
+    assert_eq!(
+        *opened.lock().unwrap(),
+        vec!["default".to_string(), "other-device".to_string()],
+        "active captures stay open and are not re-opened"
+    );
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(None, Some("other-device"), Some(1)))
+            .is_some()
+    );
+
+    selected.lock().unwrap().clear();
+    manager.sync_captures(&mut audio);
+    assert_eq!(
+        manager.capture_ids(),
+        vec![Some("fixture-device".to_string())]
+    );
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(None, Some("other-device"), Some(1)))
+            .is_none()
+    );
+    manager.disable(&mut audio);
+}
+
+#[test]
+fn inventory_unavailable_and_ambiguous_names_keep_the_selected_capture_binding() {
+    // Enumeration unavailable: a name matching the browser-selected capture resolves it.
+    let mut audio = AudioState::new();
+    let mut manager = AudioInputManager::new(FixtureBackend {
+        inventory_unavailable: true,
+        ..Default::default()
+    });
+    let first_warnings = warnings(&mut manager);
+    manager.set_requirements_provider(with_requirements(vec![requirement(
+        None,
+        Some("Fixture Microphone"),
+        1,
+        false,
+    )]));
+    assert!(manager.enable(&mut audio));
+    assert!(first_warnings.lock().unwrap().is_empty());
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(
+                Some("Fixture Microphone"),
+                None,
+                Some(1)
+            ))
+            .is_some()
+    );
+
+    // Ambiguous name-only selector stays inert; the exact id still resolves.
+    let mut audio = AudioState::new();
+    let backend = FixtureBackend::default();
+    let opened = backend.opened.clone();
+    let mut manager = AudioInputManager::new(backend);
+    let ambiguous_warnings = warnings(&mut manager);
+    manager.set_requirements_provider(with_requirements(vec![
+        requirement(None, Some("Stacked Input"), 1, false),
+        requirement(Some("stack-a"), Some("Stacked Input"), 1, false),
+    ]));
+    assert!(manager.enable(&mut audio));
+    assert!(
+        ambiguous_warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("name matches multiple devices"))
+    );
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(Some("Stacked Input"), None, Some(1)))
+            .is_none()
+    );
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(
+                Some("Stacked Input"),
+                Some("stack-a"),
+                Some(1)
+            ))
+            .is_some()
+    );
+    assert!(opened.lock().unwrap().contains(&"stack-a".to_string()));
+    manager.disable(&mut audio);
+}
+
+#[test]
+fn filtered_pseudo_device_stays_usable_by_name() {
+    struct PseudoBackend;
+    impl AudioBackend for PseudoBackend {
+        type Stream = ();
+        fn open_default(&mut self, _sink: CaptureSink) -> Result<((), CaptureInfo), String> {
+            Ok((
+                (),
+                CaptureInfo {
+                    device_id: Some("default".into()),
+                    label: "Default Virtual Mic".into(),
+                    channel_count: Some(2),
+                },
+            ))
+        }
+        fn open_device(
+            &mut self,
+            _id: &str,
+            _sink: CaptureSink,
+        ) -> Result<((), CaptureInfo), String> {
+            Err("pseudo capture must not be re-opened".into())
+        }
+        fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>> {
+            Some(vec![
+                AudioInputDevice {
+                    id: "default".into(),
+                    name: "Default Virtual Mic".into(),
+                },
+                AudioInputDevice {
+                    id: "other-id".into(),
+                    name: "Other Mic".into(),
+                },
+            ])
+        }
+    }
+    let mut audio = AudioState::new();
+    let mut manager = AudioInputManager::new(PseudoBackend);
+    let pseudo_warnings = warnings(&mut manager);
+    manager.set_requirements_provider(with_requirements(vec![requirement(
+        None,
+        Some("Default Virtual Mic"),
+        1,
+        false,
+    )]));
+    assert!(manager.enable(&mut audio));
+    assert!(pseudo_warnings.lock().unwrap().is_empty());
+    assert!(
+        audio
+            .get_device_channel_state(&DeviceSelector::new(
+                Some("Default Virtual Mic"),
+                None,
+                Some(1)
+            ))
+            .is_some()
+    );
+    manager.disable(&mut audio);
 }

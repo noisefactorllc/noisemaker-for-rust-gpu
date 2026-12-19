@@ -30,6 +30,33 @@ fn gpu_size32(v: &Value, what: &str) -> Result<u32, RenderError> {
         .map_err(|e| RenderError::type_error(format!("Failed to execute '{what}': {e}")))
 }
 
+fn dispatch_workgroups_from_target(
+    target: Option<(f64, f64, Option<f64>)>,
+    screen_width: f64,
+    screen_height: f64,
+) -> Option<Value> {
+    let truthy_dim = |v: f64| v != 0.0 && !v.is_nan();
+    if let Some((width, height, depth)) = target
+        && truthy_dim(width)
+        && truthy_dim(height)
+    {
+        let depth = depth.filter(|d| truthy_dim(*d)).unwrap_or(1.0);
+        return Some(Value::Array(vec![
+            Value::Number((width / 8.0).ceil()),
+            Value::Number((height / 8.0).ceil()),
+            Value::Number(depth),
+        ]));
+    }
+    if truthy_dim(screen_width) && truthy_dim(screen_height) {
+        return Some(Value::Array(vec![
+            Value::Number((screen_width / 8.0).ceil()),
+            Value::Number((screen_height / 8.0).ceil()),
+            Value::Number(1.0),
+        ]));
+    }
+    None
+}
+
 /// A blend factor name (`'one'`, `'one-minus-src-alpha'`, ...) → wgpu factor.
 fn blend_factor(name: &str) -> Result<wgpu::BlendFactor, RenderError> {
     use wgpu::BlendFactor as B;
@@ -943,6 +970,75 @@ impl WebGpuBackend {
         Ok(())
     }
 
+    fn resolve_compute_target_id<F>(pass: &Object, state: &FrameState, exists: F) -> Option<String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut candidate_ids: Vec<Value> = Vec::new();
+        let outputs = pass::get(pass, "outputs");
+        if let Some(color) = outputs.as_object().map(|o| o.get_or_undefined("color")) {
+            if color.is_truthy() {
+                candidate_ids.push(color.clone());
+            }
+        }
+        let push_unique = |id: Value, candidate_ids: &mut Vec<Value>| {
+            if id.is_truthy() && !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        };
+        if let Some(outputs) = outputs.as_object() {
+            for id in outputs.values() {
+                push_unique(id.clone(), &mut candidate_ids);
+            }
+        }
+        if let Some(storage) = pass::get(pass, "storageTextures").as_object() {
+            for id in storage.values() {
+                push_unique(id.clone(), &mut candidate_ids);
+            }
+        }
+        for texture_id in candidate_ids {
+            let id_string = to_js_string(&texture_id);
+            if matches!(&texture_id, Value::String(s) if s == "outputTex")
+                && state.render_surface.is_truthy()
+            {
+                let render_surface_name = to_js_string(&state.render_surface);
+                if let Some(write_id) = state.write_surface(&render_surface_name) {
+                    if exists(&write_id) {
+                        return Some(write_id);
+                    }
+                }
+            }
+            if let Some(write_id) = state.write_surface(&id_string) {
+                if exists(&write_id) {
+                    return Some(write_id);
+                }
+            }
+            if let Some(surface_name) = Self::parse_global_name(&texture_id) {
+                if let Some(write_id) = state.write_surface(&surface_name) {
+                    if exists(&write_id) {
+                        return Some(write_id);
+                    }
+                }
+            }
+            if exists(&id_string) {
+                return Some(id_string);
+            }
+        }
+        None
+    }
+
+    /// `_resolveComputeTargetTexture(pass, state)`: the first existing texture
+    /// named by `outputs.color`, other `outputs`, or `storageTextures`, resolved
+    /// through the graph's write surfaces when needed.
+    pub fn resolve_compute_target_texture(
+        &self,
+        pass: &Object,
+        state: &FrameState,
+    ) -> Option<Rc<TextureRecord>> {
+        let id = Self::resolve_compute_target_id(pass, state, |id| self.textures.contains_key(id))?;
+        self.textures.get(&id).cloned()
+    }
+
     /// `resolveWorkgroups(pass, state)`.
     pub fn resolve_workgroups(
         &self,
@@ -977,33 +1073,12 @@ impl WebGpuBackend {
                 return Ok(Value::Array(vec![x, y, z]));
             }
         }
-        let outputs = pass::get(pass, "outputs");
-        let color = outputs.get("color");
-        let output_id = if color.is_truthy() {
-            color.clone()
-        } else {
-            outputs
-                .as_object()
-                .and_then(|o| o.values().next().cloned())
-                .unwrap_or(Value::Undefined)
-        };
-        let output = if output_id.is_truthy() {
-            self.textures.get(&to_js_string(&output_id)).cloned()
-        } else {
-            None
-        };
-        let dispatch = |w: f64, h: f64| {
-            Value::Array(vec![
-                Value::Number((w / 8.0).ceil()),
-                Value::Number((h / 8.0).ceil()),
-                Value::Number(1.0),
-            ])
-        };
-        if let Some(output) = output {
-            return Ok(dispatch(output.width, output.height));
-        }
-        if state.screen_width != 0.0 && state.screen_height != 0.0 {
-            return Ok(dispatch(state.screen_width, state.screen_height));
+        let output = self.resolve_compute_target_texture(pass, state);
+        let target = output.map(|t| (t.width, t.height, t.depth));
+        if let Some(workgroups) =
+            dispatch_workgroups_from_target(target, state.screen_width, state.screen_height)
+        {
+            return Ok(workgroups);
         }
         Err(RenderError::thrown(
             "ERR_COMPUTE_DISPATCH_UNRESOLVED",
@@ -1219,3 +1294,98 @@ pub const BUFFER_TO_TEXTURE_WGSL: &str = r#"
                 );
             }
         "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(json: &str) -> Object {
+        Value::from_json(json).unwrap().as_object().unwrap().clone()
+    }
+
+    fn state(write_surfaces: &[(&str, &str)]) -> FrameState {
+        FrameState {
+            frame_index: 0.0,
+            time: 0.0,
+            global_uniforms: Object::new(),
+            surfaces: indexmap::IndexMap::new(),
+            write_surfaces: write_surfaces
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
+                .collect(),
+            render_surface: Value::Undefined,
+            screen_width: 0.0,
+            screen_height: 0.0,
+        }
+    }
+
+    fn triples(value: Option<Value>) -> Option<(f64, f64, f64)> {
+        match value {
+            Some(Value::Array(items)) if items.len() == 3 => Some((
+                to_number(&items[0]),
+                to_number(&items[1]),
+                to_number(&items[2]),
+            )),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compute_target_resolution_covers_storage_surfaces_and_3d_depth() {
+        let exists = |id: &str| matches!(id, "tex_storage" | "tex3d" | "write0" | "write1");
+
+        // A storageTextures-only pass resolves to its existing texture.
+        let pass = obj(r#"{"id":"p","storageTextures":{"out":"tex_storage"}}"#);
+        let id = WebGpuBackend::resolve_compute_target_id(&pass, &state(&[]), exists).unwrap();
+        assert_eq!(id, "tex_storage");
+        assert_eq!(
+            triples(dispatch_workgroups_from_target(
+                Some((64.0, 32.0, Some(4.0))),
+                0.0,
+                0.0
+            )),
+            Some((8.0, 4.0, 4.0))
+        );
+
+        // A global_o0 write surface resolves through state.writeSurfaces.
+        let pass = obj(r#"{"id":"p","storageTextures":{"out":"global_o0"}}"#);
+        let id =
+            WebGpuBackend::resolve_compute_target_id(&pass, &state(&[("o0", "write0")]), exists)
+                .unwrap();
+        assert_eq!(id, "write0");
+        assert_eq!(
+            triples(dispatch_workgroups_from_target(
+                Some((128.0, 64.0, None)),
+                0.0,
+                0.0
+            )),
+            Some((16.0, 8.0, 1.0))
+        );
+
+        // A 3D target uses its depth for z; outputTex resolves the render surface.
+        let pass = obj(r#"{"id":"p","outputs":{"color":"outputTex"}}"#);
+        let mut st = state(&[("o1", "write1")]);
+        st.render_surface = Value::from("o1");
+        let id = WebGpuBackend::resolve_compute_target_id(&pass, &st, exists).unwrap();
+        assert_eq!(id, "write1");
+        assert_eq!(
+            triples(dispatch_workgroups_from_target(
+                Some((100.0, 50.0, Some(2.0))),
+                0.0,
+                0.0
+            )),
+            Some((13.0, 7.0, 2.0))
+        );
+
+        // A pass with no texture falls back to the screen dimensions.
+        let pass = obj(r#"{"id":"p","storageTextures":{"out":"missing"}}"#);
+        assert_eq!(
+            WebGpuBackend::resolve_compute_target_id(&pass, &state(&[]), exists),
+            None
+        );
+        assert_eq!(
+            triples(dispatch_workgroups_from_target(None, 100.0, 50.0)),
+            Some((13.0, 7.0, 1.0))
+        );
+    }
+}

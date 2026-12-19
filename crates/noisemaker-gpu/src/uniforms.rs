@@ -183,8 +183,10 @@ fn pack_uniforms_with_slots(uniforms: &Object, layout: &[SlotEntry]) -> Result<V
                 } else {
                     slot_offset + component_offset(&first_component(&entry.components))
                 };
+                let vector = uniform_array_items(&value);
                 match &value {
-                    Value::Array(items) => {
+                    _ if vector.is_some() => {
+                        let items = vector.unwrap();
                         for (i, item) in items.iter().enumerate().take(len) {
                             view.set_f32(offset + (i * 4) as f64, to_f32(item))?;
                         }
@@ -225,6 +227,8 @@ pub fn pack_uniforms_with_byte_layout(
     let mut buffer = array_buffer(length)?;
     let mut view = DataView { bytes: &mut buffer };
 
+    let signed = JsRegex::new(r"^(?:int|i32|ivec[234]|vec[234](?:i|<i32>))$", "");
+    let unsigned = JsRegex::new(r"^(?:uint|u32|uvec[234]|vec[234](?:u|<u32>))$", "");
     for entry in &layout.entries {
         let value = resolve_uniform_alias(&entry.name, uniforms, true);
         if value.is_nullish() {
@@ -232,39 +236,45 @@ pub fn pack_uniforms_with_byte_layout(
         }
         let ty = entry.ty.as_str().unwrap_or("");
         let offset = entry.offset;
-        let store = |view: &mut DataView, at: f64, v: &Value| -> Result<(), String> {
-            match ty {
-                "int" => view.set_i32(at, noisemaker_dsl::js::to_int32(math_round(to_number(v)))),
-                "uint" => view.set_u32(at, noisemaker_dsl::js::to_uint32(math_round(to_number(v)))),
-                _ => view.set_f32(at, to_f32(v)),
-            }
+        let vector = uniform_array_items(&value);
+        if vector.is_none() && !matches!(value, Value::Number(_) | Value::Bool(_)) {
+            continue;
+        }
+        let capacity = (entry.size / 4.0).floor();
+        let components_value = if entry.components.is_nullish() {
+            Value::Number(capacity)
+        } else {
+            entry.components.clone()
         };
-        if matches!(entry.components, Value::Number(c) if c == 1.0) {
-            match &value {
-                Value::Bool(b) => {
-                    if ty == "int" || ty == "uint" {
-                        view.set_i32(offset, *b as i32)?;
-                    } else {
-                        view.set_f32(offset, if *b { 1.0 } else { 0.0 })?;
-                    }
-                }
-                Value::Number(_) => store(&mut view, offset, &value)?,
-                _ => {}
-            }
-        } else if let Value::Array(items) = &value {
-            let components = to_number(&entry.components);
-            let limit = if components.is_nan() {
-                f64::NAN
+        let components = to_number(&components_value);
+        let length = vector.as_ref().map_or(1.0, |v| v.len() as f64);
+        let count = if components.is_nan() || capacity.is_nan() || length.is_nan() {
+            f64::NAN
+        } else {
+            components.min(capacity).min(length)
+        };
+        let pad_columns = vector.is_some()
+            && length == 9.0
+            && capacity == 12.0
+            && matches!(ty, "mat3" | "mat3x3" | "mat3x3f" | "mat3x3<f32>");
+        let is_signed = signed.test(ty);
+        let is_unsigned = unsigned.test(ty);
+        let mut i = 0usize;
+        while (i as f64) < count {
+            let component_value = vector
+                .as_ref()
+                .map_or_else(|| value.clone(), |items| items[i].clone());
+            let component = to_number(&component_value);
+            let slot = if pad_columns { i + i / 3 } else { i };
+            let at = offset + (slot * 4) as f64;
+            if is_signed {
+                view.set_i32(at, noisemaker_dsl::js::to_int32(math_round(component)))?;
+            } else if is_unsigned {
+                view.set_u32(at, noisemaker_dsl::js::to_uint32(math_round(component)))?;
             } else {
-                (items.len() as f64).min(components)
-            };
-            let mut i = 0usize;
-            while (i as f64) < limit {
-                store(&mut view, offset + (i * 4) as f64, &items[i])?;
-                i += 1;
+                view.set_f32(at, component as f32)?;
             }
-        } else if let Value::Number(_) = &value {
-            store(&mut view, offset, &value)?;
+            i += 1;
         }
     }
     Ok(buffer)
@@ -402,6 +412,15 @@ pub fn is_typed_array(value: &Value) -> bool {
             .keys()
             .all(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit())),
         _ => false,
+    }
+}
+
+/// `_isUniformArray(value)` as element extraction: arrays and the port's
+/// typed-array values (numeric-keyed objects).
+fn uniform_array_items(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(items) => Some(items.clone()),
+        _ => typed_array_items(value),
     }
 }
 
@@ -581,6 +600,70 @@ mod tests {
     }
 
     #[test]
+    fn byte_layout_defaults_components_pads_mat3_and_types_vectors() {
+        let uniforms =
+            obj(r#"{"u":[1,2,3],"m":[1,2,3,4,5,6,7,8,9],"v":[2.6,true],"wave":[9,8,7]}"#);
+        let typed_wave = Value::Object(
+            (0..3)
+                .map(|i| (i.to_string(), Value::Number((i + 1) as f64)))
+                .collect(),
+        );
+        let mut uniforms = uniforms;
+        uniforms.insert("wave", typed_wave);
+        let layout = ByteLayout {
+            entries: vec![
+                crate::wgsl::ByteEntry {
+                    name: "u".into(),
+                    offset: 0.0,
+                    size: 8.0,
+                    ty: "float".into(),
+                    components: Value::Undefined,
+                },
+                crate::wgsl::ByteEntry {
+                    name: "m".into(),
+                    offset: 16.0,
+                    size: 48.0,
+                    ty: "mat3x3<f32>".into(),
+                    components: Value::Undefined,
+                },
+                crate::wgsl::ByteEntry {
+                    name: "v".into(),
+                    offset: 64.0,
+                    size: 8.0,
+                    ty: "vec2<i32>".into(),
+                    components: Value::Number(2.0),
+                },
+                crate::wgsl::ByteEntry {
+                    name: "wave".into(),
+                    offset: 80.0,
+                    size: 12.0,
+                    ty: "float".into(),
+                    components: Value::Number(3.0),
+                },
+            ],
+            struct_size: Some(96.0),
+        };
+        let bytes = pack_uniforms_with_byte_layout(&uniforms, &layout).unwrap();
+        assert_eq!(bytes.len(), 96);
+        assert_eq!((f32_at(&bytes, 0), f32_at(&bytes, 4)), (1.0, 2.0));
+        for col in 0..3 {
+            for row in 0..3 {
+                assert_eq!(
+                    f32_at(&bytes, (16 + col * 16 + row * 4) as usize),
+                    (col * 3 + row + 1) as f32
+                );
+            }
+            assert_eq!(f32_at(&bytes, (16 + col * 16 + 12) as usize), 0.0);
+        }
+        assert_eq!(i32::from_le_bytes(bytes[64..68].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(bytes[68..72].try_into().unwrap()), 1);
+        assert_eq!(
+            (f32_at(&bytes, 80), f32_at(&bytes, 84), f32_at(&bytes, 88)),
+            (1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
     fn slot_layout_packs_components() {
         let layout = normalize_spec_layout(
             &Value::from_json(
@@ -652,30 +735,25 @@ mod tests {
     fn byte_layout_nan_components_leave_neighboring_uniforms_unchanged() {
         let uniforms = obj(r#"{"u":[1,2,3],"next":99}"#);
         let expected_next = 99.0f32.to_le_bytes();
-        let expected = [
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            expected_next[0],
-            expected_next[1],
-            expected_next[2],
-            expected_next[3],
-            0,
-            0,
-            0,
-            0,
-        ];
+        let expected_for = |components: &Value| -> Vec<u8> {
+            let mut expected = vec![0u8; 16];
+            if components.is_undefined() {
+                expected[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+                expected[4..8].copy_from_slice(&2.0f32.to_le_bytes());
+            }
+            expected[8] = expected_next[0];
+            expected[9] = expected_next[1];
+            expected[10] = expected_next[2];
+            expected[11] = expected_next[3];
+            expected
+        };
 
         for components in [
             Value::Undefined,
             Value::from("bad"),
             Value::Number(f64::NAN),
         ] {
+            let expected = expected_for(&components);
             let next_then_u = ByteLayout {
                 entries: vec![
                     crate::wgsl::ByteEntry {
@@ -746,9 +824,17 @@ mod tests {
                 }],
                 struct_size: Some(16.0),
             };
+            let expected = if components.is_undefined() {
+                let mut bytes = vec![0u8; 8];
+                bytes.extend_from_slice(&1.0f32.to_le_bytes());
+                bytes.extend_from_slice(&2.0f32.to_le_bytes());
+                bytes
+            } else {
+                vec![0u8; 16]
+            };
             assert_eq!(
                 pack_uniforms_with_byte_layout(&uniforms, &layout).unwrap(),
-                vec![0u8; 16],
+                expected,
                 "oob offset=8 with components={components:?}"
             );
         }

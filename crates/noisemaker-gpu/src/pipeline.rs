@@ -32,7 +32,7 @@ use crate::hooks::{
 };
 use crate::jsre::JsRegex;
 use crate::jsv::{strict_equals, to_js_string, to_number};
-use crate::preflight::{PreflightReport, mrt_format_bytes, preflight_effect};
+use crate::preflight::{PreflightReport, mrt_format_bytes, preflight_definition};
 use crate::sink::{CUBE_FACE_BASES, CanvasSink, SinkDescriptor, SinkManager};
 
 /// Pipeline construction options.
@@ -2864,9 +2864,21 @@ impl Pipeline {
                 shaders.insert(pass::program(p), spec.clone());
             }
         }
-        preflight_effect(
+        let mut textures_2d: IndexMap<String, Object> = IndexMap::new();
+        let mut textures_3d: IndexMap<String, Object> = IndexMap::new();
+        if let Some(textures) = &self.graph.textures {
+            for (id, spec) in textures {
+                if spec.get_or_undefined("is3D").is_truthy() {
+                    textures_3d.insert(id.clone(), spec.clone());
+                } else {
+                    textures_2d.insert(id.clone(), spec.clone());
+                }
+            }
+        }
+        preflight_definition(
             &self.graph.passes,
-            self.graph.textures.as_ref(),
+            Some(&textures_2d),
+            Some(&textures_3d),
             &caps,
             if shaders.is_empty() {
                 None
@@ -2987,6 +2999,31 @@ mod tests {
         assert_eq!(param(&params, "density"), Value::Number(0.5));
         assert_eq!(param(&params, "seed"), Value::Number(1.0));
         assert_eq!(param(&params, "grain"), Value::Number(0.25));
+    }
+
+    #[test]
+    fn pipeline_typed_array_uniform_packs_as_a_vector() {
+        let global_uniforms = Value::from_json(r#"{"wave":{"0":1,"1":2,"2":3}}"#)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let pass = pass_with_uniforms(None);
+        let params = Pipeline::compiled_async_params(&global_uniforms, None, &pass);
+        let layout = crate::wgsl::parse_wgsl_struct_byte_layout(
+            "struct UParams {\n wave: vec3<f32>,\n}\n@group(0) @binding(0) var<uniform> u: UParams;\nfn f() { let x = u.wave; }",
+        )
+        .unwrap();
+        let bytes = crate::uniforms::pack_uniforms_with_layout(
+            &params,
+            &crate::wgsl::UniformLayout::Byte(layout),
+        )
+        .unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2.0);
+        assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3.0);
+        assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0.0);
     }
 
     #[test]

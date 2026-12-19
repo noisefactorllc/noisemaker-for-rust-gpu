@@ -240,7 +240,7 @@ fn matches_id_pattern(id: &str) -> bool {
 }
 
 /// `_lexesAsIdentifier(id)`: true when the lexer reads `id` as exactly one
-/// identifier token. A name that starts with a surface reference (o0-o7, s1,
+/// identifier token. A name that starts with a bare surface reference (o0-o7, s1,
 /// vol0, geo2, xyz3, ...) lexes as that reference, so the DSL cannot read it as
 /// a namespace id.
 fn lexes_as_identifier(id: &str) -> bool {

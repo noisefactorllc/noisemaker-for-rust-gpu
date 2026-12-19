@@ -402,6 +402,11 @@ fn is_letter(c: Option<u16>) -> bool {
     matches!(c, Some(c) if (unit(b'a')..=unit(b'z')).contains(&c) || (unit(b'A')..=unit(b'Z')).contains(&c))
 }
 
+/// `isIdentTail(c)`: a letter or underscore ends the surface-reference token.
+fn is_ident_tail(c: Option<u16>) -> bool {
+    c.is_some_and(|c| is_letter(Some(c)) || c == unit(b'_'))
+}
+
 /// `/[0-9a-fA-F]/.test(c)`.
 fn is_hex_digit(c: u16) -> bool {
     (unit(b'0')..=unit(b'9')).contains(&c)
@@ -520,16 +525,20 @@ impl<'a> Lexer<'a> {
         prefix_len: usize,
         start_line: usize,
         start_col: usize,
-    ) {
+    ) -> bool {
         let i = self.i;
         let mut j = i + prefix_len;
         while j < self.src.len() && is_digit(self.at(j)) {
             j += 1;
         }
+        if is_ident_tail(self.at(j)) {
+            return false;
+        }
         let lexeme = utf16_string(&self.src[i..j]);
         self.add(kind, lexeme, start_line, start_col, j);
         self.col += j - i;
         self.i = j;
+        true
     }
 
     /// One-character punctuation token.
@@ -613,29 +622,32 @@ impl<'a> Lexer<'a> {
                 while j < len && is_digit(self.at(j)) {
                     j += 1;
                 }
-                let lexeme = utf16_string(&src[i..j]);
-                let token_type = if ch == unit(b'o') {
-                    TokenType::OutputRef
-                } else {
-                    TokenType::SourceRef
-                };
-                let is_member_segment = self.tokens.last().map(|t| t.kind) == Some(TokenType::Dot);
-                // /^o[0-7]$/
-                let in_range = j - i == 2 && (unit(b'0')..=unit(b'7')).contains(&src[i + 1]);
-                if token_type == TokenType::OutputRef && !is_member_segment && !in_range {
-                    return Err(self.fail(
-                        "L004",
-                        format!(
-                            "Output surface reference '{lexeme}' is out of range; expected o0-o7 at line {start_line} col {start_col}"
-                        ),
-                        i,
-                        j,
-                    ));
+                if !is_ident_tail(self.at(j)) {
+                    let lexeme = utf16_string(&src[i..j]);
+                    let token_type = if ch == unit(b'o') {
+                        TokenType::OutputRef
+                    } else {
+                        TokenType::SourceRef
+                    };
+                    let is_member_segment =
+                        self.tokens.last().map(|t| t.kind) == Some(TokenType::Dot);
+                    // /^o[0-7]$/
+                    let in_range = j - i == 2 && (unit(b'0')..=unit(b'7')).contains(&src[i + 1]);
+                    if token_type == TokenType::OutputRef && !is_member_segment && !in_range {
+                        return Err(self.fail(
+                            "L004",
+                            format!(
+                                "Output surface reference '{lexeme}' is out of range; expected o0-o7 at line {start_line} col {start_col}"
+                            ),
+                            i,
+                            j,
+                        ));
+                    }
+                    self.add(token_type, lexeme, start_line, start_col, j);
+                    self.col += j - i;
+                    self.i = j;
+                    continue;
                 }
-                self.add(token_type, lexeme, start_line, start_col, j);
-                self.col += j - i;
-                self.i = j;
-                continue;
             }
 
             // volume reference (vol0-vol7)
@@ -643,8 +655,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 1, b'o')
                 && self.is(i + 2, b'l')
                 && is_digit(self.at(i + 3))
+                && self.scan_reference(TokenType::VolRef, 3, start_line, start_col)
             {
-                self.scan_reference(TokenType::VolRef, 3, start_line, start_col);
                 continue;
             }
 
@@ -653,8 +665,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 1, b'e')
                 && self.is(i + 2, b'o')
                 && is_digit(self.at(i + 3))
+                && self.scan_reference(TokenType::GeoRef, 3, start_line, start_col)
             {
-                self.scan_reference(TokenType::GeoRef, 3, start_line, start_col);
                 continue;
             }
 
@@ -663,8 +675,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 1, b'y')
                 && self.is(i + 2, b'z')
                 && is_digit(self.at(i + 3))
+                && self.scan_reference(TokenType::XyzRef, 3, start_line, start_col)
             {
-                self.scan_reference(TokenType::XyzRef, 3, start_line, start_col);
                 continue;
             }
 
@@ -673,8 +685,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 1, b'e')
                 && self.is(i + 2, b'l')
                 && is_digit(self.at(i + 3))
+                && self.scan_reference(TokenType::VelRef, 3, start_line, start_col)
             {
-                self.scan_reference(TokenType::VelRef, 3, start_line, start_col);
                 continue;
             }
 
@@ -684,8 +696,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b'b')
                 && self.is(i + 3, b'a')
                 && is_digit(self.at(i + 4))
+                && self.scan_reference(TokenType::RgbaRef, 4, start_line, start_col)
             {
-                self.scan_reference(TokenType::RgbaRef, 4, start_line, start_col);
                 continue;
             }
 
@@ -695,8 +707,8 @@ impl<'a> Lexer<'a> {
                 && self.is(i + 2, b's')
                 && self.is(i + 3, b'h')
                 && is_digit(self.at(i + 4))
+                && self.scan_reference(TokenType::MeshRef, 4, start_line, start_col)
             {
-                self.scan_reference(TokenType::MeshRef, 4, start_line, start_col);
                 continue;
             }
 
@@ -1179,6 +1191,36 @@ mod tests {
                 "Output surface reference 'o8' is out of range; expected o0-o7 at line 1 col 6"
             )
         );
+    }
+
+    #[test]
+    fn surface_reference_prefixes_inside_identifiers_lex_as_single_ident() {
+        for name in [
+            "o0_mix",
+            "s1_scale",
+            "s2d",
+            "vol1_thresh",
+            "geo0_scale",
+            "xyz0_pos",
+            "vel0_damp",
+            "rgba0_tint",
+            "mesh0_rot",
+            "o8_val",
+        ] {
+            let tokens = lex(&format!("let {name} = 1")).unwrap();
+            let kinds: Vec<_> = tokens.iter().map(|t| (t.kind, t.lexeme.as_str())).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (TokenType::Let, "let"),
+                    (TokenType::Ident, name),
+                    (TokenType::Equal, "="),
+                    (TokenType::Number, "1"),
+                    (TokenType::Eof, ""),
+                ],
+                "{name}"
+            );
+        }
     }
 
     #[test]

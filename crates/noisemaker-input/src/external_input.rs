@@ -79,8 +79,8 @@ mod tests {
         fn open_device(&mut self, _: &str, _: CaptureSink) -> Result<((), CaptureInfo), String> {
             Err("no audio".into())
         }
-        fn enumerate(&mut self) -> Vec<AudioInputDevice> {
-            Vec::new()
+        fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>> {
+            Some(Vec::new())
         }
     }
 

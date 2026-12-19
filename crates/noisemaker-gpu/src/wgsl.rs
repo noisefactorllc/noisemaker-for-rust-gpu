@@ -198,18 +198,158 @@ pub struct EntryPoints {
     pub compute: Option<String>,
 }
 
+/// One entry point found by `_scanWgslEntryPoints` over comment-stripped WGSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslEntryPoint {
+    pub stage: String,
+    pub name: String,
+    pub index: usize,
+    pub after_name: usize,
+}
+
+fn skip_js_whitespace(source: &str, mut pos: usize) -> usize {
+    while pos < source.len() {
+        let c = source[pos..].chars().next().unwrap();
+        if is_js_whitespace(c) {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `_skipBalancedParens(source, openIndex)`: returns the index after the
+/// matching `)`, or `None` when unbalanced.
+fn skip_balanced_parens(source: &str, open_index: usize) -> Option<usize> {
+    if source.as_bytes().get(open_index) != Some(&b'(') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut depth = 1i64;
+    let mut i = open_index + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            depth += 1;
+        } else if bytes[i] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `_scanWgslEntryPoints(strippedSource)`: stage attributes followed by any
+/// `@attribute(...)` list and `fn name`.
+pub fn scan_wgsl_entry_points(source: &str) -> Vec<WgslEntryPoint> {
+    let bytes = source.as_bytes();
+    let mut entries = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel) = source[cursor..].find('@') else {
+            break;
+        };
+        let at = cursor + rel;
+        let after_at = at + 1;
+        let stage = ["vertex", "fragment", "compute"].into_iter().find(|stage| {
+            source[after_at..].starts_with(stage)
+                && !source
+                    .as_bytes()
+                    .get(after_at + stage.len())
+                    .is_some_and(|b| is_word_byte(*b))
+        });
+        let Some(stage) = stage else {
+            cursor = after_at;
+            continue;
+        };
+        let match_end = after_at + stage.len();
+        let mut pos = match_end;
+        let mut valid = true;
+        loop {
+            pos = skip_js_whitespace(source, pos);
+            if pos >= bytes.len() || bytes[pos] != b'@' {
+                break;
+            }
+            pos += 1;
+            let attr_start = pos;
+            while pos < bytes.len() && is_word_byte(bytes[pos]) {
+                pos += 1;
+            }
+            if pos == attr_start {
+                valid = false;
+                break;
+            }
+            pos = skip_js_whitespace(source, pos);
+            if bytes.get(pos) == Some(&b'(') {
+                match skip_balanced_parens(source, pos) {
+                    Some(end) => pos = end,
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            cursor = match_end;
+            continue;
+        }
+        // /^fn\s+(\w+)\b/
+        let Some(rest) = source.get(pos..) else {
+            cursor = match_end;
+            continue;
+        };
+        if !rest.starts_with("fn") {
+            cursor = match_end;
+            continue;
+        }
+        let mut name_pos = pos + 2;
+        let ws_start = name_pos;
+        name_pos = skip_js_whitespace(source, name_pos);
+        if name_pos == ws_start {
+            cursor = match_end;
+            continue;
+        }
+        let name_start = name_pos;
+        while name_pos < bytes.len() && is_word_byte(bytes[name_pos]) {
+            name_pos += 1;
+        }
+        if name_pos == name_start {
+            cursor = match_end;
+            continue;
+        }
+        let name = &source[name_start..name_pos];
+        entries.push(WgslEntryPoint {
+            stage: stage.to_owned(),
+            name: name.to_owned(),
+            index: at,
+            after_name: name_pos,
+        });
+        cursor = name_pos;
+    }
+    entries
+}
+
 /// `detectEntryPoints`.
 pub fn detect_entry_points(source: &str) -> EntryPoints {
-    let first = |pattern: &str| {
-        JsRegex::new(pattern, "")
-            .exec(source)
-            .and_then(|c| group(&c, 1).map(str::to_owned))
-    };
-    EntryPoints {
-        vertex: first(r"@vertex\s*\n?\s*fn\s+(\w+)"),
-        fragment: first(r"@fragment\s*\n?\s*fn\s+(\w+)"),
-        compute: first(r"@compute[^f]*fn\s+(\w+)"),
+    let stripped = strip_wgsl_comments(source);
+    let mut result = EntryPoints::default();
+    for entry in scan_wgsl_entry_points(&stripped) {
+        match entry.stage.as_str() {
+            "vertex" if result.vertex.is_none() => result.vertex = Some(entry.name),
+            "fragment" if result.fragment.is_none() => result.fragment = Some(entry.name),
+            "compute" if result.compute.is_none() => result.compute = Some(entry.name),
+            _ => {}
+        }
     }
+    result
 }
 
 /// One parsed function body: the text between its braces and the names of its
@@ -298,27 +438,33 @@ pub fn parse_entry_point_bindings(
         .map(|b| (b.name.as_str(), b.binding))
         .collect();
 
-    let entry_re = JsRegex::new(
-        r"@(?:compute|vertex|fragment)[^f]*fn\s+(\w+)\s*\([^)]*\)[^{]*\{",
-        "g",
-    );
-    for caps in entry_re.exec_all(&source) {
-        let entry_point = group(&caps, 1).unwrap().to_owned();
-        let start = caps.get(0).unwrap().end();
+    for entry in scan_wgsl_entry_points(&source) {
+        let entry_point = entry.name;
+        let mut pos = entry.after_name;
+        pos = skip_js_whitespace(&source, pos);
+        if source.as_bytes().get(pos) != Some(&b'(') {
+            continue;
+        }
+        let Some(params_end) = skip_balanced_parens(&source, pos) else {
+            continue;
+        };
+        let Some(opening_brace) = source[params_end..].find('{') else {
+            continue;
+        };
+        let start = params_end + opening_brace + 1;
         // Simple brace counting from just after the opening brace; the body ends
         // before the matching closing brace.
         let mut brace_count = 1i64;
         let mut end = start;
-        for (i, c) in source[start..].char_indices() {
-            if brace_count <= 0 {
-                break;
-            }
-            if c == '{' {
+        let mut i = start;
+        while i < bytes.len() && brace_count > 0 {
+            if bytes[i] == b'{' {
                 brace_count += 1;
-            } else if c == '}' {
+            } else if bytes[i] == b'}' {
                 brace_count -= 1;
             }
-            end = start + i;
+            end = i;
+            i += 1;
         }
         let entry_parameters = function_bodies
             .get(&entry_point)
@@ -815,22 +961,36 @@ const PARAM_STRUCT_RE: &str = r"struct\s+(\w*(?:Params|Uniforms|Config|Settings)
 /// when it has no arrays and no `// (a, b, ...)` annotations, is bound as a
 /// `var<uniform>`, and is used as `var.field`.
 pub fn parse_wgsl_struct_byte_layout(source: &str) -> Option<ByteLayout> {
+    // Strip WGSL line and nested block comments while keeping 1-to-1 offsets
+    // so commented-out structs, fields, or array<...> mentions cannot skew
+    // layout offsets, while rawBody still preserves component annotations.
+    let clean_source = strip_wgsl_comments(source);
     let struct_re = JsRegex::new(PARAM_STRUCT_RE, "gi");
-    let caps = struct_re.exec(source)?;
+    let caps = struct_re.exec(&clean_source)?;
     let struct_name = group(&caps, 1).unwrap();
     let struct_body = group(&caps, 2).unwrap();
+    let raw_body: String = {
+        let raw_chars: Vec<char> = source.chars().collect();
+        let body_start = clean_source[..caps.get(2).unwrap().start()].chars().count();
+        let body_len = struct_body.chars().count();
+        raw_chars[body_start..(body_start + body_len).min(raw_chars.len())]
+            .iter()
+            .collect()
+    };
+    let clean_source = clean_source.as_str();
+    let struct_body = struct_body;
 
     if JsRegex::new(r"\barray\s*<", "").test(struct_body) {
         return None;
     }
-    if JsRegex::new(r"\/\/\s*\(\s*\w+(?:\s*,\s*\w+)+\s*\)", "").test(struct_body) {
+    if JsRegex::new(r"\/\/\s*\(\s*\w+(?:\s*,\s*\w+)+\s*\)", "").test(&raw_body) {
         return None;
     }
     let binding_re = JsRegex::new(
         &format!(r"var<uniform>\s+(\w+)\s*:\s*{struct_name}\s*;"),
         "",
     );
-    let binding = binding_re.exec(source)?;
+    let binding = binding_re.exec(clean_source)?;
     let uniform_var_name = group(&binding, 1).unwrap();
 
     let field_re = JsRegex::new(
@@ -862,7 +1022,7 @@ pub fn parse_wgsl_struct_byte_layout(source: &str) -> Option<ByteLayout> {
     let struct_size = offset.div_ceil(max_align) * max_align;
 
     let usage_re = JsRegex::new(&format!(r"{uniform_var_name}\.(\w+)"), "");
-    if !usage_re.test(source) {
+    if !usage_re.test(clean_source) {
         return None;
     }
     if entries.is_empty() {
@@ -1320,6 +1480,40 @@ mod tests {
                @compute @workgroup_size(1) fn main() { writeVolume(); }";
         let selected = parse_entry(&src);
         assert_eq!(selected.get("main").unwrap(), &vec![0]);
+    }
+
+    #[test]
+    fn byte_layout_parser_strips_line_and_nested_block_comments() {
+        let cases = [
+            "struct Uniforms {\n    // legacy: f32 (removed)\n    scale: f32,\n}\n@group(0) @binding(0) var<uniform> u: Uniforms;\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(u.scale); }\n",
+            "struct Uniforms {\n    /* oldOffset: vec2f /* nested: vec4f } */ trailing: i32 */\n    scale: f32,\n}\n@group(0) @binding(0) var<uniform> u: Uniforms;\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(u.scale); }\n",
+            "struct Uniforms {\n    // previously array<vec4f, 4>\n    /* also array<f32, 8> */\n    scale: f32,\n}\n@group(0) @binding(0) var<uniform> u: Uniforms;\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(u.scale); }\n",
+            "// struct OldUniforms { stale: vec4f }\nstruct Uniforms {\n    scale: f32,\n}\n@group(0) @binding(0) var<uniform> u: Uniforms;\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(u.scale); }\n",
+        ];
+        for source in cases {
+            let layout = parse_wgsl_struct_byte_layout(source).expect("layout");
+            assert_eq!(layout.entries.len(), 1);
+            assert_eq!(layout.entries[0].name, "scale");
+            assert_eq!(layout.entries[0].offset, 0.0);
+            assert_eq!(layout.entries[0].size, 4.0);
+            assert_eq!(layout.struct_size, Some(4.0));
+        }
+        let annotated = "struct Uniforms {\n    data: vec4f, // (width, height, time, seed)\n}\n@group(0) @binding(0) var<uniform> u: Uniforms;\n@fragment fn fs_main() -> @location(0) vec4f { return u.data; }\n";
+        assert!(parse_wgsl_struct_byte_layout(annotated).is_none());
+    }
+
+    #[test]
+    fn entry_point_scanners_strip_comments_and_parse_nested_attributes() {
+        let source = "\n// @vertex fn old_vs() -> @builtin(position) vec4f { return vec4f(0.0); }\n/* @fragment fn old_fs() -> @location(0) vec4f { return vec4f(0.0); }\n   /* @compute @workgroup_size(8) fn old_cs() {} */\n*/\n@vertex\nfn real_vs() -> @builtin(position) vec4f { return vec4f(0.0); }\n@fragment\nfn real_fs() -> @location(0) vec4f { return vec4f(1.0); }\n@compute @workgroup_size(buf_x, 8)\nfn sim_main() {}\n@compute @workgroup_size((buf_x), (4 + 4))\nfn nested_main() {}\n";
+        let detected = detect_entry_points(source);
+        assert_eq!(detected.vertex.as_deref(), Some("real_vs"));
+        assert_eq!(detected.fragment.as_deref(), Some("real_fs"));
+        assert_eq!(detected.compute.as_deref(), Some("sim_main"));
+        let names: Vec<String> = scan_wgsl_entry_points(&strip_wgsl_comments(source))
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, vec!["real_vs", "real_fs", "sim_main", "nested_main"]);
     }
 
     #[test]

@@ -477,23 +477,15 @@ fn vec3(v: [f64; 3]) -> Value {
 
 /// `expandPalette(index)` for a number `index`.
 ///
-/// Returns `Ok(None)` when `index` is out of range (`index <= 0 ||
-/// index > PALETTES.length`, which is also false for NaN), otherwise the uniform
-/// values `{ paletteOffset, paletteAmp, paletteFreq, palettePhase, paletteMode }`
-/// (fresh arrays, in the reference's member order). Like the reference, an index
-/// in range that is not an integer (or NaN) reads `PALETTES[index - 1]` as
-/// `undefined` and throws the TypeError the reference throws.
+/// Returns `Ok(None)` when `index` is not an integer or is out of range
+/// (`index <= 0 || index > PALETTES.length`), otherwise the uniform values
+/// `{ paletteOffset, paletteAmp, paletteFreq, palettePhase, paletteMode }`
+/// (fresh arrays, in the reference's member order).
 pub fn expand_palette(index: f64) -> Result<Option<Object>, JsError> {
-    if index <= 0.0 || index > PALETTES.len() as f64 {
+    if index.fract() != 0.0 || !index.is_finite() || index <= 0.0 || index > PALETTES.len() as f64 {
         return Ok(None);
     }
-    // PALETTES[index - 1]: only an integral key names an element.
     let position = index - 1.0;
-    if position.fract() != 0.0 || !(0.0..PALETTES.len() as f64).contains(&position) {
-        return Err(JsError::type_error(
-            "Cannot read properties of undefined (reading 'offset')",
-        ));
-    }
     let entry = &PALETTES[position as usize];
     let mut out = Object::new();
     out.insert("paletteOffset", vec3(entry.offset));
@@ -527,10 +519,10 @@ mod tests {
             Value::Object(first).to_json().unwrap(),
             r#"{"paletteOffset":[0.93,0.97,0.52],"paletteAmp":[0.76,0.88,0.37],"paletteFreq":[1,1,1],"palettePhase":[0.21,0.41,0.56],"paletteMode":3}"#
         );
-        let err = JsError::type_error("Cannot read properties of undefined (reading 'offset')");
-        assert_eq!(expand_palette(1.5), Err(err.clone()));
-        assert_eq!(expand_palette(f64::NAN), Err(err.clone()));
-        assert_eq!(expand_palette_value(&Value::Undefined), Err(err));
+        // Non-integer and non-finite indices return null instead of throwing.
+        assert_eq!(expand_palette(1.5), Ok(None));
+        assert_eq!(expand_palette(f64::NAN), Ok(None));
+        assert_eq!(expand_palette_value(&Value::Undefined), Ok(None));
         assert_eq!(expand_palette_value(&Value::Null), Ok(None));
         assert_eq!(expand_palette_value(&Value::from("2")), expand_palette(2.0));
         assert_eq!(

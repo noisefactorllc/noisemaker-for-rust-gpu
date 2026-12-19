@@ -15,7 +15,7 @@ use super::{
 };
 use crate::diagnostics::codes;
 use crate::error::{RenderError, ShaderDiagnostic};
-use crate::jsre::{JsRegex, group};
+use crate::jsre::JsRegex;
 use crate::reflect::{CompilationMessage, ShaderReflection, Stage};
 use crate::wgsl::{
     ShaderBinding, UniformLayout, count_fragment_outputs, detect_entry_points, has_shader_bindings,
@@ -283,9 +283,11 @@ impl WebGpuBackend {
     ) -> Result<Program, RenderError> {
         let (module, reflection) = self.device_module(id, source)?;
         let bindings = parse_shader_bindings(source);
-        let entry_points: Vec<String> = JsRegex::new(r"@compute[^f]*fn\s+(\w+)", "g")
-            .exec_all(source)
-            .map(|c| group(&c, 1).unwrap().to_owned())
+        let stripped_source = crate::wgsl::strip_wgsl_comments(source);
+        let entry_points: Vec<String> = crate::wgsl::scan_wgsl_entry_points(&stripped_source)
+            .into_iter()
+            .filter(|entry| entry.stage == "compute")
+            .map(|entry| entry.name)
             .collect();
         let entry_point_bindings = parse_entry_point_bindings(source, &bindings);
         let default_entry_point = enhanced

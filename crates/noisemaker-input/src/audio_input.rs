@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 
 use crate::analyser::AudioAnalyzer;
-use crate::audio::{AudioState, DeviceSelector};
+use crate::audio::{AudioDeviceInfo, AudioState, DeviceSelector};
 use crate::automation::{AudioInputRequirements, AudioRequirement};
 use noisemaker_dsl::js::math_clamp;
 
@@ -146,8 +146,8 @@ pub trait AudioBackend {
         id: &str,
         sink: CaptureSink,
     ) -> Result<(Self::Stream, CaptureInfo), String>;
-    /// `enumerateDevices()` audio inputs.
-    fn enumerate(&mut self) -> Vec<AudioInputDevice>;
+    /// `enumerateDevices()` audio inputs; `None` when enumeration is unavailable.
+    fn enumerate(&mut self) -> Option<Vec<AudioInputDevice>>;
     /// `createAnalyser()` with `fftSize` 256 and the given smoothing.
     fn create_analyser(&mut self, smoothing: f64) -> Box<dyn CaptureAnalyser> {
         Box::new(AudioAnalyzer::for_input_manager(smoothing))
@@ -260,11 +260,16 @@ impl<B: AudioBackend> AudioInputManager<B> {
     }
 
     /// `smoothing = value`: clamped to 0..1, applied to the aggregate
-    /// analyser (per-channel analysers keep the value they were created with).
+    /// analyser and every captured channel's analyser.
     pub fn set_smoothing(&mut self, value: f64) {
         self.smoothing = math_clamp(value, 0.0, 1.0);
         if let Some(main) = self.main.as_mut() {
             main.set_smoothing_time_constant(self.smoothing);
+        }
+        for capture in self.captures.values_mut() {
+            for channel in &mut capture.channels {
+                channel.analyser.set_smoothing_time_constant(self.smoothing);
+            }
         }
     }
 
@@ -403,6 +408,7 @@ impl<B: AudioBackend> AudioInputManager<B> {
         for id in captured {
             audio.disconnect_device(&id);
         }
+        audio.set_device_inventory(None);
         self.device_id = None;
         self.device_name.clear();
         self.channel_count = 1;
@@ -477,12 +483,45 @@ impl<B: AudioBackend> AudioInputManager<B> {
     pub fn sync_captures(&mut self, audio: &mut AudioState) -> Vec<String> {
         let requirements = self.requirements.as_mut().and_then(|provider| provider());
         let selected: Vec<AudioRequirement> = requirements.map(|r| r.selected).unwrap_or_default();
-        let inventory: Vec<AudioInputDevice> = self
-            .backend
-            .enumerate()
-            .into_iter()
-            .filter(|d| !d.id.is_empty() && d.id != "default" && d.id != "communications")
-            .collect();
+        let enumerated: Option<Vec<AudioInputDevice>> = self.backend.enumerate().map(|devices| {
+            devices
+                .into_iter()
+                .filter(|d| !d.id.is_empty() && d.id != "default" && d.id != "communications")
+                .collect()
+        });
+        let mut inventory: Vec<AudioInputDevice> = enumerated.clone().unwrap_or_default();
+        // Retain the active browser-selected capture when its deviceId was
+        // filtered out of enumeration (e.g. Chrome's 'default' pseudo-device)
+        // and no enumerated device shares its label.
+        if enumerated.is_some()
+            && let Some(active_id) = self.device_id.as_ref()
+            && !self.device_name.is_empty()
+            && self.captures.contains_key(&Some(active_id.clone()))
+            && !inventory
+                .iter()
+                .any(|d| &d.id == active_id || d.name == self.device_name)
+        {
+            inventory.push(AudioInputDevice {
+                id: active_id.clone(),
+                name: self.device_name.clone(),
+            });
+        }
+        let state_inventory: Option<Vec<AudioDeviceInfo>> = if enumerated.is_none() {
+            None
+        } else {
+            Some(
+                inventory
+                    .iter()
+                    .map(|d| AudioDeviceInfo {
+                        id: d.id.clone(),
+                        name: d.name.clone(),
+                        connected: true,
+                        channel_count: 1,
+                    })
+                    .collect(),
+            )
+        };
+        audio.set_device_inventory(state_inventory.as_deref());
         let mut unmet = Vec::new();
         let mut wanted: IndexMap<String, String> = IndexMap::new();
         for requirement in &selected {
@@ -492,9 +531,7 @@ impl<B: AudioBackend> AudioInputManager<B> {
             let device_id;
             let device_name;
             if let Some(id) = &requirement.id {
-                if self.device_id.as_ref() == Some(id)
-                    || self.captures.contains_key(&Some(id.clone()))
-                {
+                if self.device_id.as_ref() == Some(id) {
                     continue;
                 }
                 device_id = id.clone();
@@ -502,26 +539,37 @@ impl<B: AudioBackend> AudioInputManager<B> {
                     .iter()
                     .find(|d| &d.id == id)
                     .map(|d| d.name.clone())
+                    .or_else(|| {
+                        self.captures
+                            .get(&Some(device_id.clone()))
+                            .map(|c| c.device_name.clone())
+                    })
                     .unwrap_or_default();
-            } else if self.device_id.is_some()
-                && !self.device_name.is_empty()
-                && requirement.name.as_deref() == Some(self.device_name.as_str())
-                && self.captures.contains_key(&self.device_id)
-            {
-                // The named device is the browser-selected capture itself.
-                continue;
             } else {
                 let name = requirement.name.clone().unwrap_or_default();
                 let matches: Vec<&AudioInputDevice> =
                     inventory.iter().filter(|d| d.name == name).collect();
+                if matches.len() > 1 {
+                    unmet.push(format!(
+                        "{name} channel {} (name matches multiple devices)",
+                        requirement.channel
+                    ));
+                    continue;
+                }
                 if matches.len() == 1 {
                     device_id = matches[0].id.clone();
                     device_name = name;
-                    if self.device_id.as_ref() == Some(&device_id)
-                        || self.captures.contains_key(&Some(device_id.clone()))
-                    {
+                    if self.device_id.as_ref() == Some(&device_id) {
                         continue;
                     }
+                } else if enumerated.is_none()
+                    && self.device_id.is_some()
+                    && !self.device_name.is_empty()
+                    && requirement.name.as_deref() == Some(self.device_name.as_str())
+                    && self.captures.contains_key(&self.device_id)
+                {
+                    // Enumeration is unavailable; fall back to the browser-selected capture.
+                    continue;
                 } else {
                     let captured = self
                         .captures
@@ -529,11 +577,7 @@ impl<B: AudioBackend> AudioInputManager<B> {
                         .filter(|c| c.device_name == name)
                         .count();
                     let channel = requirement.channel;
-                    if matches.len() > 1 {
-                        unmet.push(format!(
-                            "{name} channel {channel} (name matches multiple devices)"
-                        ));
-                    } else if captured == 1 {
+                    if captured == 1 {
                         unmet.push(format!("{name} channel {channel} (no deviceId available)"));
                     } else {
                         unmet.push(format!(
@@ -564,6 +608,9 @@ impl<B: AudioBackend> AudioInputManager<B> {
         }
 
         for (device_id, device_name) in wanted {
+            if self.captures.contains_key(&Some(device_id.clone())) {
+                continue;
+            }
             let sink = CaptureSink::default();
             match self.backend.open_device(&device_id, sink.clone()) {
                 Ok((stream, info)) => {
@@ -609,8 +656,14 @@ impl<B: AudioBackend> AudioInputManager<B> {
                     inventory.iter().filter(|d| d.name == name).collect();
                 if matches.len() == 1 {
                     self.captures.get(&Some(matches[0].id.clone()))
+                } else if matches.is_empty()
+                    && enumerated.is_none()
+                    && self.device_id.is_some()
+                    && self.device_name == name
+                {
+                    self.captures.get(&self.device_id)
                 } else {
-                    self.captures.values().find(|c| c.device_name == name)
+                    None
                 }
             };
             if let Some(capture) = capture {

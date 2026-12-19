@@ -903,6 +903,295 @@ fn mrt_partial_viewport_preserves_attachment_contents() {
     }
 }
 
+/// A vertex shader that draws a full-target triangle in one mesh-space winding
+/// and a `@location(0)` red tint that identifies a drawn fragment.
+///
+/// The shader negates clip-space Y exactly as the authority's mesh vertex
+/// shaders do (`out.position = vec4(position.x, -position.y, ...)`), so a
+/// mesh-space counter-clockwise triangle is the front face WebGL2 culls with
+/// `frontFace(CCW)` and WebGPU spells `'cw'`.
+fn cull_test_vertex(winding: &str) -> String {
+    let coords = if winding == "cw" {
+        "vec2(-1.0,-1.0), vec2(-1.0,3.0), vec2(3.0,-1.0)"
+    } else {
+        "vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0)"
+    };
+    format!(
+        r#"struct VSOut {{ @builtin(position) pos: vec4<f32>, @location(0) tint: vec3<f32>, }}
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> VSOut {{
+            var p = array<vec2<f32>,3>({coords});
+            var out: VSOut;
+            out.pos = vec4<f32>(p[i].x, -p[i].y, 0.5, 1.0);
+            out.tint = vec3<f32>(1.0, 0.0, 0.0);
+            return out;
+        }}"#
+    )
+}
+
+const CULL_FRAGMENT_WGSL: &str = r#"struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) tint: vec3<f32>, }
+    @group(0) @binding(0) var<uniform> level: f32;
+    @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> { return vec4<f32>(in.tint * level, 1.0); }"#;
+
+/// Whether a drawn target holds the cull test's red tint at its centre. A
+/// culled target keeps the cleared (transparent) colour.
+fn filled(renderer: &mut Renderer, id: &str, size: u32) -> bool {
+    let px = renderer.pipeline_mut().backend.read_pixels(id).unwrap();
+    let center = texel(
+        &px.data,
+        size as usize,
+        (size / 2) as usize,
+        (size / 2) as usize,
+    );
+    if center == [0, 0, 0, 0] {
+        false
+    } else {
+        assert_eq!(center, [255, 0, 0, 255], "{id} centre");
+        true
+    }
+}
+
+#[test]
+fn single_output_triangle_clear_false_preserves_depth() {
+    // Two single-output `drawMode: "triangles"` passes to one target: the far
+    // pass must keep the near pass's depth and lose the depth test, so the
+    // near colour survives. With `clear: false` the colour attachment loads
+    // the near pass's output too.
+    let vertex = r#"struct Params { depth: f32, color: f32, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+            let p = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0));
+            // Mesh-space counter-clockwise order is the front face once the
+            // authority's clip-space Y flip is applied.
+            return vec4<f32>(p[i].x, -p[i].y, params.depth, 1.0);
+        }"#;
+    let fragment = r#"struct Params { depth: f32, color: f32, }
+        @group(0) @binding(0) var<uniform> params: Params;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return vec4<f32>(params.color, 0.0, 0.0, 1.0);
+        }"#;
+    let g = graph(
+        r#"[{"id":"near","program":"prog","drawMode":"triangles","count":3,"clear":true,"inputs":{},"outputs":{"color":"target"},"uniforms":{"depth":0.2,"color":0.25}},
+            {"id":"far","program":"prog","drawMode":"triangles","count":3,"clear":false,"inputs":{},"outputs":{"color":"target"},"uniforms":{"depth":0.8,"color":0.75}}]"#,
+        &format!(
+            r#"{{"prog":{{"wgsl":{},"vertexWGSL":{},"vertexEntryPoint":"vs","fragmentEntryPoint":"fs"}}}}"#,
+            wgsl(fragment),
+            wgsl(vertex)
+        ),
+        r#"{"target":{"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}}"#,
+    );
+    let mut renderer = render_once(g, 4);
+    let px = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("target")
+        .unwrap();
+    assert_eq!(
+        texel(&px.data, 4, 2, 2),
+        [64, 0, 0, 255],
+        "the far pass overwrote the near pass"
+    );
+}
+
+#[test]
+fn single_output_triangle_passes_honor_cull_mode() {
+    // One pass per cull mode, each drawing the same triangle in both windings
+    // to its own target. `none` draws both, the path default matches an
+    // explicit `back` (clockwise front faces), and `front` draws the other
+    // winding.
+    let modes = ["default", "none", "front", "back"];
+    let textures = serde_json::json!({
+        "default_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "default_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "none_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "none_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "front_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "front_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "back_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "back_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}
+    });
+    let mut passes = Vec::new();
+    for mode in modes {
+        for winding in ["cw", "ccw"] {
+            let mut pass = serde_json::json!({
+                "id": format!("{mode}_{winding}"),
+                "program": format!("{mode}_{winding}"),
+                "drawMode": "triangles",
+                "count": 3,
+                "clear": true,
+                "inputs": {},
+                "outputs": {"color": format!("{mode}_{winding}")},
+                "uniforms": {"level": 1.0}
+            });
+            if mode != "default" {
+                pass["cullMode"] = serde_json::json!(mode);
+            }
+            passes.push(pass);
+        }
+    }
+    let mut programs = serde_json::Map::new();
+    for mode in modes {
+        for winding in ["cw", "ccw"] {
+            programs.insert(
+                format!("{mode}_{winding}"),
+                serde_json::json!({
+                    "wgsl": CULL_FRAGMENT_WGSL,
+                    "vertexWGSL": cull_test_vertex(winding),
+                    "vertexEntryPoint": "vs",
+                    "fragmentEntryPoint": "fs"
+                }),
+            );
+        }
+    }
+    let g = graph(
+        &serde_json::to_string(&passes).unwrap(),
+        &serde_json::to_string(&programs).unwrap(),
+        &textures.to_string(),
+    );
+    let mut renderer = render_once(g, 4);
+    // The windings are mesh-space orders under the authority's clip-space Y
+    // flip, so the mesh-space counter-clockwise triangle is the reference's
+    // front face (`'cw'` in WebGPU). The 3D path default (`back`) keeps it.
+    assert!(
+        filled(&mut renderer, "none_cw", 4),
+        "cullMode 'none' culled the back face"
+    );
+    assert!(
+        filled(&mut renderer, "none_ccw", 4),
+        "cullMode 'none' culled the front face"
+    );
+    assert!(
+        !filled(&mut renderer, "default_cw", 4),
+        "the 3D path default kept the back face"
+    );
+    assert!(
+        filled(&mut renderer, "default_ccw", 4),
+        "the 3D path default culled the front face"
+    );
+    assert!(
+        !filled(&mut renderer, "back_cw", 4),
+        "cullMode 'back' kept the back face"
+    );
+    assert!(
+        filled(&mut renderer, "back_ccw", 4),
+        "cullMode 'back' culled the front face"
+    );
+    assert!(
+        filled(&mut renderer, "front_cw", 4),
+        "cullMode 'front' culled the back face"
+    );
+    assert!(
+        !filled(&mut renderer, "front_ccw", 4),
+        "cullMode 'front' kept the front face"
+    );
+}
+
+#[test]
+fn mrt_triangle_passes_honor_cull_mode() {
+    // The MRT path defaults to no culling and applies `cullMode` when the pass
+    // authors one, with clockwise front faces.
+    let textures = serde_json::json!({
+        "default_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "default_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "back_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "back_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "front_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "front_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}
+    });
+    let vertex = |winding: &str| {
+        let coords = if winding == "cw" {
+            "vec2(-1.0,-1.0), vec2(-1.0,3.0), vec2(3.0,-1.0)"
+        } else {
+            "vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0)"
+        };
+        format!(
+            r#"@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                var p = array<vec2<f32>,3>({coords});
+                return vec4<f32>(p[i].x, -p[i].y, 0.5, 1.0);
+            }}"#
+        )
+    };
+    let fragment = r#"struct Outputs { @location(0) first: vec4<f32>, @location(1) second: vec4<f32>, }
+        @group(0) @binding(0) var<uniform> level: f32;
+        @fragment fn fs() -> Outputs { return Outputs(vec4<f32>(level,0.0,0.0,1.0),vec4<f32>(0.0,level,0.0,1.0)); }"#;
+    let mut passes = Vec::new();
+    for mode in ["default", "back", "front"] {
+        for winding in ["cw", "ccw"] {
+            let mut pass = serde_json::json!({
+                "id": format!("{mode}_{winding}"),
+                "program": format!("{mode}_{winding}"),
+                "drawMode": "triangles",
+                "drawBuffers": 2,
+                "count": 3,
+                "clear": true,
+                "inputs": {},
+                "outputs": {"a": format!("{mode}_{winding}"), "b": "global_o0"},
+                "uniforms": {"level": 1.0}
+            });
+            if mode != "default" {
+                pass["cullMode"] = serde_json::json!(mode);
+            }
+            passes.push(pass);
+        }
+    }
+    let mut programs = serde_json::Map::new();
+    for mode in ["default", "back", "front"] {
+        for winding in ["cw", "ccw"] {
+            programs.insert(
+                format!("{mode}_{winding}"),
+                serde_json::json!({
+                    "wgsl": fragment,
+                    "vertexWGSL": vertex(winding),
+                    "vertexEntryPoint": "vs",
+                    "fragmentEntryPoint": "fs"
+                }),
+            );
+        }
+    }
+    let g = graph(
+        &serde_json::to_string(&passes).unwrap(),
+        &serde_json::to_string(&programs).unwrap(),
+        &textures.to_string(),
+    );
+    let mut renderer = render_once(g, 4);
+    // The windings are mesh-space orders under the authority's clip-space Y
+    // flip: `ccw` is the reference front face. The MRT path defaults to no
+    // culling; `back` keeps the front face and `front` keeps the back face.
+    let drawn = |renderer: &mut Renderer, id: &str| -> bool {
+        let px = renderer.pipeline_mut().backend.read_pixels(id).unwrap();
+        let center = texel(&px.data, 4, 2, 2);
+        if center == [0, 0, 0, 0] {
+            false
+        } else {
+            assert_eq!(center, [255, 0, 0, 255], "{id} centre");
+            true
+        }
+    };
+    assert!(
+        drawn(&mut renderer, "default_cw"),
+        "the MRT path default culled the back face"
+    );
+    assert!(
+        drawn(&mut renderer, "default_ccw"),
+        "the MRT path default culled the front face"
+    );
+    assert!(
+        !drawn(&mut renderer, "back_cw"),
+        "cullMode 'back' kept the back face"
+    );
+    assert!(
+        drawn(&mut renderer, "back_ccw"),
+        "cullMode 'back' culled the front face"
+    );
+    assert!(
+        drawn(&mut renderer, "front_cw"),
+        "cullMode 'front' culled the back face"
+    );
+    assert!(
+        !drawn(&mut renderer, "front_ccw"),
+        "cullMode 'front' kept the front face"
+    );
+}
+
 #[test]
 fn parameterized_full_atlas_viewport_stays_within_bounds() {
     // A full-atlas 3D effect: `viewport: { width: { param: "volumeSize" },

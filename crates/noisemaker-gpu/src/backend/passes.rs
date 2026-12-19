@@ -59,6 +59,26 @@ fn blend_factor(name: &str) -> Result<wgpu::BlendFactor, RenderError> {
     })
 }
 
+/// `resolveCullState(cullMode, fallback)`: a nullish `cullMode` takes the
+/// fallback; `'none'` disables culling; `'front'` culls front faces and every
+/// other value culls back faces, both with clockwise front faces. The returned
+/// name is the pipeline cache key's cull component.
+fn resolve_cull_state(
+    cull_mode: &Value,
+    fallback: &str,
+) -> (&'static str, Option<wgpu::Face>, wgpu::FrontFace) {
+    let mode = if cull_mode.is_nullish() {
+        fallback
+    } else {
+        cull_mode.as_str().unwrap_or("")
+    };
+    match mode {
+        "none" => ("none", None, wgpu::FrontFace::Ccw),
+        "front" => ("front", Some(wgpu::Face::Front), wgpu::FrontFace::Cw),
+        _ => ("back", Some(wgpu::Face::Back), wgpu::FrontFace::Cw),
+    }
+}
+
 impl WebGpuBackend {
     /// `resolveBlendState(blend)`: none for a falsy blend; `[src, dst]` arrays map
     /// WebGL-style names (`ONE_MINUS_SRC_ALPHA`) to WebGPU names; anything else is
@@ -230,6 +250,7 @@ impl WebGpuBackend {
         topology: &str,
         formats: &[Value],
         depth: bool,
+        cull_mode: &Value,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
         let render = program.render().expect("render program");
         let topology = if topology.is_empty() {
@@ -242,7 +263,11 @@ impl WebGpuBackend {
             .map(to_js_string)
             .collect::<Vec<_>>()
             .join("_");
-        let key = format!("mrt_{topology}_{joined}_{}_{depth}", Self::blend_key(blend));
+        let (cull, face, front_face) = resolve_cull_state(cull_mode, "none");
+        let key = format!(
+            "mrt_{topology}_{joined}_{}_{depth}_{cull}",
+            Self::blend_key(blend)
+        );
         if let Some(p) = render.pipeline_cache.borrow().get(&key) {
             return Ok(p.clone());
         }
@@ -263,6 +288,8 @@ impl WebGpuBackend {
             &targets,
             wgpu::PrimitiveState {
                 topology: topology_of(topology)?,
+                cull_mode: face,
+                front_face,
                 ..Default::default()
             },
             depth.then_some(wgpu::DepthStencilState {
@@ -280,13 +307,15 @@ impl WebGpuBackend {
         Ok(pipeline)
     }
 
-    /// `resolve3DRenderPipeline(program, {blend, format})`: depth-tested
-    /// (`depth24plus`, `less`), back-face culled, clockwise front faces.
+    /// `resolve3DRenderPipeline(program, {blend, format, cullMode})`: depth-tested
+    /// (`depth24plus`, `less`) with the pass's resolved cull state (default
+    /// back-face culled, clockwise front faces).
     fn resolve_3d_render_pipeline(
         &self,
         program: &Program,
         blend: &Value,
         format: &str,
+        cull_mode: &Value,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
         let render = program.render().expect("render program");
         let key_format = if format.is_empty() {
@@ -294,7 +323,8 @@ impl WebGpuBackend {
         } else {
             format
         };
-        let key = format!("3d|{key_format}|{}", Self::blend_key(blend));
+        let (cull, face, front_face) = resolve_cull_state(cull_mode, "back");
+        let key = format!("3d|{key_format}|{}|{cull}", Self::blend_key(blend));
         if let Some(p) = render.pipeline_cache.borrow().get(&key) {
             return Ok(p.clone());
         }
@@ -315,8 +345,8 @@ impl WebGpuBackend {
             })],
             wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                front_face: wgpu::FrontFace::Cw,
+                cull_mode: face,
+                front_face,
                 ..Default::default()
             },
             Some(wgpu::DepthStencilState {
@@ -469,7 +499,12 @@ impl WebGpuBackend {
             let depth = self.get_depth_texture(width, height);
             let view = depth.create_view(&Default::default());
             (
-                self.resolve_3d_render_pipeline(program, blend, &resolved_format)?,
+                self.resolve_3d_render_pipeline(
+                    program,
+                    blend,
+                    &resolved_format,
+                    pass::get(pass, "cullMode"),
+                )?,
                 Some(view),
             )
         } else {
@@ -525,7 +560,11 @@ impl WebGpuBackend {
                 wgpu::RenderPassDepthStencilAttachment {
                     view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: if matches!(pass::get(pass, "clear"), Value::Bool(false)) {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(1.0)
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -589,6 +628,7 @@ impl WebGpuBackend {
             topology,
             &formats,
             draw_mode == Some("triangles"),
+            pass::get(pass, "cullMode"),
         )?;
         let viewport_tex = targets[0].clone();
         // `resolveViewport(pass, viewportTex)`: an authored viewport applies to

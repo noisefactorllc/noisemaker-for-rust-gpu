@@ -1434,7 +1434,12 @@ impl CanvasRenderer {
                 }
 
                 if spec.get("type").as_str() == Some("palette") {
-                    palette_expansion = expand_palette_value(&converted).map_err(js_error)?;
+                    palette_expansion = match &converted {
+                        Value::Number(index) if index.is_finite() && index.fract() == 0.0 => {
+                            expand_palette_value(&converted).map_err(js_error)?
+                        }
+                        _ => None,
+                    };
                 }
             }
 

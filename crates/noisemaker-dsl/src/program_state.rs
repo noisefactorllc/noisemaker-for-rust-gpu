@@ -1969,7 +1969,12 @@ impl<H: ProgramHost> ProgramState<H> {
 
                     // Legacy classicNoisedeck palette expansion
                     if strict_equals(&member(&spec, "type"), &Value::from("palette")) {
-                        palette_expansion = expand_palette_value(&converted)?;
+                        palette_expansion = match &converted {
+                            Value::Number(index) if index.is_finite() && index.fract() == 0.0 => {
+                                expand_palette_value(&converted)?
+                            }
+                            _ => None,
+                        };
                     }
                 }
 

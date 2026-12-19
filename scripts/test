@@ -62,9 +62,9 @@ function run (cmd, args, opts = {}) {
 
 // ---- focused mode inputs -------------------------------------------------------------
 // The test runner passes this candidate's changed paths, one per line. The
-// focused gates that read the reference checkout are exactly the catalog
-// gates and the reference program-state test; every other focused run skips
-// the reference checkout entirely.
+// Focused gates that read the reference checkout are the catalog gates,
+// reference program-state test, changed crate tests and the ProgramState
+// parity gate.
 const changedFiles = (process.env.NM_CHANGED_FILES || '')
   .split('\n').map(s => s.trim().replace(ROOT + '/', '')).filter(Boolean)
 const catalogTouched = changedFiles.some(p =>
@@ -73,6 +73,12 @@ const referenceStateTouched = changedFiles.some(p =>
   p === 'tools/reference-program-state.mjs' ||
   p === 'parity/test_reference_program_state.mjs' ||
   p === 'parity/stable-contracts.json')
+const programStateTouched = changedFiles.some(p =>
+  p === 'crates/noisemaker-dsl/src/program_state.rs' ||
+  p === 'crates/noisemaker-dsl/src/palette.rs' ||
+  p === 'crates/noisemaker-gpu/src/host.rs' ||
+  p === 'crates/noisemaker-dsl/src/palette/mod.rs' ||
+  p.startsWith('parity/program-state/'))
 const crates = new Set()
 for (const p of changedFiles) {
   const m = p.match(/^crates\/([^/]+)\//)
@@ -104,7 +110,7 @@ const focusedSteps = [
   },
   {
     name: 'release crate tests',
-    needsReference: false,
+    needsReference: crates.has('noisemaker-dsl'),
     run () {
       const tested = ['noisemaker-effects', 'noisemaker-dsl', 'noisemaker-input',
         'noisemaker-host'].filter(name => crates.has(name))
@@ -182,6 +188,17 @@ const focusedSteps = [
     run () {
       if (!referenceStateTouched) return
       run('node', ['parity/test_reference_program_state.mjs'], { env })
+    }
+  },
+  {
+    name: 'program state parity gate',
+    needsReference: programStateTouched,
+    run () {
+      if (!programStateTouched) return
+      run(cargo, ['build', '--release', '-p', 'noisemaker-dsl', '--bin', 'nm-program-state'], { env })
+      run('node', ['parity/check_program_state.mjs'], {
+        env: { ...env, NM_PROGRAM_STATE: join(ROOT, 'target', 'release', 'nm-program-state') }
+      })
     }
   }
 ]

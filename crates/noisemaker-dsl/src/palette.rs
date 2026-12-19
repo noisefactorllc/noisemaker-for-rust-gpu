@@ -14,7 +14,6 @@
 //! the classicNoisedeck convention (0 = none, 1 = hsv, 2 = oklab, 3 = rgb).
 
 use crate::error::JsError;
-use crate::js::to_number;
 use crate::value::{Object, Value};
 
 /// One preset of the reference `PALETTES` table: `{ amp, freq, offset, phase, mode }`.
@@ -496,11 +495,13 @@ pub fn expand_palette(index: f64) -> Result<Option<Object>, JsError> {
     Ok(Some(out))
 }
 
-/// `expandPalette(value)` for any argument, with the reference's implicit numeric
-/// coercion (the runtime's parameter application passes the converted parameter
-/// value through unchanged, whatever its type).
+/// `expandPalette(value)` for any argument: `Number.isInteger` rejects every
+/// non-number value without coercion, and returns null.
 pub fn expand_palette_value(index: &Value) -> Result<Option<Object>, JsError> {
-    expand_palette(to_number(index))
+    match index {
+        Value::Number(value) => expand_palette(*value),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -524,14 +525,15 @@ mod tests {
         assert_eq!(expand_palette(f64::NAN), Ok(None));
         assert_eq!(expand_palette_value(&Value::Undefined), Ok(None));
         assert_eq!(expand_palette_value(&Value::Null), Ok(None));
-        assert_eq!(expand_palette_value(&Value::from("2")), expand_palette(2.0));
+        assert_eq!(expand_palette_value(&Value::from("2")), Ok(None));
         assert_eq!(
             expand_palette_value(&Value::Array(vec![Value::from(3.0)])),
-            expand_palette(3.0)
+            Ok(None)
         );
+        assert_eq!(expand_palette_value(&Value::Bool(true)), Ok(None));
         assert_eq!(
-            expand_palette_value(&Value::Bool(true)),
-            expand_palette(1.0)
+            expand_palette_value(&Value::Number(2.0)),
+            expand_palette(2.0)
         );
     }
 

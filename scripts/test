@@ -61,7 +61,7 @@ function run (cmd, args, opts = {}) {
 }
 
 // ---- focused mode inputs -------------------------------------------------------------
-// The supervisor passes this candidate's changed paths, one per line. The
+// The test runner passes this candidate's changed paths, one per line. The
 // focused gates that read the reference checkout are exactly the catalog
 // gates and the reference program-state test; every other focused run skips
 // the reference checkout entirely.

@@ -858,6 +858,7 @@ impl WebGpuBackend {
                 || !src.depth.is_some_and(|d| d.is_finite() && d.fract() == 0.0)
                 || !src.depth.is_some_and(|d| d > 0.0)
             {
+                eprintln!("[copyTexture] Incompatible 3D texture copy: src={src_id}, dst={dst_id}");
                 return;
             }
         } else if src.width != dst.width

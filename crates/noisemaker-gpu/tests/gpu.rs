@@ -903,7 +903,7 @@ fn mrt_partial_viewport_preserves_attachment_contents() {
     }
 }
 
-/// A vertex shader that draws a full-target triangle in one mesh-space winding
+/// A vertex shader that draws a full-target triangle in a mesh-space winding
 /// and a `@location(0)` red tint that identifies a drawn fragment.
 ///
 /// The shader negates clip-space Y exactly as the authority's mesh vertex
@@ -952,10 +952,10 @@ fn filled(renderer: &mut Renderer, id: &str, size: u32) -> bool {
 
 #[test]
 fn single_output_triangle_clear_false_preserves_depth() {
-    // Two single-output `drawMode: "triangles"` passes to one target: the far
-    // pass must keep the near pass's depth and lose the depth test, so the
-    // near colour survives. With `clear: false` the colour attachment loads
-    // the near pass's output too.
+    // Single-output `drawMode: "triangles"` passes write to the same target:
+    // the far pass must keep the near pass's depth and lose the depth test, so
+    // the near colour survives. With `clear: false` the colour attachment
+    // loads the near pass's output too.
     let vertex = r#"struct Params { depth: f32, color: f32, }
         @group(0) @binding(0) var<uniform> params: Params;
         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -994,10 +994,10 @@ fn single_output_triangle_clear_false_preserves_depth() {
 
 #[test]
 fn single_output_triangle_passes_honor_cull_mode() {
-    // One pass per cull mode, each drawing the same triangle in both windings
-    // to its own target. `none` draws both, the path default matches an
-    // explicit `back` (clockwise front faces), and `front` draws the other
-    // winding.
+    // Each cull mode gets its own pass, drawing the same triangle in each
+    // winding to its own target. `none` draws each winding, the path default
+    // matches an explicit `back` (clockwise front faces), and `front` draws the
+    // other winding.
     let modes = ["default", "none", "front", "back"];
     let textures = serde_json::json!({
         "default_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
@@ -1086,9 +1086,78 @@ fn single_output_triangle_passes_honor_cull_mode() {
 }
 
 #[test]
+fn triangle_passes_sharing_a_program_keep_distinct_cull_modes() {
+    // The pipeline cache key carries the resolved cull mode, so passes that
+    // share a program still get the pipeline their own `cullMode` selects.
+    let textures = serde_json::json!({
+        "shared_default": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "shared_none": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "shared_front": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
+        "shared_back": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}
+    });
+    let modes = [
+        ("shared_default", None),
+        ("shared_none", Some("none")),
+        ("shared_front", Some("front")),
+        ("shared_back", Some("back")),
+    ];
+    let passes = modes
+        .iter()
+        .map(|(id, mode)| {
+            let mut pass = serde_json::json!({
+                "id": id,
+                "program": "shared",
+                "drawMode": "triangles",
+                "count": 3,
+                "clear": true,
+                "inputs": {},
+                "outputs": {"color": id},
+                "uniforms": {"level": 1.0}
+            });
+            if let Some(mode) = mode {
+                pass["cullMode"] = serde_json::json!(mode);
+            }
+            pass
+        })
+        .collect::<Vec<_>>();
+    let programs = serde_json::json!({
+        "shared": {
+            "wgsl": CULL_FRAGMENT_WGSL,
+            "vertexWGSL": cull_test_vertex("cw"),
+            "vertexEntryPoint": "vs",
+            "fragmentEntryPoint": "fs"
+        }
+    });
+    let g = graph(
+        &serde_json::to_string(&passes).unwrap(),
+        &programs.to_string(),
+        &textures.to_string(),
+    );
+    let mut renderer = render_once(g, 4);
+    // Mesh-space `cw` is the reference's back face, so the default and `back`
+    // cull it and `none` and `front` keep it.
+    assert!(
+        !filled(&mut renderer, "shared_default", 4),
+        "the 3D path default kept the back face"
+    );
+    assert!(
+        filled(&mut renderer, "shared_none", 4),
+        "cullMode 'none' culled the back face"
+    );
+    assert!(
+        filled(&mut renderer, "shared_front", 4),
+        "cullMode 'front' culled the back face"
+    );
+    assert!(
+        !filled(&mut renderer, "shared_back", 4),
+        "cullMode 'back' kept the back face"
+    );
+}
+
+#[test]
 fn mrt_triangle_passes_honor_cull_mode() {
     // The MRT path defaults to no culling and applies `cullMode` when the pass
-    // authors one, with clockwise front faces.
+    // supplies it, with clockwise front faces.
     let textures = serde_json::json!({
         "default_cw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},
         "default_ccw": {"width":4,"height":4,"format":"rgba16f","usage":["render","sample","copySrc","copyDst"]},

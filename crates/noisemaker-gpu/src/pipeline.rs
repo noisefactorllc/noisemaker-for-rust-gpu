@@ -2808,6 +2808,10 @@ impl Pipeline {
                     return Ok(());
                 }
                 cache.numeric = false;
+                // The pass changed from a numeric box to a dimension
+                // expression, so the old pass-through `viewportResolved` (the
+                // numeric spec) must be recomputed instead of returned.
+                cache.resolved_is_spec = false;
             }
             if cache.resolved_is_spec {
                 if on_proxy {

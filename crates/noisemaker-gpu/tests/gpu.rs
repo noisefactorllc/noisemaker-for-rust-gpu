@@ -2,7 +2,7 @@
 //! reference behaviors end to end (uniform packing, mip regeneration order,
 //! persistent textures, compute output buffers, readback conversion).
 
-use noisemaker_gpu::{GpuDevice, Graph, Renderer, RendererOptions, Value};
+use noisemaker_gpu::{GpuDevice, Graph, Object, Renderer, RendererOptions, Value};
 
 fn device() -> GpuDevice {
     GpuDevice::create(&Default::default()).expect("a GPU adapter")
@@ -872,6 +872,66 @@ fn single_output_dimension_grammar_viewport_limits_rasterization() {
         [255, 0, 0, 255],
         "outside viewport"
     );
+}
+
+#[test]
+fn numeric_viewport_replaced_by_dimension_viewport_reresolves() {
+    // The same pass first carries a numeric viewport and then a dimension
+    // expression. The second resolution must recompute from the new spec, not
+    // return the numeric pass-through recorded for the first one.
+    let g = graph(
+        r#"[{"id":"a","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[1,0,0,1]},"clear":true},
+            {"id":"b","program":"fill","inputs":{},"outputs":{"color":"node_canvas"},"uniforms":{"color":[0,1,0,1]},"clear":false,"viewport":{"x":4,"y":5,"w":8,"h":8}},
+            {"id":"c","program":"fill","inputs":{},"outputs":{"color":"global_o0"},"uniforms":{"color":[0,0,1,1]},"clear":true}]"#,
+        &format!(r#"{{"fill":{{"wgsl":{}}}}}"#, wgsl(FILL_WGSL)),
+        CANVAS,
+    );
+    let mut renderer = render_once(g, 64);
+    let numeric = resolved_viewport(&renderer, "b");
+    assert_eq!(numeric.get("x").as_f64(), Some(4.0), "{numeric:?}");
+    assert_eq!(numeric.get("y").as_f64(), Some(5.0), "{numeric:?}");
+    assert_eq!(numeric.get("w").as_f64(), Some(8.0), "{numeric:?}");
+    assert_eq!(numeric.get("h").as_f64(), Some(8.0), "{numeric:?}");
+
+    let index = renderer
+        .pipeline()
+        .graph
+        .passes
+        .iter()
+        .position(|p| p.get("id").and_then(|v| v.as_str()) == Some("b"))
+        .expect("pass b");
+    let mut replacement = Object::new();
+    replacement.insert("width", Value::from("50%"));
+    replacement.insert("height", Value::from("50%"));
+    renderer.pipeline_mut().graph.passes[index].insert("viewport", Value::Object(replacement));
+
+    renderer.render(0.25).unwrap();
+    let resolved = resolved_viewport(&renderer, "b");
+    assert_eq!(resolved.get("x").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("y").as_f64(), Some(0.0), "{resolved:?}");
+    assert_eq!(resolved.get("w").as_f64(), Some(32.0), "{resolved:?}");
+    assert_eq!(resolved.get("h").as_f64(), Some(32.0), "{resolved:?}");
+    let px = renderer
+        .pipeline_mut()
+        .backend
+        .read_pixels("node_canvas")
+        .unwrap();
+    assert_eq!(
+        texel(&px.data, 64, 8, 8),
+        [0, 255, 0, 255],
+        "inside the new viewport"
+    );
+    assert_eq!(
+        texel(&px.data, 64, 48, 48),
+        [255, 0, 0, 255],
+        "outside the new viewport"
+    );
+    assert_eq!(
+        texel(&px.data, 64, 40, 8),
+        [255, 0, 0, 255],
+        "right of the new viewport"
+    );
+    assert_eq!(renderer.device_errors(), 0);
 }
 
 #[test]

@@ -24,6 +24,10 @@ pub struct Viewport {
     pub h: f64,
 }
 
+fn loads_previous_depth(clear: &Value) -> bool {
+    matches!(clear, Value::Bool(false))
+}
+
 /// `passEncoder.draw(count, ...)` / `dispatchWorkgroups(...)` argument conversion
 /// (`[EnforceRange] GPUSize32`).
 fn gpu_size32(v: &Value, what: &str) -> Result<u32, RenderError> {
@@ -573,7 +577,7 @@ impl WebGpuBackend {
                         // `pass.clear !== false ? 'clear' : 'load'`: a mesh pass
                         // that keeps accumulation loads the depth of the
                         // previous batch.
-                        load: if matches!(pass::get(pass, "clear"), Value::Bool(false)) {
+                        load: if loads_previous_depth(&pass::get(pass, "clear")) {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(1.0)
@@ -706,7 +710,7 @@ impl WebGpuBackend {
                 wgpu::RenderPassDepthStencilAttachment {
                     view,
                     depth_ops: Some(wgpu::Operations {
-                        load: if matches!(pass::get(pass, "clear"), Value::Bool(false)) {
+                        load: if loads_previous_depth(&pass::get(pass, "clear")) {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(1.0)
@@ -1405,5 +1409,23 @@ mod tests {
             triples(dispatch_workgroups_from_target(None, 100.0, 50.0)),
             Some((13.0, 7.0, 1.0))
         );
+    }
+
+    #[test]
+    fn only_an_explicit_clear_false_keeps_the_accumulated_depth() {
+        assert!(loads_previous_depth(&Value::Bool(false)));
+        for clear in [
+            Value::Undefined,
+            Value::Null,
+            Value::Bool(true),
+            Value::Number(0.0),
+            Value::from("false"),
+            Value::from(""),
+        ] {
+            assert!(
+                !loads_previous_depth(&clear),
+                "{clear:?} must clear the depth"
+            );
+        }
     }
 }

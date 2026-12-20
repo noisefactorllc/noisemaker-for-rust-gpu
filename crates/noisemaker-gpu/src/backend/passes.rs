@@ -28,6 +28,16 @@ fn loads_previous_depth(clear: &Value) -> bool {
     matches!(clear, Value::Bool(false))
 }
 
+fn render_format_source(texture_format: &Value, program_format: &Value) -> Value {
+    if texture_format.is_truthy() {
+        texture_format.clone()
+    } else if program_format.is_truthy() {
+        program_format.clone()
+    } else {
+        Value::from("rgba16float")
+    }
+}
+
 /// `passEncoder.draw(count, ...)` / `dispatchWorkgroups(...)` argument conversion
 /// (`[EnforceRange] GPUSize32`).
 fn gpu_size32(v: &Value, what: &str) -> Result<u32, RenderError> {
@@ -496,13 +506,7 @@ impl WebGpuBackend {
             // `resolveFormat(outputTex.format || program.outputFormat || 'rgba16float')`.
             _ => {
                 let render = program.render().expect("render program");
-                let source = if output_tex.format.is_truthy() {
-                    output_tex.format.clone()
-                } else if render.output_format.is_truthy() {
-                    render.output_format.clone()
-                } else {
-                    Value::from("rgba16float")
-                };
+                let source = render_format_source(&output_tex.format, &render.output_format);
                 to_js_string(&resolve_format(&source))
             }
         };
@@ -1408,6 +1412,35 @@ mod tests {
         assert_eq!(
             triples(dispatch_workgroups_from_target(None, 100.0, 50.0)),
             Some((13.0, 7.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn render_format_source_prefers_the_texture_then_the_program() {
+        let program = Value::from("rg16f");
+        let texture = Value::from("rgba8");
+        assert_eq!(
+            to_js_string(&render_format_source(&texture, &program)),
+            "rgba8"
+        );
+        assert_eq!(
+            to_js_string(&render_format_source(&Value::Undefined, &program)),
+            "rg16f"
+        );
+        assert_eq!(
+            to_js_string(&render_format_source(&Value::Undefined, &Value::Undefined)),
+            "rgba16float"
+        );
+        assert_eq!(
+            to_js_string(&resolve_format(&render_format_source(&texture, &program))),
+            "rgba8unorm"
+        );
+        assert_eq!(
+            to_js_string(&resolve_format(&render_format_source(
+                &Value::Undefined,
+                &program
+            ))),
+            "rg16float"
         );
     }
 

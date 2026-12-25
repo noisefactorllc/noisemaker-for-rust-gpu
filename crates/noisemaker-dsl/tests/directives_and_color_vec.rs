@@ -306,5 +306,3 @@ fn parity_fixtures_pass_every_frontend_stage() {
         }
     }
 }
-
-

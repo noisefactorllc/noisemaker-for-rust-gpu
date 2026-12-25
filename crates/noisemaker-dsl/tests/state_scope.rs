@@ -372,3 +372,268 @@ fn duplicate_id_in_chain_and_across_statements_matches_reference_s010_text() {
         assert_eq!(diags[0].get("message").as_str(), Some(expected));
     }
 }
+
+#[test]
+fn diagnostics_table_includes_s011() {
+    let s011 = noisemaker_dsl::diagnostics::lookup("S011").expect("S011 diagnostic info");
+    assert_eq!(
+        (s011.stage, s011.severity, s011.message),
+        (
+            "semantic",
+            "error",
+            "Element id in a let value used more than once"
+        )
+    );
+}
+
+#[test]
+fn s011_error_when_let_element_id_used_more_than_once() {
+    let reg = Registry::with_catalog();
+    let head = "search synth, filter, mixer\n";
+
+    // Repeated call of a let holding an _id: emits S011 error only (no S010, no idDuplicate).
+    let twice = compile(
+        &format!(
+            "{head}let y = noise(_id: \"n\")\ny().write(o0)\ny().invert().write(o1)\nrender(o0)\n"
+        ),
+        &reg,
+    )
+    .unwrap();
+    let diags = twice.get("diagnostics").as_array().unwrap();
+    assert_eq!(diags.len(), 1, "expected single S011 diag, got {diags:?}");
+    assert_eq!(diags[0].get("code").as_str(), Some("S011"));
+    assert_eq!(diags[0].get("severity").as_str(), Some("error"));
+    assert_eq!(
+        diags[0].get("message").as_str(),
+        Some("_id: \"n\" is in a 'let' value used more than once, so its uses would share one id")
+    );
+    assert_eq!(diags[0].get("location").get("line"), &Value::Number(2.0));
+    assert_eq!(diags[0].get("location").get("column"), &Value::Number(20.0));
+    assert_eq!(diags[0].get("identifier").as_str(), Some("n"));
+    let plans = twice.get("plans").as_array().unwrap();
+    for plan in plans {
+        for step in plan.get("chain").as_array().unwrap() {
+            assert!(
+                step.get("idDuplicate").is_undefined(),
+                "S011 must not mark idDuplicate: {step:?}"
+            );
+        }
+    }
+
+    // Repeated use of a let with _id: as a surface value emits S011 (not S010).
+    let as_value = compile(
+        &format!("{head}let t = noise(_id: \"t\")\nnoise().blendMode(blendTex: t).write(o0)\nnoise().blendMode(blendTex: t).write(o1)\nrender(o0)\n"),
+        &reg,
+    )
+    .unwrap();
+    let codes: Vec<&str> = as_value
+        .get("diagnostics")
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("code").as_str())
+        .collect();
+    assert_eq!(codes, vec!["S011"]);
+
+    // Single use of a let holding _id: and distinct call-site _id: values are valid.
+    for valid in [
+        format!("{head}let y = noise(_id: \"n\")\ny().write(o0)\nrender(o0)\n"),
+        format!(
+            "{head}let y = noise(octaves: 2)\ny(_id: \"a\").write(o0)\ny(_id: \"b\").write(o1)\nrender(o0)\n"
+        ),
+    ] {
+        let res = compile(&valid, &reg).unwrap();
+        assert!(
+            res.get("diagnostics").as_array().unwrap().is_empty(),
+            "expected no diagnostics for {valid}, got {:?}",
+            res.get("diagnostics")
+        );
+    }
+
+    // A let used once that collides with an earlier authored _id: gets S010 (not S011).
+    let dup = compile(
+        &format!("{head}let y = noise(_id: \"n\")\nnoise(_id: \"n\").write(o0)\ny().write(o1)\nrender(o0)\n"),
+        &reg,
+    )
+    .unwrap();
+    let dup_codes: Vec<&str> = dup
+        .get("diagnostics")
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("code").as_str())
+        .collect();
+    assert_eq!(dup_codes, vec!["S010"]);
+    let dup_plans = dup.get("plans").as_array().unwrap();
+    assert!(
+        dup_plans[0].get("chain").as_array().unwrap()[0]
+            .get("idDuplicate")
+            .is_undefined()
+    );
+    assert_eq!(
+        dup_plans[1].get("chain").as_array().unwrap()[0]
+            .get("idDuplicate")
+            .as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn s001_bad_element_id_values_and_read_value_ids() {
+    let mut reg = Registry::with_catalog();
+    let head = "search synth, filter, mixer, synth3d, user\n";
+    let bad_id_msg =
+        "_id: takes a string literal of letters, digits and '_' that starts with a letter";
+
+    for value in ["5", "\"9a\"", "\"a-b\"", "\"\"", "pond", "\"_a\""] {
+        let src = format!("{head}noise(_id: {value}).write(o0)\nrender(o0)\n");
+        let res = compile(&src, &reg).unwrap();
+        let diags = res.get("diagnostics").as_array().unwrap();
+        let diag = diags
+            .iter()
+            .find(|d| {
+                d.get("code").as_str() == Some("S001")
+                    && d.get("message").as_str() == Some(bad_id_msg)
+            })
+            .unwrap_or_else(|| {
+                panic!("expected S001 bad _id diagnostic for {value}, got {diags:?}")
+            });
+        assert_eq!(diag.get("severity").as_str(), Some("error"));
+        assert_eq!(diag.get("location").get("line"), &Value::Number(2.0));
+        assert_eq!(diag.get("location").get("column"), &Value::Number(12.0));
+        let noise_step = &res.get("plans").as_array().unwrap()[0]
+            .get("chain")
+            .as_array()
+            .unwrap()[0];
+        assert!(
+            noise_step.get("args").get("_id").is_undefined(),
+            "bad _id {value} must not be stored in args"
+        );
+    }
+
+    // A string bound by a let is not a literal, directly or inside a let value.
+    for src in [
+        format!("{head}let k = \"abc\"\nnoise(_id: k).write(o0)\nrender(o0)\n"),
+        format!("{head}let k = \"abc\"\nlet y = noise(_id: k)\ny().write(o0)\nrender(o0)\n"),
+    ] {
+        let res = compile(&src, &reg).unwrap();
+        let diags = res.get("diagnostics").as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d.get("code").as_str() == Some("S001")
+                && d.get("message").as_str() == Some(bad_id_msg)),
+            "expected S001 for let-bound _id in:\n{src}\ngot {diags:?}"
+        );
+    }
+
+    // Builtins write(), read(), write3d(), read3d() validate bad _id and settle duplicate _id.
+    for src in [
+        format!("{head}noise().write(o0, _id: 7)\nrender(o0)\n"),
+        format!("{head}read(o1, _id: 7).write(o0)\nrender(o0)\n"),
+        format!("{head}noise3d().write3d(vol0, geo0, _id: 7)\nrender(o0)\n"),
+        format!("{head}read3d(vol0, geo0, _id: 7).write(o0)\nrender(o0)\n"),
+    ] {
+        let res = compile(&src, &reg).unwrap();
+        let diags = res.get("diagnostics").as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d.get("code").as_str() == Some("S001")
+                && d.get("message").as_str() == Some(bad_id_msg)),
+            "expected S001 for bad builtin _id in:\n{src}\ngot {diags:?}"
+        );
+    }
+
+    // Duplicate _id across effect and write() settles by step.temp order.
+    let dup_write = compile(
+        &format!("{head}noise(_id: \"a\").write(o0, _id: \"a\")\nrender(o0)\n"),
+        &reg,
+    )
+    .unwrap();
+    let dup_write_diags = dup_write.get("diagnostics").as_array().unwrap();
+    assert_eq!(dup_write_diags.len(), 1);
+    assert_eq!(dup_write_diags[0].get("code").as_str(), Some("S010"));
+    let write_step = &dup_write.get("plans").as_array().unwrap()[0]
+        .get("chain")
+        .as_array()
+        .unwrap()[1];
+    assert_eq!(write_step.get("idDuplicate").as_bool(), Some(true));
+
+    // Inline starter settles before the call that holds it.
+    let inline_dup = compile(
+        &format!("{head}noise().blendMode(_id: \"x\", blendTex: noise(_id: \"x\")).write(o0)\nrender(o0)\n"),
+        &reg,
+    )
+    .unwrap();
+    let inline_diags = inline_dup.get("diagnostics").as_array().unwrap();
+    assert_eq!(inline_diags.len(), 1);
+    assert_eq!(inline_diags[0].get("code").as_str(), Some("S010"));
+    assert_eq!(
+        inline_diags[0].get("location").get("line"),
+        &Value::Number(2.0)
+    );
+    assert_eq!(
+        inline_diags[0].get("location").get("column"),
+        &Value::Number(24.0)
+    );
+    let chain = inline_dup.get("plans").as_array().unwrap()[0]
+        .get("chain")
+        .as_array()
+        .unwrap();
+    let x_steps: Vec<(&str, Option<bool>)> = chain
+        .iter()
+        .filter(|s| s.get("args").get("_id").as_str() == Some("x"))
+        .map(|s| {
+            (
+                s.get("op").as_str().unwrap(),
+                s.get("idDuplicate").as_bool(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        x_steps,
+        vec![("synth.noise", None), ("mixer.blendMode", Some(true))]
+    );
+
+    // read()/read3d() passed as parameter values reject _id: with S001.
+    register_portable(
+        &mut reg,
+        r#"{
+            "name": "volumeProbe",
+            "func": "volumeProbe",
+            "namespace": "user",
+            "starter": true,
+            "globals": {
+                "volume": { "type": "volume", "default": "none" },
+                "geometry": { "type": "geometry", "default": "none" }
+            },
+            "shaders": { "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" } },
+            "passes": [
+                { "name": "main", "program": "main", "inputs": {}, "outputs": { "fragColor": "outputTex" } }
+            ]
+        }"#,
+    );
+    let value_id_msg =
+        "_id: names a chain element, and a 'read()' or 'read3d()' passed as a value is not one";
+    for src in [
+        format!("{head}noise().blendMode(blendTex: read(o1, _id: \"r\")).write(o0)\nrender(o0)\n"),
+        format!(
+            "{head}let r = read(o1, _id: \"r\")\nnoise().blendMode(blendTex: r).write(o0)\nrender(o0)\n"
+        ),
+        format!(
+            "{head}noise().blendMode(blendTex: read3d(vol0, geo0, _id: \"r\")).write(o0)\nrender(o0)\n"
+        ),
+        format!("{head}volumeProbe(volume: read3d(vol0, _id: \"r\")).write(o0)\nrender(o0)\n"),
+        format!(
+            "{head}volumeProbe(volume: read3d(vol0, geo0, _id: \"r\")).write(o0)\nrender(o0)\n"
+        ),
+        format!("{head}volumeProbe(geometry: read3d(geo0, _id: \"r\")).write(o0)\nrender(o0)\n"),
+        format!("{head}volumeProbe(volume: read(o1, _id: \"r\")).write(o0)\nrender(o0)\n"),
+        format!("{head}volumeProbe(geometry: read(o1, _id: \"r\")).write(o0)\nrender(o0)\n"),
+    ] {
+        let res = compile(&src, &reg).unwrap();
+        let diags = res.get("diagnostics").as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d.get("code").as_str() == Some("S001")
+                && d.get("message").as_str() == Some(value_id_msg)),
+            "expected S001 read-value _id diagnostic in:\n{src}\ngot {diags:?}"
+        );
+    }
+}

@@ -85,20 +85,59 @@ const SURFACE_PASSTHROUGH_CALLS: &[&str] = &["read"];
 /// `MAX_AUTOMATION_DEPTH`.
 const MAX_AUTOMATION_DEPTH: i64 = 8;
 
-fn keep_element_id(node: &V, args: &V) -> Result<(), JsError> {
-    if node.get_opt("type").is_str("String") && node.get_opt("_varRef").is_undefined() {
-        let value = node.get("value")?;
-        if value.as_str().is_some_and(is_element_id) {
-            args.set("_id", value)?;
-        }
-    }
-    Ok(())
+struct ElementIdRecord {
+    id: String,
+    at: V,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueAbsolute {
+    None,
+    Let,
+    Seed,
 }
 
 fn is_element_id(id: &str) -> bool {
     let mut chars = id.bytes();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn source_pos(loc: &V) -> Option<(i64, i64)> {
+    if !loc.truthy() {
+        return None;
+    }
+    let line = match loc.get_opt("line") {
+        V::Num(n) if n.is_finite() => n as i64,
+        _ => return None,
+    };
+    let col = match loc.get_opt("col") {
+        V::Num(n) if n.is_finite() => n as i64,
+        _ => match loc.get_opt("column") {
+            V::Num(n) if n.is_finite() => n as i64,
+            _ => return None,
+        },
+    };
+    Some((line, col))
+}
+
+fn is_effect_value(value: &V) -> Result<bool, JsError> {
+    if !value.truthy() {
+        return Ok(false);
+    }
+    let ty = value.get_opt("type");
+    if !ty.is_str("Chain") && !ty.is_str("Call") {
+        return Ok(false);
+    }
+    if call_to_surface(value)?.truthy() {
+        return Ok(false);
+    }
+    let head = if ty.is_str("Chain") {
+        value.get_opt("chain").get_opt("0")
+    } else {
+        value.clone()
+    };
+    Ok(head.truthy() && head.get_opt("type").is_str("Call") && head.get_opt("name").truthy())
 }
 
 fn collect_authored_ids(node: &Value, ids: &mut HashSet<String>) {
@@ -150,6 +189,7 @@ fn drop_marks(node: &V) {
                 obj.borrow_mut().remove("_letKey");
                 obj.borrow_mut().remove("_letScope");
                 obj.borrow_mut().remove("_letName");
+                obj.borrow_mut().remove("_letCounted");
             }
             obj.borrow_mut().remove("_letIdOrigin");
             for (_, value) in obj.borrow().entries() {
@@ -727,10 +767,12 @@ pub fn validate_with_hooks(
         pending_lets: HashSet::new(),
         top_level_vars: Vec::new(),
         next_var: 0,
-        seen_element_ids: HashSet::new(),
+        element_id_records: HashMap::new(),
+        let_id_uses: HashSet::new(),
         occurrence_counts: HashMap::new(),
         let_declarations: HashMap::new(),
         let_names: HashMap::new(),
+        let_call_positions: HashSet::new(),
         let_id_origins: 0,
         authored_ids,
         named_elements: HashSet::new(),
@@ -769,8 +811,8 @@ pub struct Validator<'r> {
     seed_scope_own: Vec<bool>,
     /// Enclosing parameter draw keys while compiling nested call/chain surface arguments.
     value_keys: Vec<String>,
-    /// Whether each enclosing value key already carries an absolute seed scope.
-    value_absolute: Vec<bool>,
+    /// Whether each enclosing value key already carries an absolute seed/let scope.
+    value_absolute: Vec<ValueAbsolute>,
     /// `diagnosticsList`.
     diagnostics: Vec<V>,
     /// `symbols` (a Map keyed by variable name).
@@ -790,11 +832,15 @@ pub struct Validator<'r> {
     /// `topLevelVars` and `nextVar` of the statement-order declaration.
     top_level_vars: Vec<V>,
     next_var: usize,
-    /// Element `_id:` values already claimed in this program (duplicate emits S010).
-    seen_element_ids: HashSet<String>,
+    /// Element `_id:` claims keyed by step `args` object pointer (settled into S010 duplicates).
+    element_id_records: HashMap<usize, ElementIdRecord>,
+    /// `_letIdOrigin` numbers already claimed by one element (second use emits S011).
+    let_id_uses: HashSet<usize>,
     occurrence_counts: HashMap<String, usize>,
     let_declarations: HashMap<String, usize>,
     let_names: HashMap<String, HashSet<String>>,
+    /// Source positions of calls written inside a `let`, at any depth.
+    let_call_positions: HashSet<(i64, i64)>,
     let_id_origins: usize,
     authored_ids: HashSet<String>,
     named_elements: HashSet<String>,
@@ -1111,6 +1157,9 @@ impl<'r> Validator<'r> {
             if vty.is_str("Ident") {
                 let out = call.spread();
                 out.set("name", val.get("name")?)?;
+                if call.get_opt("heldByLet").truthy() {
+                    out.define_hidden("heldByLet", V::Bool(true));
+                }
                 return Ok(out);
             }
             if vty.is_str("Call") {
@@ -1155,12 +1204,20 @@ impl<'r> Validator<'r> {
                     ("name", val.get("name")?),
                     ("args", merged_args),
                 ]);
-                for mark in ["_letOccurrence", "_letKey", "_letScope", "_letName"] {
+                for mark in [
+                    "_letOccurrence",
+                    "_letKey",
+                    "_letScope",
+                    "_letName",
+                    "_letCounted",
+                ] {
                     let value = val.get_opt(mark);
                     if !value.is_undefined() {
                         merged.set(mark, value)?;
                     }
                 }
+                merged.define_hidden("letCallName", call.get("name")?);
+                merged.define_hidden("heldByLet", V::Bool(true));
                 if merged_kw.is_some()
                     && merged.get("args")?.get("length")?.to_number() > 0.0
                     && !is_written_mixed(&val)?
@@ -1342,6 +1399,7 @@ impl<'r> Validator<'r> {
             "_letKey",
             "_letScope",
             "_letName",
+            "_letCounted",
         ] {
             let value = c.get(key)?;
             if !value.is_undefined() && (key.starts_with("_let") || value.truthy()) {
@@ -1364,6 +1422,7 @@ impl<'r> Validator<'r> {
 
     /// `declareVar(v)`: binds one variable in `symbols`.
     fn declare_var(&mut self, v: &V) -> Result<(), JsError> {
+        self.record_let_calls(&v.get("expr")?);
         // `substitute(clone(v.expr), [v.name])`: `v.expr` is read first.
         let v_expr = clone(&v.get("expr")?);
         let v_name = v.get("name")?;
@@ -1519,6 +1578,367 @@ impl<'r> Validator<'r> {
         Ok(())
     }
 
+    fn record_let_calls(&mut self, node: &V) {
+        match node {
+            V::Arr(items) => {
+                let items = items.borrow().clone();
+                for item in items {
+                    self.record_let_calls(&item);
+                }
+            }
+            V::Obj(obj) => {
+                if node.get_opt("type").is_str("Call")
+                    && let Some(pos) = source_pos(&node.get_opt("loc"))
+                {
+                    self.let_call_positions.insert(pos);
+                }
+                let values: Vec<V> = obj.borrow().entries().into_iter().map(|(_, v)| v).collect();
+                for value in values {
+                    self.record_let_calls(&value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_let_call_pos(&self, loc: &V) -> bool {
+        source_pos(loc).is_some_and(|pos| self.let_call_positions.contains(&pos))
+    }
+
+    fn written_in_let(&self, value: &V) -> bool {
+        if !value.truthy() {
+            return false;
+        }
+        let head = if value.get_opt("type").is_str("Chain") {
+            value.get_opt("chain").get_opt("0")
+        } else {
+            value.clone()
+        };
+        head.truthy()
+            && (head.get_opt("heldByLet").truthy()
+                || head.get_opt("_letCounted").truthy()
+                || !head.get_opt("_letKey").is_undefined()
+                || self.is_let_call_pos(&head.get_opt("loc")))
+    }
+
+    fn op_name_of(&self, call: &V) -> Result<Option<String>, JsError> {
+        let call_name = call.get_opt("name");
+        if !call_name.truthy() {
+            return Ok(None);
+        }
+        let call_ns = call.get_opt("namespace");
+        let effective_namespace = if call_ns.truthy() {
+            call_ns.clone()
+        } else {
+            V::object_from(vec![("searchOrder", self.program_search_order.clone())])
+        };
+        let mut candidate_names: Vec<String> = Vec::new();
+        if call_ns.truthy() {
+            let resolved = call_ns.get_opt("resolved");
+            if resolved.truthy() {
+                candidate_names.push(format!(
+                    "{}.{}",
+                    resolved.to_js_string(),
+                    call_name.to_js_string()
+                ));
+            }
+        }
+        if let Some(search_order) = effective_namespace.get_opt("searchOrder").elements() {
+            for ns in search_order {
+                candidate_names.push(format!(
+                    "{}.{}",
+                    ns.to_js_string(),
+                    call_name.to_js_string()
+                ));
+            }
+        }
+        for candidate in candidate_names {
+            if !candidate.is_empty() && self.op_spec(&candidate).is_some() {
+                return Ok(Some(self.registry.canonical_op_name(&candidate).to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn occurrence_of(&self, call: &V) -> Result<String, JsError> {
+        if let Some(op) = self.op_name_of(call)? {
+            let first = crate::migration::draw_key_effect_name(&op);
+            if first != op {
+                return Ok(first
+                    .rsplit_once('.')
+                    .map_or(first.as_str(), |(_, tail)| tail)
+                    .to_owned());
+            }
+        }
+        Ok(call.get_opt("name").to_js_string())
+    }
+
+    fn effect_values_of(&mut self, call: &V) -> Result<Vec<V>, JsError> {
+        let Some(op_name) = self.op_name_of(call)? else {
+            return Ok(Vec::new());
+        };
+        let Some(spec) = self.op_spec(&op_name) else {
+            return Ok(Vec::new());
+        };
+        let spec_args: &[Value] = match spec.get("args") {
+            Value::Array(a) => a,
+            _ => &[],
+        };
+        let raw_kw = call.get_opt("kwargs");
+        let kw = if raw_kw.truthy() {
+            let copy = raw_kw.spread();
+            let _ = aliases::resolve_param_aliases(self.registry, &op_name, &copy)?;
+            copy
+        } else {
+            V::Undefined
+        };
+        let call_args = call.get_opt("args");
+        let args_len = if call_args.is_array() {
+            call_args.get("length")?.to_number()
+        } else {
+            0.0
+        };
+        let mut pos_cursor = 0usize;
+        let by_index = !kw.truthy() || call.get_opt("positionalsByIndex").truthy();
+        let splat_limit = call
+            .get_opt("positionalsByIndex")
+            .get_opt("colorSplatLimit");
+        let splat_limit = if splat_limit.is_nullish() {
+            f64::INFINITY
+        } else {
+            splat_limit.to_number()
+        };
+        let mut splat_values: HashMap<String, V> = HashMap::new();
+        let mut out = Vec::new();
+        for (i, def) in spec_args.iter().enumerate() {
+            let def_name = def.get("name");
+            let arg_key = crate::js::value_to_property_key(def_name);
+            if by_index {
+                pos_cursor = i;
+            }
+            let kw_value = if kw.truthy() {
+                kw.get(&arg_key)?
+            } else {
+                V::Undefined
+            };
+            let from_keyword = kw.truthy() && !kw_value.is_undefined();
+            if (pos_cursor as f64) < splat_limit
+                && def.get("type").as_str() != Some("color")
+                && def_name.as_str() == Some("r")
+                && spec_args
+                    .get(i + 1)
+                    .is_some_and(|d| d.get("name").as_str() == Some("g"))
+                && spec_args
+                    .get(i + 2)
+                    .is_some_and(|d| d.get("name").as_str() == Some("b"))
+                && (pos_cursor as f64) < args_len
+            {
+                let positional = self.substitute(&call_args.get(&pos_cursor.to_string())?, &[])?;
+                if positional.get_opt("type").is_str("Color") {
+                    pos_cursor += 1;
+                    let rgb = iterate(&positional.get("value")?, None)?;
+                    for (j, name) in ["r", "g", "b"].iter().enumerate() {
+                        splat_values
+                            .insert((*name).to_owned(), rgb.get(j).cloned().unwrap_or_default());
+                    }
+                }
+            }
+            if !from_keyword
+                && let Some(value) = splat_values.get(&arg_key)
+                && !value.is_undefined()
+            {
+                continue;
+            }
+            let node = if from_keyword {
+                kw_value
+            } else if (pos_cursor as f64) < args_len {
+                let n = call_args.get(&pos_cursor.to_string())?;
+                pos_cursor += 1;
+                n
+            } else {
+                V::Undefined
+            };
+            if def.get("type").as_str() == Some("surface") && is_effect_value(&node)? {
+                out.push(node);
+            }
+        }
+        Ok(out)
+    }
+
+    fn mark_let_value(&mut self, node: &V) -> Result<(), JsError> {
+        let calls = if node.get_opt("type").is_str("Chain") {
+            node.get_opt("chain").elements().unwrap_or_default()
+        } else {
+            vec![node.clone()]
+        };
+        for c in calls {
+            if !c.get_opt("type").is_str("Call") || !c.get_opt("name").truthy() {
+                continue;
+            }
+            if !c.get_opt("_letCounted").truthy() && c.get_opt("_letKey").is_undefined() {
+                c.set("_letCounted", V::Bool(true))?;
+                let occ_name = self.occurrence_of(&c)?;
+                self.next_occurrence(occ_name);
+            }
+            for value in self.effect_values_of(&c)? {
+                self.mark_let_value(&value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn element_id(&mut self, id_node: &V, element: &V, args: &V) -> Result<(), JsError> {
+        if id_node.is_undefined() {
+            return Ok(());
+        }
+        let at = if id_node.get_opt("loc").truthy() {
+            id_node
+        } else {
+            element
+        };
+        let valid_id = if id_node.get_opt("type").is_str("String")
+            && id_node.get_opt("_varRef").is_undefined()
+        {
+            id_node
+                .get_opt("value")
+                .as_str()
+                .filter(|s| is_element_id(s))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let Some(id) = valid_id else {
+            self.push_diag(
+                "S001",
+                at,
+                Some(
+                    "_id: takes a string literal of letters, digits and '_' that starts with a letter"
+                        .to_owned(),
+                ),
+            )?;
+            return Ok(());
+        };
+        args.set("_id", V::str(&id))?;
+        if let V::Num(origin) = id_node.get_opt("_letIdOrigin") {
+            let origin_key = origin as usize;
+            if !self.let_id_uses.insert(origin_key) {
+                self.push_diag(
+                    "S011",
+                    at,
+                    Some(format!(
+                        "_id: \"{id}\" is in a 'let' value used more than once, so its uses would share one id"
+                    )),
+                )?;
+                return Ok(());
+            }
+        }
+        if let V::Obj(o) = args {
+            self.element_id_records.insert(
+                Rc::as_ptr(o) as usize,
+                ElementIdRecord { id, at: at.clone() },
+            );
+        }
+        Ok(())
+    }
+
+    fn reject_value_id(&mut self, node: &V) -> Result<(), JsError> {
+        if !node.truthy() {
+            return Ok(());
+        }
+        let id_node = node.get_opt("_id");
+        if !id_node.is_undefined() {
+            let at = if id_node.get_opt("loc").truthy() {
+                &id_node
+            } else {
+                node
+            };
+            self.push_diag(
+                "S001",
+                at,
+                Some(
+                    "_id: names a chain element, and a 'read()' or 'read3d()' passed as a value is not one"
+                        .to_owned(),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn settle_element_ids(&mut self, plans: &[V]) -> Result<(), JsError> {
+        fn collect_steps(node: &V, records: &HashMap<usize, ElementIdRecord>, out: &mut Vec<V>) {
+            match node {
+                V::Arr(items) => {
+                    let items = items.borrow().clone();
+                    for item in items {
+                        collect_steps(&item, records, out);
+                    }
+                }
+                V::Obj(obj) => {
+                    let chain = obj.borrow().get("chain").cloned();
+                    if let Some(V::Arr(steps)) = chain {
+                        for step in steps.borrow().iter() {
+                            if let V::Obj(args) = step.get_opt("args")
+                                && records.contains_key(&(Rc::as_ptr(&args) as usize))
+                            {
+                                out.push(step.clone());
+                            }
+                        }
+                    }
+                    let children: Vec<V> = ["then", "elif", "else", "body"]
+                        .iter()
+                        .filter_map(|key| obj.borrow().get(key).cloned())
+                        .collect();
+                    for child in children {
+                        collect_steps(&child, records, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut steps = Vec::new();
+        for plan in plans {
+            collect_steps(plan, &self.element_id_records, &mut steps);
+        }
+        let mut by_id: IndexMap<String, Vec<(V, V)>> = IndexMap::new();
+        for step in steps {
+            let V::Obj(args) = step.get_opt("args") else {
+                continue;
+            };
+            let Some(record) = self.element_id_records.get(&(Rc::as_ptr(&args) as usize)) else {
+                continue;
+            };
+            by_id
+                .entry(record.id.clone())
+                .or_default()
+                .push((step, record.at.clone()));
+        }
+        for (id, mut group) in by_id {
+            group.sort_by(|(a, _), (b, _)| {
+                let ta = match a.get_opt("temp") {
+                    V::Num(n) => n,
+                    _ => 0.0,
+                };
+                let tb = match b.get_opt("temp") {
+                    V::Num(n) => n,
+                    _ => 0.0,
+                };
+                ta.total_cmp(&tb)
+            });
+            for (step, at) in group.into_iter().skip(1) {
+                step.set("idDuplicate", V::Bool(true))?;
+                self.push_diag(
+                    "S010",
+                    &at,
+                    Some(format!(
+                        "Duplicate _id: \"{id}\": another element, compiled before this one, keeps it"
+                    )),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn count_let_elements(&mut self, var_name: &str, expr: &V) -> Result<(), JsError> {
         let ty = expr.get_opt("type");
         let is_effect_let = ty.is_str("Chain")
@@ -1539,12 +1959,26 @@ impl<'r> Validator<'r> {
         };
         let mut own = Vec::new();
         for call in calls {
-            if call.get_opt("type").is_str("Call") && call.get_opt("_letKey").is_undefined() {
-                let occurrence = self.next_occurrence(call.get_opt("name").to_js_string());
+            if !call.get_opt("type").is_str("Call") || !call.get_opt("name").truthy() {
+                continue;
+            }
+            if call.get_opt("_letKey").is_undefined() {
+                let occ_name = self.occurrence_of(&call)?;
+                let occurrence = self.next_occurrence(occ_name);
                 call.set("_letOccurrence", V::str(&occurrence))?;
                 call.set("_letKey", V::str(&let_key))?;
                 call.set("_letScope", V::str(&let_scope))?;
-                own.push(call);
+                own.push(call.clone());
+            } else if call.get_opt("letCallName").truthy() {
+                call.set("_letKey", V::str(&let_key))?;
+                call.set("_letScope", V::str(&let_scope))?;
+                if let V::Obj(o) = &call {
+                    o.borrow_mut().remove("_letName");
+                }
+                own.push(call.clone());
+            }
+            for value in self.effect_values_of(&call)? {
+                self.mark_let_value(&value)?;
             }
         }
         let mut names: HashSet<String> = HashSet::new();
@@ -1632,11 +2066,13 @@ impl<'r> Validator<'r> {
         &mut self,
         call: &V,
         original: &V,
+        held_by_let: bool,
     ) -> Result<Option<(String, String)>, JsError> {
-        if !call.get_opt("_letOccurrence").is_undefined() {
+        if held_by_let {
             return Ok(None);
         }
-        let occurrence = self.next_occurrence(call.get_opt("name").to_js_string());
+        let occ_name = self.occurrence_of(call)?;
+        let occurrence = self.next_occurrence(occ_name);
         let id = call.get_opt("kwargs").get_opt("_id");
         if id.get_opt("type").is_str("String")
             && id.get_opt("_varRef").is_undefined()
@@ -2582,7 +3018,7 @@ impl<'r> Validator<'r> {
                 if original.get("_skip")?.strict_equals(&V::Bool(true)) {
                     step_args.set("_skip", V::Bool(true))?;
                 }
-                keep_element_id(&original.get("_id")?, &step_args)?;
+                self.element_id(&original.get("_id")?, &original, &step_args)?;
                 current = self.builtin_step(ctx, "_read", step_args, V::Null, &original)?;
                 continue;
             }
@@ -2614,7 +3050,7 @@ impl<'r> Validator<'r> {
                 if original.get("_skip")?.strict_equals(&V::Bool(true)) {
                     step_args.set("_skip", V::Bool(true))?;
                 }
-                keep_element_id(&original.get("_id")?, &step_args)?;
+                self.element_id(&original.get("_id")?, &original, &step_args)?;
                 current = self.builtin_step(ctx, "_read3d", step_args, V::Null, &original)?;
                 continue;
             }
@@ -2639,7 +3075,7 @@ impl<'r> Validator<'r> {
                     continue;
                 }
                 let args = V::object_from(vec![("tex", surface)]);
-                keep_element_id(&original.get("_id")?, &args)?;
+                self.element_id(&original.get("_id")?, &original, &args)?;
                 current = self.builtin_step(ctx, "_write", args, current, &original)?;
                 continue;
             }
@@ -2665,7 +3101,7 @@ impl<'r> Validator<'r> {
                     continue;
                 }
                 let args = V::object_from(vec![("tex3d", tex3d), ("geo", geo)]);
-                keep_element_id(&original.get("_id")?, &args)?;
+                self.element_id(&original.get("_id")?, &original, &args)?;
                 current = self.builtin_step(ctx, "_write3d", args, current, &original)?;
                 continue;
             }
@@ -2813,7 +3249,12 @@ impl<'r> Validator<'r> {
             ctx.chain.push(step);
             return Ok(Some(V::num(idx)));
         }
-        let element_names = self.element_names(&call, original)?;
+        let held_by_let = original.get_opt("heldByLet").truthy()
+            || call.get_opt("heldByLet").truthy()
+            || !call.get_opt("_letKey").is_undefined()
+            || call.get_opt("_letCounted").truthy()
+            || self.is_let_call_pos(&original.get_opt("loc"));
+        let element_names = self.element_names(&call, original, held_by_let)?;
         let key_op = crate::migration::draw_key_effect_name(&op_name);
         let let_key: Option<String> = if call.get_opt("_letKey").is_undefined() {
             None
@@ -2829,7 +3270,14 @@ impl<'r> Validator<'r> {
                 let id_node = call.get_opt("kwargs").get_opt("_id");
                 self.let_key_name(&call, &id_node, original)?
             }
-            None => call.get_opt("_letOccurrence").to_js_string(),
+            None => {
+                let let_occ = call.get_opt("_letOccurrence");
+                if !let_occ.is_undefined() {
+                    let_occ.to_js_string()
+                } else {
+                    self.occurrence_of(&call)?
+                }
+            }
         };
         let mut element_seed: Option<u32> = None;
         let raw_call_kw = call.get("kwargs")?;
@@ -2868,9 +3316,22 @@ impl<'r> Validator<'r> {
         }
         let call_seed = element_seed.unwrap_or_else(|| self.scope_seed());
         let restarts_keys = element_seed.is_some();
-        let parent_absolute = self.value_absolute.last().copied().unwrap_or(false);
-        let absolute_key = !restarts_keys && (let_key.is_some() || parent_absolute);
-        let absolute_seed = restarts_keys || parent_absolute;
+        let parent_absolute = self
+            .value_absolute
+            .last()
+            .copied()
+            .unwrap_or(ValueAbsolute::None);
+        let absolute_key = !restarts_keys
+            && (let_key.is_some()
+                || parent_absolute == ValueAbsolute::Seed
+                || (held_by_let && parent_absolute == ValueAbsolute::Let));
+        let absolute_kind = if restarts_keys || parent_absolute == ValueAbsolute::Seed {
+            ValueAbsolute::Seed
+        } else if absolute_key {
+            ValueAbsolute::Let
+        } else {
+            ValueAbsolute::None
+        };
         let element_key = if restarts_keys {
             key_op.clone()
         } else if let Some(ref lk) = let_key {
@@ -2879,6 +3340,13 @@ impl<'r> Validator<'r> {
             format!("{parent_key}/e:{key_op}")
         } else {
             format!("{key_op}@{key_name}")
+        };
+        let element_key_here = if let_key.is_none() {
+            element_key.clone()
+        } else {
+            let raw_let_key_val = call.get_opt("_letKey");
+            let raw_let_key = raw_let_key_val.as_str().unwrap_or("");
+            Self::join_key(raw_let_key, &format!("{key_op}@{key_name}"))
         };
         let inherits = self.has_seed_directive || restarts_keys || self.in_own_seed();
         let mut authored_seeds: Vec<String> = Vec::new();
@@ -3041,8 +3509,9 @@ impl<'r> Validator<'r> {
                 &mut arg_sources,
                 call_seed,
                 restarts_keys,
-                absolute_seed,
+                absolute_kind,
                 &element_key,
+                &element_key_here,
             )?;
             if let Some(value) = resolved {
                 args.set(&arg_key, value)?;
@@ -3093,22 +3562,9 @@ impl<'r> Validator<'r> {
                 .set(&def_name, V::Bool(true))?;
         }
 
-        let mut id_duplicate = false;
         if kw.truthy() && !kw.get("_id")?.is_undefined() {
             let id_node = kw.get("_id")?;
-            keep_element_id(&id_node, &args)?;
-            if let Some(id) = args.get("_id")?.as_str()
-                && !self.seen_element_ids.insert(id.to_owned())
-            {
-                id_duplicate = true;
-                self.push_diag(
-                    "S010",
-                    &id_node,
-                    Some(format!(
-                        "Duplicate _id: \"{id}\": another element, compiled before this one, keeps it"
-                    )),
-                )?;
-            }
+            self.element_id(&id_node, &call, &args)?;
             seen.insert("_id".to_owned());
         }
 
@@ -3248,9 +3704,6 @@ impl<'r> Validator<'r> {
                 )?;
             }
         }
-        if id_duplicate {
-            step.set("idDuplicate", V::Bool(true))?;
-        }
         ctx.chain.push(step);
         Ok(Some(V::num(idx)))
     }
@@ -3273,8 +3726,9 @@ impl<'r> Validator<'r> {
         arg_sources: &mut Option<V>,
         call_seed: u32,
         restarts_keys: bool,
-        absolute_seed: bool,
+        absolute_kind: ValueAbsolute,
         element_key: &str,
+        element_key_here: &str,
     ) -> Result<Option<V>, JsError> {
         let ntype = if node.truthy() {
             node.get("type")?
@@ -3394,6 +3848,9 @@ impl<'r> Validator<'r> {
                     V::Null
                 };
                 // Handle Read nodes (the parser's node for read() calls).
+                if node.truthy() && (ntype.is_str("Read") || ntype.is_str("Read3D")) {
+                    self.reject_value_id(node)?;
+                }
                 if node.truthy() && ntype.is_str("Read") {
                     let surface = node.get("surface")?;
                     if surface.truthy() {
@@ -3409,8 +3866,21 @@ impl<'r> Validator<'r> {
                     surf = inline_surface;
                 } else if node.truthy() && ntype.is_str("Chain") {
                     let param_key = crate::migration::draw_key_param_name(op_name, arg_key);
-                    self.value_keys.push(format!("{element_key}/{param_key}"));
-                    self.value_absolute.push(absolute_seed);
+                    let in_let = self.written_in_let(node);
+                    let base_key = if in_let {
+                        element_key
+                    } else {
+                        element_key_here
+                    };
+                    let child_abs = if absolute_kind == ValueAbsolute::Seed {
+                        ValueAbsolute::Seed
+                    } else if in_let {
+                        absolute_kind
+                    } else {
+                        ValueAbsolute::None
+                    };
+                    self.value_keys.push(Self::join_key(base_key, &param_key));
+                    self.value_absolute.push(child_abs);
                     self.seed_scopes.push(call_seed);
                     self.seed_scope_own
                         .push(restarts_keys || self.in_own_seed());
@@ -3425,8 +3895,21 @@ impl<'r> Validator<'r> {
                     }
                 } else if node.truthy() && ntype.is_str("Call") {
                     let param_key = crate::migration::draw_key_param_name(op_name, arg_key);
-                    self.value_keys.push(format!("{element_key}/{param_key}"));
-                    self.value_absolute.push(absolute_seed);
+                    let in_let = self.written_in_let(node);
+                    let base_key = if in_let {
+                        element_key
+                    } else {
+                        element_key_here
+                    };
+                    let child_abs = if absolute_kind == ValueAbsolute::Seed {
+                        ValueAbsolute::Seed
+                    } else if in_let {
+                        absolute_kind
+                    } else {
+                        ValueAbsolute::None
+                    };
+                    self.value_keys.push(Self::join_key(base_key, &param_key));
+                    self.value_absolute.push(child_abs);
                     self.seed_scopes.push(call_seed);
                     self.seed_scope_own
                         .push(restarts_keys || self.in_own_seed());
@@ -3720,6 +4203,9 @@ impl<'r> Validator<'r> {
                 }
                 let mut value = V::Null;
                 let ref_type = if kind == "vol" { "VolRef" } else { "GeoRef" };
+                if node.truthy() && (ntype.is_str("Read") || ntype.is_str("Read3D")) {
+                    self.reject_value_id(node)?;
+                }
                 if node.truthy()
                     && ntype.is_str("Read3D")
                     && node.get("tex3d")?.truthy()
@@ -4455,6 +4941,7 @@ impl<'r> Validator<'r> {
             }
         }
         self.declare_vars_before(f64::INFINITY)?;
+        self.settle_element_ids(&plans)?;
         for plan in &plans {
             drop_marks(plan);
         }

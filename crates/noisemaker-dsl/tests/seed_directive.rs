@@ -336,3 +336,227 @@ fn call_seed_attaches_to_integer_functions_and_bare_seed() {
         );
     }
 }
+
+fn collect_noise_steps<'a>(plans: &'a [Value], out: &mut Vec<&'a Value>) {
+    for plan in plans {
+        if let Some(chain) = plan.get("chain").as_array() {
+            for step in chain {
+                if step.get("op").as_str() == Some("synth.noise") {
+                    out.push(step);
+                }
+            }
+        }
+        for key in ["then", "else"] {
+            if let Some(branch) = plan.get(key).as_array() {
+                collect_noise_steps(branch, out);
+            }
+        }
+        if let Some(elifs) = plan.get("elif").as_array() {
+            for e in elifs {
+                if let Some(branch) = e.get("then").as_array() {
+                    collect_noise_steps(branch, out);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn let_bound_chain_and_nested_value_seed_numbering_matches_reference() {
+    let mut reg = registry();
+
+    // 1. A let built by calling another let re-keys under the derived let without recounting.
+    let derived = compile_ok(
+        &reg,
+        "search synth\nseed 1\nlet a = noise()\nlet b = a(octaves: 2)\na().write(o0)\nb().write(o1)\nrender(o0)\n",
+    );
+    let mut derived_noises = Vec::new();
+    collect_noise_steps(
+        derived.get("plans").as_array().unwrap(),
+        &mut derived_noises,
+    );
+    assert_eq!(derived_noises.len(), 2);
+    assert_eq!(
+        derived_noises[0].get("args").get("seed"),
+        &Value::Number(rand_int_from(
+            draw_u32(1, "let:a/synth.noise@noise_1/seed/inherit"),
+            1,
+            100
+        ) as f64)
+    );
+    assert_eq!(
+        derived_noises[1].get("args").get("seed"),
+        &Value::Number(rand_int_from(
+            draw_u32(1, "let:b/synth.noise@noise_1/seed/inherit"),
+            1,
+            100
+        ) as f64)
+    );
+
+    // 2. An effect passed as a surface value inside a let is counted once at the let,
+    //    not recounted on each use, and emits no step occurrence/keyName.
+    let nested = compile_ok(
+        &reg,
+        "search synth, mixer\nseed 1\nlet c = blendMode(blendTex: noise())\nnoise().c().write(o0)\nnoise().c().write(o1)\nnoise().write(o2)\nrender(o0)\n",
+    );
+    let mut nested_noises = Vec::new();
+    collect_noise_steps(nested.get("plans").as_array().unwrap(), &mut nested_noises);
+    assert_eq!(nested_noises.len(), 5);
+    assert_eq!(nested_noises[0].get("occurrence").as_str(), Some("noise_2"));
+    assert_eq!(
+        nested_noises[0].get("args").get("seed"),
+        &Value::Number(
+            rand_int_from(draw_u32(1, "synth.noise@noise_2/seed/inherit"), 1, 100) as f64
+        )
+    );
+    assert!(nested_noises[1].get("occurrence").is_undefined());
+    assert!(nested_noises[1].get("keyName").is_undefined());
+    let expected_nested_let = rand_int_from(
+        draw_u32(
+            1,
+            "let:c/mixer.blendMode@blendMode_1/tex/e:synth.noise/seed/inherit",
+        ),
+        1,
+        100,
+    ) as f64;
+    assert_eq!(
+        nested_noises[1].get("args").get("seed"),
+        &Value::Number(expected_nested_let)
+    );
+    assert_eq!(nested_noises[2].get("occurrence").as_str(), Some("noise_3"));
+    assert_eq!(
+        nested_noises[2].get("args").get("seed"),
+        &Value::Number(
+            rand_int_from(draw_u32(1, "synth.noise@noise_3/seed/inherit"), 1, 100) as f64
+        )
+    );
+    assert!(nested_noises[3].get("occurrence").is_undefined());
+    assert_eq!(
+        nested_noises[3].get("args").get("seed"),
+        &Value::Number(expected_nested_let)
+    );
+    assert_eq!(nested_noises[4].get("occurrence").as_str(), Some("noise_4"));
+    assert_eq!(
+        nested_noises[4].get("args").get("seed"),
+        &Value::Number(
+            rand_int_from(draw_u32(1, "synth.noise@noise_4/seed/inherit"), 1, 100) as f64
+        )
+    );
+
+    // 3. A nested surface effect written inside a let keeps the let's scope inside an `if` branch.
+    let in_if = compile_ok(
+        &reg,
+        "search synth, mixer\nseed 1\nlet c = blendMode(blendTex: noise())\nnoise().c().write(o0)\nif (true) {\n    noise().c().write(o1)\n}\nrender(o0)\n",
+    );
+    let mut if_noises = Vec::new();
+    collect_noise_steps(in_if.get("plans").as_array().unwrap(), &mut if_noises);
+    assert_eq!(if_noises.len(), 4);
+    assert_eq!(
+        if_noises[1].get("args").get("seed"),
+        &Value::Number(expected_nested_let)
+    );
+    assert_eq!(
+        if_noises[3].get("args").get("seed"),
+        &Value::Number(expected_nested_let)
+    );
+
+    // 4. A surface effect written at the call site of a let draws under the call site's scope.
+    let callsite_if = compile_ok(
+        &reg,
+        "search synth, mixer\nseed 1\nlet b = blendMode()\nif (true) {\n    noise().b(blendTex: noise()).write(o0)\n} else {\n    noise().b(blendTex: noise()).write(o1)\n}\nrender(o0)\n",
+    );
+    let mut callsite_noises = Vec::new();
+    collect_noise_steps(
+        callsite_if.get("plans").as_array().unwrap(),
+        &mut callsite_noises,
+    );
+    assert_eq!(callsite_noises.len(), 4);
+    assert_eq!(
+        callsite_noises[1].get("args").get("seed"),
+        &Value::Number(rand_int_from(
+            draw_u32(
+                1,
+                "if_1/b0/let:b/mixer.blendMode@blendMode_1/tex/e:synth.noise/seed/inherit"
+            ),
+            1,
+            100
+        ) as f64)
+    );
+    assert_eq!(
+        callsite_noises[3].get("args").get("seed"),
+        &Value::Number(rand_int_from(
+            draw_u32(
+                1,
+                "if_1/b1/let:b/mixer.blendMode@blendMode_1/tex/e:synth.noise/seed/inherit"
+            ),
+            1,
+            100
+        ) as f64)
+    );
+
+    // 5. A let-bound chain with nested surface effects counts every element once at the let.
+    let chain_let = compile(
+        "search synth, mixer\nseed 1\nlet c = noise().blendMode(blendTex: noise())\nnoise().blendMode(blendTex: c).write(o0)\nnoise().blendMode(blendTex: c).write(o1)\nnoise().write(o2)\nrender(o0)\n",
+        &reg,
+    )
+    .unwrap();
+    let mut chain_noises = Vec::new();
+    collect_noise_steps(
+        chain_let.get("plans").as_array().unwrap(),
+        &mut chain_noises,
+    );
+    assert_eq!(chain_noises.len(), 7);
+    assert_eq!(chain_noises[0].get("occurrence").as_str(), Some("noise_3"));
+    assert_eq!(chain_noises[3].get("occurrence").as_str(), Some("noise_4"));
+    assert_eq!(chain_noises[6].get("occurrence").as_str(), Some("noise_5"));
+    assert_eq!(
+        chain_noises[6].get("args").get("seed"),
+        &Value::Number(
+            rand_int_from(draw_u32(1, "synth.noise@noise_5/seed/inherit"), 1, 100) as f64
+        )
+    );
+
+    // 6. A let counts positional surface effect values past a hex color that splats over r, g, b.
+    let splat_def = Value::from_json(
+        r#"{
+            "name": "SplatTex",
+            "func": "splatTex",
+            "namespace": "user",
+            "starter": false,
+            "globals": {
+                "r": { "type": "float", "default": 0, "min": 0, "max": 1, "uniform": "r" },
+                "g": { "type": "float", "default": 0, "min": 0, "max": 1, "uniform": "g" },
+                "b": { "type": "float", "default": 0, "min": 0, "max": 1, "uniform": "b" },
+                "tex": { "type": "surface", "default": "none", "uniform": "tex" }
+            },
+            "shaders": { "main": { "wgsl": "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" } },
+            "passes": [
+                { "name": "main", "program": "main", "inputs": { "inputTex": "inputTex", "tex": "tex" }, "outputs": { "fragColor": "outputTex" } }
+            ]
+        }"#,
+    )
+    .unwrap();
+    reg.register_portable_effect(&splat_def).unwrap();
+    // Pure-positional color splat (tex sits at slot 3 under by-index binding)
+    // and color splat with _id: keyword (where #804020 splats over r/g/b and
+    // noise() at positional 1 binds tex).
+    for splat_src in [
+        "search synth, user\nseed 1\nlet c = splatTex(#804020, 0, 0, noise())\nnoise().c(r: 0.5).write(o0)\nnoise().write(o1)\nrender(o0)\n",
+        "search synth, user\nseed 1\nlet c = splatTex(#804020, noise(), _id: \"sp\")\nnoise().c().write(o0)\nnoise().write(o1)\nrender(o0)\n",
+    ] {
+        let splat_let = compile_ok(&reg, splat_src);
+        let mut splat_noises = Vec::new();
+        collect_noise_steps(
+            splat_let.get("plans").as_array().unwrap(),
+            &mut splat_noises,
+        );
+        assert_eq!(splat_noises.len(), 3, "for:\n{splat_src}");
+        assert_eq!(splat_noises[2].get("occurrence").as_str(), Some("noise_3"));
+        assert_eq!(
+            splat_noises[2].get("args").get("seed"),
+            &Value::Number(
+                rand_int_from(draw_u32(1, "synth.noise@noise_3/seed/inherit"), 1, 100) as f64
+            )
+        );
+    }
+}

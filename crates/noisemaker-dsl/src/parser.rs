@@ -2497,7 +2497,18 @@ impl<'a> Parser<'a> {
             let t = self.peek()?;
             return Err(self.error_at("P001", "Expected expression after '='", t));
         }
-        let value = self.parse_arg()?.node;
+        let (at_line, at_col) = {
+            let at = self.peek()?;
+            (at.line, at.col)
+        };
+        let mut value = self.parse_arg()?.node;
+        // An element id's diagnostics point at its value, whatever its form.
+        if key == "_id"
+            && let Value::Object(ref mut map) = value
+            && !map.get("loc").is_some_and(Value::is_truthy)
+        {
+            map.insert("loc", loc_value(at_line, at_col));
+        }
         obj.insert(key, value);
         Ok(())
     }

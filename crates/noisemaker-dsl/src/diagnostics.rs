@@ -180,6 +180,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Duplicate element _id",
     },
     DiagnosticInfo {
+        code: "S011",
+        stage: "semantic",
+        severity: "error",
+        message: "Element id in a let value used more than once",
+    },
+    DiagnosticInfo {
         code: "S012",
         stage: "semantic",
         severity: "error",

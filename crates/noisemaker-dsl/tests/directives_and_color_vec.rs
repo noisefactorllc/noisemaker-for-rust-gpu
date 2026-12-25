@@ -1,5 +1,5 @@
-//! Program `gamut` and `migration` directives (Gap A) and `vec3`/`vec4` color
-//! constructor expressions, direct and via `let` bindings (Gap E).
+//! Program `gamut` and `migration` directives and `vec3`/`vec4` color
+//! constructor expressions, direct and via `let` bindings.
 
 use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
 use noisemaker_dsl::diagnostics;
@@ -50,9 +50,15 @@ fn diag_codes(reg: &Registry, src: &str) -> Vec<String> {
 #[test]
 fn diagnostics_table_includes_p012_and_p013() {
     let p012 = diagnostics::lookup("P012").expect("P012 diagnostic info");
-    assert_eq!((p012.stage, p012.severity, p012.message), ("parser", "error", "Invalid gamut directive"));
+    assert_eq!(
+        (p012.stage, p012.severity, p012.message),
+        ("parser", "error", "Invalid gamut directive")
+    );
     let p013 = diagnostics::lookup("P013").expect("P013 diagnostic info");
-    assert_eq!((p013.stage, p013.severity, p013.message), ("parser", "error", "Invalid migration directive"));
+    assert_eq!(
+        (p013.stage, p013.severity, p013.message),
+        ("parser", "error", "Invalid migration directive")
+    );
 }
 
 #[test]
@@ -64,16 +70,34 @@ fn gamut_and_migration_directives_parse_validate_compile_and_unparse() {
         let src = format!("search synth\nmigration {rev}\nnoise(speed: 1).write(o0)\nrender(o0)\n");
         let tokens = lex(&src).unwrap();
         let ast = parse_with_options(&tokens, &reg, &ParseOptions::default()).unwrap();
-        assert_eq!(ast.get("migration").get("value"), &Value::Number(f64::from(rev)));
-        assert_eq!(ast.get("migration").get("loc").get("line"), &Value::Number(2.0));
-        assert_eq!(ast.get("migration").get("loc").get("col"), &Value::Number(1.0));
+        assert_eq!(
+            ast.get("migration").get("value"),
+            &Value::Number(f64::from(rev))
+        );
+        assert_eq!(
+            ast.get("migration").get("loc").get("line"),
+            &Value::Number(2.0)
+        );
+        assert_eq!(
+            ast.get("migration").get("loc").get("col"),
+            &Value::Number(1.0)
+        );
 
         let compiled = compile_ok(&reg, &src);
         assert_eq!(compiled.get("migration"), &Value::Number(f64::from(rev)));
         assert!(compiled.get("gamut").is_undefined());
 
-        let unparsed = unparse(&compiled, &Value::Undefined, &UnparseOptions::default(), &reg).unwrap();
-        assert!(unparsed.contains(&format!("migration {rev}")), "unparsed missing migration:\n{unparsed}");
+        let unparsed = unparse(
+            &compiled,
+            &Value::Undefined,
+            &UnparseOptions::default(),
+            &reg,
+        )
+        .unwrap();
+        assert!(
+            unparsed.contains(&format!("migration {rev}")),
+            "unparsed missing migration:\n{unparsed}"
+        );
         let reparsed = compile_ok(&reg, &unparsed);
         assert_eq!(reparsed.get("migration"), &Value::Number(f64::from(rev)));
     }
@@ -82,7 +106,10 @@ fn gamut_and_migration_directives_parse_validate_compile_and_unparse() {
     let gamut_src = "search synth\ngamut p3\nsolid(color: #3399e6).write(o0)\nrender(o0)\n";
     let tokens = lex(gamut_src).unwrap();
     let ast = parse_with_options(&tokens, &reg, &ParseOptions::default()).unwrap();
-    assert_eq!(ast.get("gamut").get("value"), &Value::String("p3".to_owned()));
+    assert_eq!(
+        ast.get("gamut").get("value"),
+        &Value::String("p3".to_owned())
+    );
     assert_eq!(ast.get("gamut").get("loc").get("line"), &Value::Number(2.0));
     assert_eq!(ast.get("gamut").get("loc").get("col"), &Value::Number(1.0));
 
@@ -92,27 +119,77 @@ fn gamut_and_migration_directives_parse_validate_compile_and_unparse() {
     let graph = compile_graph(gamut_src, &reg, &CompileOptions::default()).unwrap();
     assert_eq!(graph.get("gamut"), &Value::String("p3".to_owned()));
 
-    let unparsed = unparse(&compiled, &Value::Undefined, &UnparseOptions::default(), &reg).unwrap();
-    assert!(unparsed.contains("gamut p3"), "unparsed missing gamut p3:\n{unparsed}");
+    let unparsed = unparse(
+        &compiled,
+        &Value::Undefined,
+        &UnparseOptions::default(),
+        &reg,
+    )
+    .unwrap();
+    assert!(
+        unparsed.contains("gamut p3"),
+        "unparsed missing gamut p3:\n{unparsed}"
+    );
 
     // Combined directives preserve AST & validated member order (`seed`, `gamut`, `migration`, `shaders`)
     // and unparse in canonical order (`search`, `shaders`, `migration`, `gamut`, `seed`).
-    let combo = "search synth\nseed 42\nmigration 9\ngamut p3\nnoise(speed: 1).write(o0)\nrender(o0)\n";
+    let combo =
+        "search synth\nseed 42\nmigration 9\ngamut p3\nnoise(speed: 1).write(o0)\nrender(o0)\n";
     let tokens = lex(combo).unwrap();
     let ast = parse_with_options(&tokens, &reg, &ParseOptions::default()).unwrap();
-    let ast_keys: Vec<&str> = ast.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(ast_keys, vec!["type", "plans", "render", "seed", "gamut", "migration", "namespace"]);
-
-    let compiled = compile_ok(&reg, combo);
-    let val_keys: Vec<&str> = compiled.as_object().unwrap().keys().map(String::as_str).collect();
+    let ast_keys: Vec<&str> = ast
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        val_keys,
-        vec!["plans", "diagnostics", "render", "vars", "searchNamespaces", "seed", "gamut", "migration", "draws"]
+        ast_keys,
+        vec![
+            "type",
+            "plans",
+            "render",
+            "seed",
+            "gamut",
+            "migration",
+            "namespace"
+        ]
     );
 
-    let unparsed = unparse(&compiled, &Value::Undefined, &UnparseOptions::default(), &reg).unwrap();
+    let compiled = compile_ok(&reg, combo);
+    let val_keys: Vec<&str> = compiled
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        val_keys,
+        vec![
+            "plans",
+            "diagnostics",
+            "render",
+            "vars",
+            "searchNamespaces",
+            "seed",
+            "gamut",
+            "migration",
+            "draws"
+        ]
+    );
+
+    let unparsed = unparse(
+        &compiled,
+        &Value::Undefined,
+        &UnparseOptions::default(),
+        &reg,
+    )
+    .unwrap();
     let header: Vec<&str> = unparsed.lines().take(4).collect();
-    assert_eq!(header, vec!["search synth", "migration 9", "gamut p3", "seed 42"]);
+    assert_eq!(
+        header,
+        vec!["search synth", "migration 9", "gamut p3", "seed 42"]
+    );
 }
 
 #[test]
@@ -121,11 +198,26 @@ fn gamut_and_migration_directive_errors_match_reference() {
 
     // Gamut P012 errors
     for (src, substr) in [
-        ("gamut p3\nsearch synth\nnoise().write(o0)\n", "'gamut' directive must follow the search directive"),
-        ("search synth\ngamut p3\ngamut p3\nnoise().write(o0)\n", "Only one gamut directive is allowed per program"),
-        ("search synth\nnoise().write(o0)\ngamut p3\n", "'gamut' directive must appear before other statements"),
-        ("search synth\ngamut srgb\nnoise().write(o0)\n", "The gamut must be p3"),
-        ("search synth\ngamut 3\nnoise().write(o0)\n", "The gamut must be p3"),
+        (
+            "gamut p3\nsearch synth\nnoise().write(o0)\n",
+            "'gamut' directive must follow the search directive",
+        ),
+        (
+            "search synth\ngamut p3\ngamut p3\nnoise().write(o0)\n",
+            "Only one gamut directive is allowed per program",
+        ),
+        (
+            "search synth\nnoise().write(o0)\ngamut p3\n",
+            "'gamut' directive must appear before other statements",
+        ),
+        (
+            "search synth\ngamut srgb\nnoise().write(o0)\n",
+            "The gamut must be p3",
+        ),
+        (
+            "search synth\ngamut 3\nnoise().write(o0)\n",
+            "The gamut must be p3",
+        ),
     ] {
         let (code, msg) = parse_err(&reg, src);
         assert_eq!(code, "P012", "expected P012 for {src}, got {code}: {msg}");
@@ -134,13 +226,34 @@ fn gamut_and_migration_directive_errors_match_reference() {
 
     // Migration P013 errors
     for (src, substr) in [
-        ("migration 9\nsearch synth\nnoise().write(o0)\n", "'migration' directive must follow the search directive"),
-        ("search synth\nmigration 1\nmigration 2\nnoise().write(o0)\n", "Only one migration directive is allowed per program"),
-        ("search synth\nnoise().write(o0)\nmigration 9\n", "'migration' directive must appear before other statements"),
-        ("search synth\nmigration 0\nnoise().write(o0)\n", "The migration revision must be a whole number from 1 to 4294967295"),
-        ("search synth\nmigration 4294967296\nnoise().write(o0)\n", "The migration revision must be a whole number from 1 to 4294967295"),
-        ("search synth\nmigration 1.5\nnoise().write(o0)\n", "The migration revision must be a whole number from 1 to 4294967295"),
-        ("search synth\nmigration foo\nnoise().write(o0)\n", "The migration revision must be a whole number from 1 to 4294967295"),
+        (
+            "migration 9\nsearch synth\nnoise().write(o0)\n",
+            "'migration' directive must follow the search directive",
+        ),
+        (
+            "search synth\nmigration 1\nmigration 2\nnoise().write(o0)\n",
+            "Only one migration directive is allowed per program",
+        ),
+        (
+            "search synth\nnoise().write(o0)\nmigration 9\n",
+            "'migration' directive must appear before other statements",
+        ),
+        (
+            "search synth\nmigration 0\nnoise().write(o0)\n",
+            "The migration revision must be a whole number from 1 to 4294967295",
+        ),
+        (
+            "search synth\nmigration 4294967296\nnoise().write(o0)\n",
+            "The migration revision must be a whole number from 1 to 4294967295",
+        ),
+        (
+            "search synth\nmigration 1.5\nnoise().write(o0)\n",
+            "The migration revision must be a whole number from 1 to 4294967295",
+        ),
+        (
+            "search synth\nmigration foo\nnoise().write(o0)\n",
+            "The migration revision must be a whole number from 1 to 4294967295",
+        ),
     ] {
         let (code, msg) = parse_err(&reg, src);
         assert_eq!(code, "P013", "expected P013 for {src}, got {code}: {msg}");
@@ -162,10 +275,7 @@ fn color_vec3_and_vec4_arguments_direct_and_via_let() {
         .as_array()
         .unwrap()[0]
         .get("args");
-    assert_eq!(
-        args1.get("color").to_json().unwrap(),
-        "[0.1,0.2,0.3]"
-    );
+    assert_eq!(args1.get("color").to_json().unwrap(), "[0.1,0.2,0.3]");
 
     // Direct vec4 on 3-component-default color parameter preserves all 4 components
     let c2 = compile_ok(
@@ -177,10 +287,7 @@ fn color_vec3_and_vec4_arguments_direct_and_via_let() {
         .as_array()
         .unwrap()[0]
         .get("args");
-    assert_eq!(
-        args2.get("color").to_json().unwrap(),
-        "[0.1,0.2,0.3,0.4]"
-    );
+    assert_eq!(args2.get("color").to_json().unwrap(), "[0.1,0.2,0.3,0.4]");
 
     // Via `let` bindings (both vec3 and vec4, including nested scalar let)
     let c3 = compile_ok(
@@ -214,7 +321,10 @@ fn color_vec3_and_vec4_arguments_direct_and_via_let() {
         "search synth\nsolid(color: vec3(r: 0.1, g: 0.2, b: 0.3)).write(o0)\nrender(o0)\n",
     ] {
         let codes = diag_codes(&reg, bad);
-        assert!(codes.iter().any(|c| c == "S002"), "expected S002 for {bad}, got {codes:?}");
+        assert!(
+            codes.iter().any(|c| c == "S002"),
+            "expected S002 for {bad}, got {codes:?}"
+        );
     }
 
     // Non-number element inside vec3/vec4 color emits S002 and substitutes 0 for that component.
@@ -259,7 +369,13 @@ fn gamut_and_migration_call_syntax_and_directive_comments() {
     // Leading comments above migration and gamut directives survive unparse round-trip.
     let commented = "search synth\n// mig note\nmigration 9\n// gamut note\ngamut p3\nsolid(color: #808080).write(o0)\nrender(o0)\n";
     let compiled = compile_ok(&reg, commented);
-    let unparsed = unparse(&compiled, &Value::Undefined, &UnparseOptions::default(), &reg).unwrap();
+    let unparsed = unparse(
+        &compiled,
+        &Value::Undefined,
+        &UnparseOptions::default(),
+        &reg,
+    )
+    .unwrap();
     let header: Vec<&str> = unparsed.lines().take(5).collect();
     assert_eq!(
         header,

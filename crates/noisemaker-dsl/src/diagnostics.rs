@@ -102,6 +102,18 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Invalid seed directive",
     },
     DiagnosticInfo {
+        code: "P012",
+        stage: "parser",
+        severity: "error",
+        message: "Invalid gamut directive",
+    },
+    DiagnosticInfo {
+        code: "P013",
+        stage: "parser",
+        severity: "error",
+        message: "Invalid migration directive",
+    },
+    DiagnosticInfo {
         code: "P014",
         stage: "parser",
         severity: "error",

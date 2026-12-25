@@ -127,6 +127,10 @@ pub fn parse_with_options(
         program_shaders: None,
         // Optional `seed` directive (uint32 program seed)
         program_seed: None,
+        // Optional `gamut` directive (`gamut p3`)
+        program_gamut: None,
+        // Optional `migration` directive (forward migration revision)
+        program_migration: None,
         // Program namespace starts empty - must be set by search directive
         program_namespace_imports: Vec::new(),
         program_namespace_default: Value::Null,
@@ -382,6 +386,8 @@ struct Parser<'a> {
     program_search_order: Option<Vec<String>>,
     program_shaders: Option<Value>,
     program_seed: Option<Value>,
+    program_gamut: Option<Value>,
+    program_migration: Option<Value>,
     program_namespace_imports: Vec<Value>,
     program_namespace_default: Value,
     registry: &'a Registry,
@@ -1111,6 +1117,122 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `isGamutDirectiveStart()`: `gamut` begins the gamut directive only where
+    /// a statement could not begin, as `seed` does.
+    fn is_gamut_directive_start(&self) -> bool {
+        let Ok(t) = self.peek() else {
+            return false;
+        };
+        if t.kind != TokenType::Ident || t.lexeme != "gamut" {
+            return false;
+        }
+        let next = self.type_at(self.current + 1);
+        next != Some(TokenType::LParen) && next != Some(TokenType::Dot)
+    }
+
+    /// `parseGamutDirective()`: `gamut p3`.
+    fn parse_gamut_directive(&mut self, has_statements: bool) -> PResult<()> {
+        let t = self.advance(); // consume 'gamut'
+        if self.program_gamut.is_some() {
+            return Err(self.error_at(
+                "P012",
+                "Only one gamut directive is allowed per program",
+                t,
+            ));
+        }
+        if has_statements {
+            return Err(self.error_at(
+                "P012",
+                "'gamut' directive must appear before other statements",
+                t,
+            ));
+        }
+        if self.program_search_order.is_none() {
+            return Err(self.error_at(
+                "P012",
+                "'gamut' directive must follow the search directive",
+                t,
+            ));
+        }
+        let value_token = self.peek()?;
+        if value_token.kind != TokenType::Ident || value_token.lexeme != "p3" {
+            return Err(self.error_at("P012", "The gamut must be p3", value_token));
+        }
+        self.advance();
+        self.program_gamut = Some(node(vec![
+            ("value", "p3".into()),
+            ("loc", loc_value(t.line, t.col)),
+        ]));
+        while self.peek()?.kind == TokenType::Semicolon {
+            self.advance();
+        }
+        Ok(())
+    }
+
+    /// `isMigrationDirectiveStart()`: `migration` begins the migration directive
+    /// only where a statement could not begin, as `seed` does.
+    fn is_migration_directive_start(&self) -> bool {
+        let Ok(t) = self.peek() else {
+            return false;
+        };
+        if t.kind != TokenType::Ident || t.lexeme != "migration" {
+            return false;
+        }
+        let next = self.type_at(self.current + 1);
+        next != Some(TokenType::LParen) && next != Some(TokenType::Dot)
+    }
+
+    /// `parseMigrationDirective()`: `migration <revision>` (`1..=4294967295`).
+    fn parse_migration_directive(&mut self, has_statements: bool) -> PResult<()> {
+        let t = self.advance(); // consume 'migration'
+        if self.program_migration.is_some() {
+            return Err(self.error_at(
+                "P013",
+                "Only one migration directive is allowed per program",
+                t,
+            ));
+        }
+        if has_statements {
+            return Err(self.error_at(
+                "P013",
+                "'migration' directive must appear before other statements",
+                t,
+            ));
+        }
+        if self.program_search_order.is_none() {
+            return Err(self.error_at(
+                "P013",
+                "'migration' directive must follow the search directive",
+                t,
+            ));
+        }
+        let value_token = self.peek()?;
+        let parsed = if value_token.kind == TokenType::Number
+            && !value_token.lexeme.is_empty()
+            && value_token.lexeme.bytes().all(|b| b.is_ascii_digit())
+        {
+            value_token.lexeme.parse::<u32>().ok().filter(|&v| v >= 1)
+        } else {
+            None
+        };
+        let Some(value) = parsed else {
+            return Err(self.error_at(
+                "P013",
+                "The migration revision must be a whole number from 1 to 4294967295",
+                value_token,
+            ));
+        };
+        self.advance();
+        self.program_migration = Some(node(vec![
+            ("value", Value::Number(f64::from(value))),
+            ("loc", loc_value(t.line, t.col)),
+        ]));
+        while self.peek()?.kind == TokenType::Semicolon {
+            self.advance();
+        }
+        Ok(())
+    }
+
     /// `parseSearchDirective()`: `search ns1, ns2, ns3`.
     fn parse_search_directive(&mut self) -> PResult<()> {
         if self.program_search_order.is_some() {
@@ -1221,16 +1343,28 @@ impl<'a> Parser<'a> {
                 keep_directive_comments("search", leading_comments);
                 continue;
             }
-            if self.is_shaders_directive_start() {
-                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
-                self.parse_shaders_directive(has_statements)?;
-                keep_directive_comments("shaders", leading_comments);
-                continue;
-            }
             if self.is_seed_directive_start() {
                 let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_seed_directive(has_statements)?;
                 keep_directive_comments("seed", leading_comments);
+                continue;
+            }
+            if self.is_gamut_directive_start() {
+                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+                self.parse_gamut_directive(has_statements)?;
+                keep_directive_comments("gamut", leading_comments);
+                continue;
+            }
+            if self.is_migration_directive_start() {
+                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+                self.parse_migration_directive(has_statements)?;
+                keep_directive_comments("migration", leading_comments);
+                continue;
+            }
+            if self.is_shaders_directive_start() {
+                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+                self.parse_shaders_directive(has_statements)?;
+                keep_directive_comments("shaders", leading_comments);
                 continue;
             }
             if self.peek()?.kind == TokenType::Render {
@@ -1289,6 +1423,12 @@ impl<'a> Parser<'a> {
         ]);
         if let Some(seed) = self.program_seed.clone() {
             program.insert("seed", seed);
+        }
+        if let Some(gamut) = self.program_gamut.clone() {
+            program.insert("gamut", gamut);
+        }
+        if let Some(migration) = self.program_migration.clone() {
+            program.insert("migration", migration);
         }
         if let Some(shaders) = self.program_shaders.clone() {
             program.insert("shaders", shaders);

@@ -2218,9 +2218,13 @@ pub fn unparse(
         Ok(())
     };
 
-    // Add search directive (and optional shaders/seed directives) if present
+    // Add search directive (and optional shaders/migration/gamut/seed directives) if present
     let shaders_val = get(compiled, "shaders")?;
     let has_shaders = !shaders_val.is_undefined() && !shaders_val.is_null();
+    let migration_val = get(compiled, "migration")?;
+    let has_migration = !migration_val.is_undefined() && !migration_val.is_null();
+    let gamut_val = get(compiled, "gamut")?;
+    let has_gamut = !gamut_val.is_undefined() && !gamut_val.is_null();
     let seed_val = get(compiled, "seed")?;
     let has_seed = !seed_val.is_undefined() && !seed_val.is_null();
     if greater_than_zero(&member(&search_namespaces, "length"))?
@@ -2239,15 +2243,39 @@ pub fn unparse(
                 format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
             )?;
         }
+        if has_migration {
+            write_directive(
+                "migration",
+                format!("migration {}", to_string(&migration_val)?),
+            )?;
+        }
+        if has_gamut {
+            write_directive(
+                "gamut",
+                format!("gamut {}", gamut_val.as_str().unwrap_or_default()),
+            )?;
+        }
         if has_seed {
             write_directive("seed", format!("seed {}", to_string(&seed_val)?))?;
         }
         lines.push(String::new()); // First blank line after header directives
-    } else if has_shaders || has_seed {
+    } else if has_shaders || has_migration || has_gamut || has_seed {
         if has_shaders {
             write_directive(
                 "shaders",
                 format!("shaders {}", shaders_val.as_str().unwrap_or_default()),
+            )?;
+        }
+        if has_migration {
+            write_directive(
+                "migration",
+                format!("migration {}", to_string(&migration_val)?),
+            )?;
+        }
+        if has_gamut {
+            write_directive(
+                "gamut",
+                format!("gamut {}", gamut_val.as_str().unwrap_or_default()),
             )?;
         }
         if has_seed {

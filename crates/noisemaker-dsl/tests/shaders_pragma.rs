@@ -127,19 +127,31 @@ fn edition_integer_arguments_round_after_drawing() {
 #[test]
 fn edition_blend_input_connects_the_nested_effect_under_either_spelling() {
     let reg = Registry::with_catalog();
-    for (edition, input) in [
-        ("shaders 1.0\n", "blendTex: cell()"),
-        ("shaders 1.0\n", "tex: cell()"),
-        ("shaders 1.0\n", "tex: read(o1), blendTex: cell()"),
-        ("shaders 1.0\n", "blendTex: cell(), tex: read(o1)"),
-        ("", "blendTex: cell()"),
+    for (edition, mixer, input) in [
+        ("shaders 1.0\n", "blendMode", "blendTex: cell(), mix: 3"),
+        ("shaders 1.0\n", "blendMode", "tex: cell(), mix: 3"),
+        (
+            "shaders 1.0\n",
+            "blendMode",
+            "tex: read(o1), blendTex: cell(), mix: 3",
+        ),
+        (
+            "shaders 1.0\n",
+            "blendMode",
+            "blendTex: cell(), tex: read(o1), mix: 3",
+        ),
+        ("", "blendMode", "blendTex: cell(), mix: 3"),
+        ("shaders 1.0\n", "alphaMask", "blendTex: cell()"),
     ] {
         let src = format!(
-            "search synth, mixer\n{edition}cell().blendMode({input}, mix: 3).write(o0)\nrender(o0)\n"
+            "search synth, mixer\n{edition}cell().{mixer}({input}).write(o0)\nrender(o0)\n"
         );
         let graph = compile_graph(&src, &reg, &CompileOptions::default()).unwrap();
         let blend = graph.get("passes").at(2);
-        assert_eq!(blend.get("effectKey").as_str(), Some("mixer.blendMode"));
+        assert_eq!(
+            blend.get("effectKey").as_str(),
+            Some(format!("mixer.{mixer}").as_str())
+        );
         let inputs = blend.get("inputs");
         assert_eq!(inputs.get("inputTex").as_str(), Some("node_0_out"));
         assert_eq!(inputs.get("tex").as_str(), Some("node_1_out"));

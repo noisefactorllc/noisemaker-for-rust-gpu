@@ -38,7 +38,6 @@ pub(crate) fn resolve_param_aliases(
     // A graph can use an isolated edition whose blend input predates the rename.
     // Translate the current spelling only when the selected spec needs it.
     if is_legacy_1x
-        && op_name == "mixer.blendMode"
         && let Some(args) = registry
             .ops
             .get(op_name)

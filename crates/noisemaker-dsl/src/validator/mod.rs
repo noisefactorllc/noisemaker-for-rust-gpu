@@ -22,6 +22,7 @@ pub mod aliases;
 pub mod enum_paths;
 pub mod func_syntax;
 mod heap;
+mod parts;
 mod randomize;
 #[cfg(test)]
 mod reference_tests;
@@ -87,6 +88,7 @@ const SURFACE_PASSTHROUGH_CALLS: &[&str] = &["read"];
 const MAX_AUTOMATION_DEPTH: i64 = 8;
 
 struct ElementIdRecord {
+    scope: String,
     id: String,
     at: V,
 }
@@ -189,6 +191,7 @@ fn drop_marks(node: &V) {
                 obj.borrow_mut().remove("_letOccurrence");
                 obj.borrow_mut().remove("_letKey");
                 obj.borrow_mut().remove("_letScope");
+                obj.borrow_mut().remove("_letBody");
                 obj.borrow_mut().remove("_letName");
                 obj.borrow_mut().remove("_letCounted");
             }
@@ -754,6 +757,7 @@ pub fn validate_with_hooks(
         has_seed_directive,
         draws: has_seed_directive,
         compile_decisions: Vec::new(),
+        parts: parts::Parts::default(),
         key_scope: Vec::new(),
         if_count: 0,
         seed_scopes: Vec::new(),
@@ -776,6 +780,7 @@ pub fn validate_with_hooks(
         let_declarations: HashMap::new(),
         let_names: HashMap::new(),
         let_call_positions: HashSet::new(),
+        reported_let_names: HashSet::new(),
         let_id_origins: 0,
         authored_ids,
         named_elements: HashSet::new(),
@@ -837,6 +842,7 @@ pub struct Validator<'r> {
     /// `true` when the program performed any seeded draw (including seed inheritance).
     draws: bool,
     compile_decisions: Vec<V>,
+    parts: parts::Parts,
     /// Active key-scope segments (e.g. `if_1/b0`).
     key_scope: Vec<String>,
     if_count: usize,
@@ -877,6 +883,7 @@ pub struct Validator<'r> {
     let_names: HashMap<String, HashSet<String>>,
     /// Source positions of calls written inside a `let`, at any depth.
     let_call_positions: HashSet<(i64, i64)>,
+    reported_let_names: HashSet<((i64, i64), String)>,
     let_id_origins: usize,
     authored_ids: HashSet<String>,
     named_elements: HashSet<String>,
@@ -1244,6 +1251,7 @@ impl<'r> Validator<'r> {
                     "_letOccurrence",
                     "_letKey",
                     "_letScope",
+                    "_letBody",
                     "_letName",
                     "_letCounted",
                 ] {
@@ -1458,6 +1466,7 @@ impl<'r> Validator<'r> {
             "_letOccurrence",
             "_letKey",
             "_letScope",
+            "_letBody",
             "_letName",
             "_letCounted",
         ] {
@@ -1501,7 +1510,7 @@ impl<'r> Validator<'r> {
                     )),
                 )?;
             }
-            self.count_let_elements(&name, &expr)?;
+            self.count_let_elements(&name, &expr, None)?;
         } else if contains_random(&expr) {
             let key = self.let_key_of(&name, "value");
             expr = self.resolve_random_at(&expr, &key, self.scope_seed(), false, false)?;
@@ -1596,6 +1605,32 @@ impl<'r> Validator<'r> {
             .filter_map(|v| v.get_opt("name").as_str().map(str::to_owned))
             .collect();
         Ok(())
+    }
+
+    fn element_seed(&mut self, node: &V, original: &V, at: &V) -> Result<Option<u32>, JsError> {
+        if node.is_undefined() {
+            return Ok(None);
+        }
+        if contains_random(node) {
+            self.push_diag(
+                "S013",
+                original,
+                Some("A random call cannot set _seed: it must be a literal".into()),
+            )?;
+        } else if node.get_opt("type").is_str("Number")
+            && let V::Num(n) = node.get_opt("value")
+            && n.fract() == 0.0
+            && (0.0..=4_294_967_295.0).contains(&n)
+        {
+            return Ok(Some(n as u32));
+        } else {
+            self.push_diag(
+                "S012",
+                at,
+                Some("_seed must be a whole number from 0 to 4294967295".into()),
+            )?;
+        }
+        Ok(None)
     }
 
     fn scope_seed(&self) -> u32 {
@@ -1972,7 +2007,11 @@ impl<'r> Validator<'r> {
         if let V::Obj(o) = args {
             self.element_id_records.insert(
                 Rc::as_ptr(o) as usize,
-                ElementIdRecord { id, at: at.clone() },
+                ElementIdRecord {
+                    id,
+                    at: at.clone(),
+                    scope: self.parts.id_scope(),
+                },
             );
         }
         Ok(())
@@ -2037,7 +2076,7 @@ impl<'r> Validator<'r> {
         for plan in plans {
             collect_steps(plan, &self.element_id_records, &mut steps);
         }
-        let mut by_id: IndexMap<String, Vec<(V, V)>> = IndexMap::new();
+        let mut by_id: IndexMap<(String, String), Vec<(V, V)>> = IndexMap::new();
         for step in steps {
             let V::Obj(args) = step.get_opt("args") else {
                 continue;
@@ -2045,12 +2084,15 @@ impl<'r> Validator<'r> {
             let Some(record) = self.element_id_records.get(&(Rc::as_ptr(&args) as usize)) else {
                 continue;
             };
+            if !record.scope.is_empty() {
+                step.set("idScope", V::str(&record.scope))?;
+            }
             by_id
-                .entry(record.id.clone())
+                .entry((record.scope.clone(), record.id.clone()))
                 .or_default()
                 .push((step, record.at.clone()));
         }
-        for (id, mut group) in by_id {
+        for ((_, id), mut group) in by_id {
             group.sort_by(|(a, _), (b, _)| {
                 let ta = match a.get_opt("temp") {
                     V::Num(n) => n,
@@ -2086,9 +2128,22 @@ impl<'r> Validator<'r> {
                 ))
     }
 
-    fn count_let_elements(&mut self, var_name: &str, expr: &V) -> Result<(), JsError> {
+    // Repeated uses share the source position of the same let declaration.
+    fn first_let_name_report(&mut self, at: &V, name: &str) -> bool {
+        source_pos(&at.get_opt("loc"))
+            .is_none_or(|pos| self.reported_let_names.insert((pos, name.to_owned())))
+    }
+
+    fn count_let_elements(
+        &mut self,
+        var_name: &str,
+        expr: &V,
+        override_key: Option<String>,
+    ) -> Result<(), JsError> {
         let ty = expr.get_opt("type");
-        let let_key = self.let_key_of(var_name, "effect");
+        let override_value = override_key.is_some();
+        let mut counts = HashMap::<String, usize>::new();
+        let let_key = override_key.unwrap_or_else(|| self.let_key_of(var_name, "effect"));
         let let_scope = self.key_scope.join("/");
         let calls = if ty.is_str("Chain") {
             expr.get_opt("chain").elements().unwrap_or_default()
@@ -2101,8 +2156,15 @@ impl<'r> Validator<'r> {
                 continue;
             }
             if call.get_opt("_letKey").is_undefined() {
-                let occ_name = self.occurrence_of(&call)?;
-                let occurrence = self.next_occurrence(occ_name);
+                let occurrence = if override_value {
+                    let op = call.get("name")?.to_js_string();
+                    let n = counts.entry(op.clone()).or_default();
+                    *n += 1;
+                    format!("{op}_{n}")
+                } else {
+                    let occ_name = self.occurrence_of(&call)?;
+                    self.next_occurrence(occ_name)
+                };
                 call.set("_letOccurrence", V::str(&occurrence))?;
                 call.set("_letKey", V::str(&let_key))?;
                 call.set("_letScope", V::str(&let_scope))?;
@@ -2121,6 +2183,7 @@ impl<'r> Validator<'r> {
         }
         let mut names: HashSet<String> = HashSet::new();
         for call in &own {
+            call.set("_letBody", V::str(self.parts.scope()))?;
             let id = call.get_opt("kwargs").get_opt("_id");
             if id.get_opt("type").is_str("String")
                 && id.get_opt("_varRef").is_undefined()
@@ -2139,7 +2202,7 @@ impl<'r> Validator<'r> {
             while names.contains(&name) {
                 name.push('\'');
             }
-            if name != occ {
+            if name != occ && self.first_let_name_report(call, &name) {
                 self.push_diag(
                     "S014",
                     call,
@@ -2188,7 +2251,7 @@ impl<'r> Validator<'r> {
                 name.push('\'');
             }
         }
-        if name != id_val {
+        if name != id_val && self.first_let_name_report(at, &name) {
             self.push_diag(
                 "S014",
                 at,
@@ -2212,14 +2275,19 @@ impl<'r> Validator<'r> {
         let occ_name = self.occurrence_of(call)?;
         let occurrence = self.next_occurrence(occ_name);
         let id = call.get_opt("kwargs").get_opt("_id");
+        let name = self.key_name_for(&occurrence, &id, original)?;
+        Ok(Some((occurrence, name)))
+    }
+
+    fn key_name_for(&mut self, occurrence: &str, id: &V, original: &V) -> Result<String, JsError> {
         if id.get_opt("type").is_str("String")
             && id.get_opt("_varRef").is_undefined()
             && let Some(name) = id.get_opt("value").as_str().filter(|id| is_element_id(id))
             && self.named_elements.insert(name.to_owned())
         {
-            return Ok(Some((occurrence, name.to_owned())));
+            return Ok(name.to_owned());
         }
-        let mut key_name = occurrence.clone();
+        let mut key_name = occurrence.to_owned();
         while self.authored_ids.contains(&key_name) || !self.named_elements.insert(key_name.clone())
         {
             key_name.push('\'');
@@ -2231,7 +2299,7 @@ impl<'r> Validator<'r> {
                 Some(format!("'{occurrence}' is another element's _id:, so this element draws as '{key_name}'")),
             )?;
         }
-        Ok(Some((occurrence, key_name)))
+        Ok(key_name)
     }
 
     /// `reportReadsBeforeLet(node)`: a statement that reads a variable before
@@ -3130,6 +3198,18 @@ impl<'r> Validator<'r> {
         for original in calls {
             let otype = original.get("type")?;
 
+            if otype.is_str("Use") {
+                self.with_part(&original,|this,part,item|{
+                    let tail=item.get_opt("chain");
+                    if tail.truthy() && !item.get_opt("write").truthy() && !item.get_opt("write3d").truthy(){
+                        current=this.process_chain(ctx,&tail,current.clone(),allow_starterless)?;
+                    }else{
+                        this.push_diag("S005",&original,Some(format!("part '{part}' holds whole chains; use it as a statement, not in a chain")))?;
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
             if otype.is_str("MaybeTail") {
                 let chain = ctx.chain.len();
                 let states = ctx.states.len();
@@ -3419,10 +3499,18 @@ impl<'r> Validator<'r> {
         let let_key: Option<String> = if call.get_opt("_letKey").is_undefined() {
             None
         } else {
-            Some(Self::join_key(
+            let key = Self::join_key(
                 call.get_opt("_letScope").as_str().unwrap_or(""),
                 call.get_opt("_letKey").as_str().unwrap_or(""),
-            ))
+            );
+            if !call.get_opt("_letBody").is_str(self.parts.scope()) {
+                Some(Self::join_key(
+                    &Self::join_key(self.parts.scope(), "outer"),
+                    &key,
+                ))
+            } else {
+                Some(key)
+            }
         };
         let key_name = match &element_names {
             Some((_, name)) => name.clone(),
@@ -3439,47 +3527,21 @@ impl<'r> Validator<'r> {
                 }
             }
         };
-        let mut element_seed: Option<u32> = None;
         let raw_call_kw = call.get("kwargs")?;
-        if raw_call_kw.truthy() {
-            let own_seed = raw_call_kw.get("_seed")?;
-            if contains_random(&own_seed) {
-                self.push_diag(
-                    "S013",
-                    original,
-                    Some("A random call cannot set _seed: it must be a literal".to_owned()),
-                )?;
-            } else if !own_seed.is_undefined() {
-                let valid = if own_seed.get_opt("type").is_str("Number") {
-                    match own_seed.get_opt("value") {
-                        V::Num(n)
-                            if n.is_finite()
-                                && n.fract() == 0.0
-                                && (0.0..=4_294_967_295.0).contains(&n) =>
-                        {
-                            Some(n as u32)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(seed_value) = valid {
-                    element_seed = Some(seed_value);
-                } else {
-                    let diag_site = if own_seed.get_opt("loc").truthy() {
-                        &own_seed
-                    } else {
-                        original
-                    };
-                    self.push_diag(
-                        "S012",
-                        diag_site,
-                        Some("_seed must be a whole number from 0 to 4294967295".to_owned()),
-                    )?;
-                }
-            }
+        if !raw_call_kw.get_opt("_id").is_undefined() && self.parts.unnamed() {
+            self.push_diag(
+                "S001",
+                original,
+                Some("an _id: inside a part needs an _id: on every use of that part".into()),
+            )?;
         }
+        let own_seed = raw_call_kw.get_opt("_seed");
+        let at = if own_seed.get_opt("loc").truthy() {
+            &own_seed
+        } else {
+            original
+        };
+        let element_seed = self.element_seed(&own_seed, original, at)?;
         let call_seed = element_seed.unwrap_or_else(|| self.scope_seed());
         let restarts_keys = element_seed.is_some();
         let parent_absolute = self
@@ -3876,6 +3938,9 @@ impl<'r> Validator<'r> {
         if let Some((occurrence, key_name)) = element_names {
             step.set("occurrence", V::str(&occurrence))?;
             step.set("keyName", V::str(&key_name))?;
+            if let Some(path) = self.parts.use_path() {
+                step.set("usePath", path)?;
+            }
         }
         if namespace_snapshot.truthy() {
             step.set("namespace", namespace_snapshot)?;
@@ -5192,6 +5257,47 @@ impl<'r> Validator<'r> {
             }
             return Ok(Self::with_source(node, stmt));
         }
+        let chain = stmt.get_opt("chain");
+        if chain.get_opt("length").strict_equals(&V::num(1.0))
+            && chain.get_opt("0").get_opt("type").is_str("Use")
+            && !stmt.get_opt("write").truthy()
+            && !stmt.get_opt("write3d").truthy()
+        {
+            let usage = chain.get("0")?;
+            let mut body = Vec::new();
+            self.with_part(&usage, |this, part, item| {
+                let ty = item.get_opt("type");
+                if ty.is_str("MaybeStmt")
+                    || ty.is_str("IfStmt")
+                    || item.get_opt("write").truthy()
+                    || item.get_opt("write3d").truthy()
+                {
+                    let plan = this.compile_stmt(item)?;
+                    if plan.truthy() {
+                        body.push(plan);
+                    }
+                } else {
+                    this.push_diag(
+                        "S005",
+                        &usage,
+                        Some(format!(
+                            "part '{part}' continues a chain; use it in a chain"
+                        )),
+                    )?;
+                }
+                Ok(())
+            })?;
+            return Ok(Self::with_source(
+                V::object_from(vec![
+                    ("type", V::str("Branch")),
+                    ("cond", V::Bool(true)),
+                    ("then", V::array_from(body)),
+                    ("elif", V::array_from(vec![])),
+                    ("else", V::array_from(vec![])),
+                ]),
+                stmt,
+            ));
+        }
         self.compile_chain_statement(stmt)
     }
 
@@ -5214,6 +5320,8 @@ impl<'r> Validator<'r> {
             ));
         }
 
+        let parts = ast.get("parts")?;
+        self.register_parts(&parts)?;
         let vars = ast.get("vars")?;
         // Top-level lets are declared in statement order (see the plan loop).
         if vars.is_array() {
@@ -5231,6 +5339,7 @@ impl<'r> Validator<'r> {
             Vec::new()
         };
         for (index, stmt) in stmts.iter().enumerate() {
+            self.parts.statement = index;
             self.declare_vars_before(index as f64)?;
             let compiled = self.compile_stmt(stmt)?;
             if compiled.truthy() {
@@ -5270,6 +5379,9 @@ impl<'r> Validator<'r> {
             ("searchNamespaces", search_namespaces),
         ]);
         // Preserve optional `seed`, `gamut`, `migration`, and `shaders` directives from the AST.
+        if parts.truthy() {
+            result.set("parts", parts)?;
+        }
         if self.has_seed_directive {
             result.set("seed", V::num(f64::from(self.program_seed)))?;
         }

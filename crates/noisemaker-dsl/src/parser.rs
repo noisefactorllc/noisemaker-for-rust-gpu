@@ -117,6 +117,7 @@ pub fn parse_with_options(
     let mut parser = Parser {
         tokens,
         current: 0,
+        part_let_depth: None,
         // GAP-027: opt-in strict subchain-argument validation. Default parsing
         // acceptance is unchanged; strict mode rejects unknown keys, duplicate
         // keys, and missing separators with stable diagnostic codes.
@@ -382,6 +383,7 @@ fn join_path(path: &Value, separator: &str) -> String {
 struct Parser<'a> {
     tokens: &'a [Token],
     current: usize,
+    part_let_depth: Option<usize>,
     strict_subchain_arguments: bool,
     program_search_order: Option<Vec<String>>,
     program_shaders: Option<Value>,
@@ -409,6 +411,15 @@ impl<'a> Parser<'a> {
     /// `advance()`. Every call site has checked the token at `current` first.
     fn advance(&mut self) -> &'a Token {
         let token = &self.tokens[self.current];
+        if let Some(depth) = self.part_let_depth.as_mut() {
+            match token.kind {
+                TokenType::LParen | TokenType::LBracket | TokenType::LBrace => *depth += 1,
+                TokenType::RParen | TokenType::RBracket | TokenType::RBrace => {
+                    *depth = depth.saturating_sub(1)
+                }
+                _ => {}
+            }
+        }
         self.current += 1;
         token
     }
@@ -885,12 +896,24 @@ impl<'a> Parser<'a> {
 
     /// `hasCallAfterDot(index)`: whether the member path after `tokens[index]`
     /// ends in a call.
+    fn part_tail_dot(&self, index: usize) -> bool {
+        self.part_let_depth == Some(0)
+            && self.tokens[..index]
+                .iter()
+                .rev()
+                .find(|t| t.kind != TokenType::Comment)
+                .is_some_and(|previous| self.tokens[index].line > previous.line)
+    }
+
     fn has_call_after_dot(&self, index: usize) -> bool {
         let mut i = index + 1;
         if self.type_at(i) != Some(TokenType::Dot) {
             return false;
         }
         while self.type_at(i) == Some(TokenType::Dot) {
+            if self.part_tail_dot(i) {
+                return false;
+            }
             match self.tokens.get(i + 1) {
                 Some(seg) if is_member_token(seg.kind) => {}
                 _ => return false,
@@ -1299,6 +1322,7 @@ impl<'a> Parser<'a> {
     /// `parseProgram()`.
     fn parse_program(&mut self) -> PResult<Value> {
         let mut plans: Vec<Value> = Vec::new();
+        let mut parts = Vec::new();
         let mut vars: Vec<Value> = Vec::new();
         let mut render = Value::Null;
         let mut trailing_comments: Vec<String> = Vec::new();
@@ -1330,8 +1354,10 @@ impl<'a> Parser<'a> {
             if self.peek()?.kind == TokenType::Semicolon {
                 continue;
             }
+            let has_statements =
+                !plans.is_empty() || !vars.is_empty() || !parts.is_empty() || render.is_truthy();
             if self.peek()?.kind == TokenType::Search {
-                if !plans.is_empty() || !vars.is_empty() || render.is_truthy() {
+                if has_statements {
                     let t = self.peek()?;
                     return Err(self.error_at(
                         "P004",
@@ -1344,25 +1370,21 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.is_seed_directive_start() {
-                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_seed_directive(has_statements)?;
                 keep_directive_comments("seed", leading_comments);
                 continue;
             }
             if self.is_gamut_directive_start() {
-                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_gamut_directive(has_statements)?;
                 keep_directive_comments("gamut", leading_comments);
                 continue;
             }
             if self.is_migration_directive_start() {
-                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_migration_directive(has_statements)?;
                 keep_directive_comments("migration", leading_comments);
                 continue;
             }
             if self.is_shaders_directive_start() {
-                let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
                 self.parse_shaders_directive(has_statements)?;
                 keep_directive_comments("shaders", leading_comments);
                 continue;
@@ -1378,19 +1400,40 @@ impl<'a> Parser<'a> {
                 trailing_comments.extend(trailing);
                 break;
             }
-            let mut stmt = self.parse_statement()?;
+            let t = self.peek()?;
+            let mut stmt = if t.kind == TokenType::Ident
+                && t.lexeme == "part"
+                && self.type_at(self.current + 1) == Some(TokenType::Ident)
+                && self.type_at(self.current + 2) == Some(TokenType::LBrace)
+            {
+                self.advance();
+                let name = self.advance().lexeme.clone();
+                let body = self.parse_body(true)?.0;
+                node(vec![
+                    ("type", "PartDecl".into()),
+                    ("name", name.into()),
+                    ("body", Value::Array(body)),
+                    ("loc", loc_value(t.line, t.col)),
+                ])
+            } else {
+                self.parse_statement(false)?
+            };
             // Attach leading comments to the statement
             if !leading_comments.is_empty() {
                 stmt.set("leadingComments", comments_value(leading_comments));
             }
             // appendStatement(stmt)
-            if stmt.get("type").as_str() == Some("VarAssign") {
-                // Statement order: the number of plans written before this
-                // let. Non-enumerable, so the AST shape is unchanged.
+            let part = stmt.get("type").as_str() == Some("PartDecl");
+            if part || stmt.get("type").as_str() == Some("VarAssign") {
+                // Keep declaration order without changing the serialized AST.
                 if let Value::Object(o) = &mut stmt {
                     define_non_enumerable(o, "planIndex", Value::Number(plans.len() as f64));
                 }
-                vars.push(stmt);
+                if part {
+                    parts.push(stmt);
+                } else {
+                    vars.push(stmt);
+                }
             } else {
                 plans.push(stmt);
             }
@@ -1399,7 +1442,8 @@ impl<'a> Parser<'a> {
             }
         }
         if self.is_shaders_directive_start() {
-            let has_statements = !plans.is_empty() || !vars.is_empty() || render.is_truthy();
+            let has_statements =
+                !plans.is_empty() || !vars.is_empty() || !parts.is_empty() || render.is_truthy();
             self.parse_shaders_directive(has_statements)?;
         }
         let eof = self.expect(TokenType::Eof, "Expected end of input")?;
@@ -1432,6 +1476,9 @@ impl<'a> Parser<'a> {
         }
         if let Some(shaders) = self.program_shaders.clone() {
             program.insert("shaders", shaders);
+        }
+        if !parts.is_empty() {
+            program.insert("parts", Value::Array(parts));
         }
         if !vars.is_empty() {
             program.insert("vars", Value::Array(vars));
@@ -1477,9 +1524,13 @@ impl<'a> Parser<'a> {
     /// Returns the statements and the comments before the block's `'}'`.
     /// The comments have no statement to attach to.
     fn parse_block(&mut self) -> PResult<(Vec<Value>, Vec<String>)> {
+        self.parse_body(false)
+    }
+
+    fn parse_body(&mut self, part: bool) -> PResult<(Vec<Value>, Vec<String>)> {
         self.expect(TokenType::LBrace, "Expect '{'")?;
         let mut body = Vec::new();
-        let mut trailing: Vec<String> = Vec::new();
+        let trailing;
         loop {
             // Comments attach to the next statement, as at top level
             let leading_comments = self.collect_comments();
@@ -1487,7 +1538,18 @@ impl<'a> Parser<'a> {
                 trailing = leading_comments;
                 break;
             }
-            let mut stmt = self.parse_statement()?;
+            let mut stmt = if part
+                && (self.peek()?.kind == TokenType::Dot
+                    || (self.is_maybe_start() && self.maybe_body_is_tail()))
+            {
+                let chain = self.parse_chain_tail(ChainContext::Statement, Vec::new())?;
+                node(vec![
+                    ("type", "ChainTail".into()),
+                    ("chain", Value::Array(chain)),
+                ])
+            } else {
+                self.parse_statement(part)?
+            };
             if !leading_comments.is_empty() {
                 stmt.set("leadingComments", comments_value(leading_comments));
             }
@@ -1501,7 +1563,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `parseStatement()`.
-    fn parse_statement(&mut self) -> PResult<Value> {
+    fn parse_statement(&mut self, part: bool) -> PResult<Value> {
         if self.peek()?.kind == TokenType::Search {
             let t = self.peek()?;
             return Err(self.error_at(
@@ -1521,7 +1583,9 @@ impl<'a> Parser<'a> {
                 let t = self.peek()?;
                 return Err(self.error_at("P001", "Expected expression after '='", t));
             }
+            self.part_let_depth = part.then_some(0);
             let expr = self.parse_additive()?.node;
+            self.part_let_depth = None;
             return Ok(node(vec![
                 ("type", "VarAssign".into()),
                 ("name", name.into()),
@@ -1692,8 +1756,33 @@ impl<'a> Parser<'a> {
     }
 
     /// `parseChain(context)`.
+    fn parse_chain_call(&mut self) -> PResult<Value> {
+        let t = self.peek()?;
+        let call = self.parse_call()?;
+        if call.get("type").as_str() != Some("Call") || call.get("name").as_str() != Some("use") {
+            return Ok(call);
+        }
+        let args = call.get("args");
+        if args.as_array().map(Vec::len) != Some(1) {
+            return Err(self.error_at(
+                "P007",
+                "use() takes one part, and its other arguments by name,",
+                t,
+            ));
+        }
+        let mut usage = node(vec![
+            ("type", "Use".into()),
+            ("target", args.at(0).clone()),
+            ("loc", call.get("loc").clone()),
+        ]);
+        if !call.get("kwargs").is_undefined() {
+            usage.set("kwargs", call.get("kwargs").clone());
+        }
+        Ok(usage)
+    }
+
     fn parse_chain(&mut self, context: ChainContext) -> PResult<Vec<Value>> {
-        let first_call = self.parse_call()?;
+        let first_call = self.parse_chain_call()?;
         self.parse_chain_tail(context, vec![first_call])
     }
 
@@ -1720,7 +1809,7 @@ impl<'a> Parser<'a> {
                 calls.push(tail);
                 continue;
             }
-            if self.peek()?.kind != TokenType::Dot {
+            if self.peek()?.kind != TokenType::Dot || self.part_tail_dot(self.current) {
                 // No more chaining - restore position so comments belong to next statement
                 self.current = saved_pos;
                 break;
@@ -1765,7 +1854,7 @@ impl<'a> Parser<'a> {
             let mut call = if self.is_maybe_start() {
                 self.parse_maybe(true)?
             } else {
-                self.parse_call()?
+                self.parse_chain_call()?
             };
             if !all_comments.is_empty() {
                 call.set("leadingComments", comments_value(all_comments));
@@ -2149,7 +2238,7 @@ impl<'a> Parser<'a> {
         let mut kwargs = Object::new();
         let mut keyword = false;
         let mut positional = false;
-        let allow_mixed = matches!(name_token.lexeme.as_str(), "midi" | "audio")
+        let allow_mixed = matches!(name_token.lexeme.as_str(), "midi" | "audio" | "use")
             || crate::draws::is_random_function(&name_token.lexeme);
         self.skip_comments();
         if self.peek()?.kind != TokenType::RParen {
@@ -2518,7 +2607,7 @@ impl<'a> Parser<'a> {
                 // by a call expression.
                 self.advance();
                 let mut path = vec![Value::from(token.lexeme.as_str())];
-                while self.peek()?.kind == TokenType::Dot {
+                while self.peek()?.kind == TokenType::Dot && !self.part_tail_dot(self.current) {
                     let Some(next) = self.tokens.get(self.current + 1) else {
                         break;
                     };

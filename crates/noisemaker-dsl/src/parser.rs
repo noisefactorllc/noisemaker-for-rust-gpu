@@ -120,6 +120,7 @@ pub fn parse_with_options(
         // GAP-027: opt-in strict subchain-argument validation. Default parsing
         // acceptance is unchanged; strict mode rejects unknown keys, duplicate
         // keys, and missing separators with stable diagnostic codes.
+        in_seed: false,
         strict_subchain_arguments: options.subchain_arguments.as_deref() == Some("strict"),
         // Track the search order for the program (set by search directive - REQUIRED)
         program_search_order: None,
@@ -383,6 +384,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     current: usize,
     strict_subchain_arguments: bool,
+    in_seed: bool,
     program_search_order: Option<Vec<String>>,
     program_shaders: Option<Value>,
     program_seed: Option<Value>,
@@ -1529,6 +1531,9 @@ impl<'a> Parser<'a> {
             ]));
         }
 
+        if self.is_maybe_start() && !self.maybe_body_is_tail() {
+            return self.parse_maybe(false);
+        }
         match self.peek()?.kind {
             TokenType::If => {
                 self.advance();
@@ -1636,10 +1641,69 @@ impl<'a> Parser<'a> {
         ]))
     }
 
+    fn is_maybe_start(&self) -> bool {
+        self.tokens
+            .get(self.current)
+            .is_some_and(|t| t.kind == TokenType::Ident && t.lexeme == "maybe")
+            && self.type_at(self.current + 1) == Some(TokenType::LParen)
+    }
+
+    // A dotless maybe continues a chain only if the first non-comment
+    // token inside its braces is a dot. Otherwise it starts a statement.
+    fn maybe_body_is_tail(&self) -> bool {
+        let mut depth = 1;
+        let mut i = self.current + 2;
+        while depth > 0 {
+            match self.type_at(i) {
+                Some(TokenType::LParen) => depth += 1,
+                Some(TokenType::RParen) => depth -= 1,
+                None => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        if self.type_at(i) != Some(TokenType::LBrace) {
+            return false;
+        }
+        i += 1;
+        while self.type_at(i) == Some(TokenType::Comment) {
+            i += 1;
+        }
+        self.type_at(i) == Some(TokenType::Dot)
+    }
+
+    fn parse_maybe(&mut self, tail: bool) -> PResult<Value> {
+        let t = self.advance();
+        self.expect(TokenType::LParen, "Expect '('")?;
+        let probability = self.parse_additive()?.node;
+        self.expect(TokenType::RParen, "Expect ')'")?;
+        let (kind, body) = if tail {
+            self.expect(TokenType::LBrace, "Expect '{'")?;
+            let body = self.parse_chain_tail(ChainContext::Statement, Vec::new())?;
+            self.expect(TokenType::RBrace, "Expect '}'")?;
+            ("MaybeTail", body)
+        } else {
+            ("MaybeStmt", self.parse_block()?.0)
+        };
+        Ok(node(vec![
+            ("type", kind.into()),
+            ("probability", probability),
+            ("body", Value::Array(body)),
+            ("loc", loc_value(t.line, t.col)),
+        ]))
+    }
+
     /// `parseChain(context)`.
     fn parse_chain(&mut self, context: ChainContext) -> PResult<Vec<Value>> {
         let first_call = self.parse_call()?;
-        let mut calls = vec![first_call];
+        self.parse_chain_tail(context, vec![first_call])
+    }
+
+    fn parse_chain_tail(
+        &mut self,
+        context: ChainContext,
+        mut calls: Vec<Value>,
+    ) -> PResult<Vec<Value>> {
         // Comments can appear before the DOT in a chain
         // e.g., noise() \n // comment \n .bloom()
         loop {
@@ -1647,6 +1711,17 @@ impl<'a> Parser<'a> {
             let saved_pos = self.current;
             // Collect any comments that might precede the DOT
             let leading_comments = self.collect_comments();
+            if context == ChainContext::Statement
+                && self.is_maybe_start()
+                && self.maybe_body_is_tail()
+            {
+                let mut tail = self.parse_maybe(true)?;
+                if !leading_comments.is_empty() {
+                    tail.set("leadingComments", comments_value(leading_comments));
+                }
+                calls.push(tail);
+                continue;
+            }
             if self.peek()?.kind != TokenType::Dot {
                 // No more chaining - restore position so comments belong to next statement
                 self.current = saved_pos;
@@ -1689,7 +1764,11 @@ impl<'a> Parser<'a> {
                 // Continue parsing - subchain is chainable
                 continue;
             }
-            let mut call = self.parse_call()?;
+            let mut call = if self.is_maybe_start() {
+                self.parse_maybe(true)?
+            } else {
+                self.parse_call()?
+            };
             if !all_comments.is_empty() {
                 call.set("leadingComments", comments_value(all_comments));
             }
@@ -2213,12 +2292,33 @@ impl<'a> Parser<'a> {
         self.parse_additive()
     }
 
+    fn deferred(expr: &Expr) -> bool {
+        matches!(
+            expr.node.get("type").as_str(),
+            Some("Random" | "Binary" | "Unary")
+        )
+    }
+
+    fn binary(left: Expr, op: &str, right: Expr) -> Expr {
+        Expr::plain(node(vec![
+            ("type", "Binary".into()),
+            ("op", op.into()),
+            ("loc", left.node.get("loc").clone()),
+            ("left", left.node),
+            ("right", right.node),
+        ]))
+    }
+
     /// `parseAdditive()`: `+`/`-` fold constant numbers.
     fn parse_additive(&mut self) -> PResult<Expr> {
         let mut node = self.parse_multiplicative()?;
         while matches!(self.peek()?.kind, TokenType::Plus | TokenType::Minus) {
             let op = self.advance().kind;
             let right = self.parse_multiplicative()?;
+            if Self::deferred(&node) || Self::deferred(&right) {
+                node = Self::binary(node, if op == TokenType::Plus { "+" } else { "-" }, right);
+                continue;
+            }
             let l = self.to_number(&node)?;
             let r = self.to_number(&right)?;
             node = Expr::plain(with_loc(
@@ -2235,6 +2335,10 @@ impl<'a> Parser<'a> {
         while matches!(self.peek()?.kind, TokenType::Star | TokenType::Slash) {
             let op = self.advance().kind;
             let right = self.parse_unary()?;
+            if Self::deferred(&node) || Self::deferred(&right) {
+                node = Self::binary(node, if op == TokenType::Star { "*" } else { "/" }, right);
+                continue;
+            }
             let l = self.to_number(&node)?;
             let r = self.to_number(&right)?;
             node = Expr::plain(with_loc(
@@ -2254,6 +2358,14 @@ impl<'a> Parser<'a> {
         if self.peek()?.kind == TokenType::Minus {
             self.advance();
             let val = self.parse_unary()?;
+            if Self::deferred(&val) {
+                return Ok(Expr::plain(node(vec![
+                    ("type", "Unary".into()),
+                    ("op", "-".into()),
+                    ("loc", val.node.get("loc").clone()),
+                    ("arg", val.node),
+                ])));
+            }
             return Ok(Expr::plain(with_loc(
                 number_node(-self.to_number(&val)?),
                 val.node.get("loc").clone(),
@@ -2362,6 +2474,26 @@ impl<'a> Parser<'a> {
                         number_node(std::f64::consts::PI),
                         loc_value(token.line, token.col),
                     )));
+                }
+                // Keep random expressions in _seed intact for the element's S013.
+                if self.in_seed
+                    && matches!(
+                        token.lexeme.as_str(),
+                        "rand" | "randInt" | "pick" | "chance" | "randColor" | "choices"
+                    )
+                    && self.type_at(self.current + 1) == Some(TokenType::LParen)
+                {
+                    let call = self.parse_call()?;
+                    let mut random = node(vec![
+                        ("type", "Random".into()),
+                        ("fn", call.get("name").clone()),
+                        ("args", call.get("args").clone()),
+                        ("loc", call.get("loc").clone()),
+                    ]);
+                    if !call.get("kwargs").is_undefined() {
+                        random.set("kwargs", call.get("kwargs").clone());
+                    }
+                    return Ok(Expr::plain(random));
                 }
                 if self.type_at(self.current + 1) == Some(TokenType::LParen)
                     || self.has_call_after_dot(self.current)
@@ -2501,7 +2633,10 @@ impl<'a> Parser<'a> {
             let at = self.peek()?;
             (at.line, at.col)
         };
+        let outer_seed = self.in_seed;
+        self.in_seed |= key == "_seed";
         let mut value = self.parse_arg()?.node;
+        self.in_seed = outer_seed;
         // An element id's diagnostics point at its value, whatever its form.
         if key == "_id"
             && let Value::Object(ref mut map) = value

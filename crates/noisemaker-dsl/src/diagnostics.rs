@@ -192,6 +192,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         message: "Invalid random call",
     },
     DiagnosticInfo {
+        code: "S013",
+        stage: "semantic",
+        severity: "error",
+        message: "Random call not allowed here",
+    },
+    DiagnosticInfo {
         code: "S014",
         stage: "semantic",
         severity: "warning",

@@ -752,6 +752,7 @@ pub fn validate_with_hooks(
         program_seed,
         has_seed_directive,
         draws: has_seed_directive,
+        compile_decisions: Vec::new(),
         key_scope: Vec::new(),
         if_count: 0,
         seed_scopes: Vec::new(),
@@ -780,6 +781,37 @@ pub fn validate_with_hooks(
     Ok(validator.validate(&ast)?.to_value())
 }
 
+// As in randomize.js, an effect chain has its own scope. Only vectors
+// expose their argument expressions to the enclosing seed check.
+fn contains_random(node: &V) -> bool {
+    if let V::Arr(items) = node {
+        return items.borrow().iter().any(contains_random);
+    }
+    let kind = node.get_opt("type");
+    match kind.as_str() {
+        Some("Random") => true,
+        Some("Binary") => {
+            contains_random(&node.get_opt("left")) || contains_random(&node.get_opt("right"))
+        }
+        Some("Unary") => contains_random(&node.get_opt("arg")),
+        Some("ArrayLiteral") => contains_random(&node.get_opt("elements")),
+        Some("Call")
+            if matches!(
+                node.get_opt("name").as_str(),
+                Some("vec2" | "vec3" | "vec4")
+            ) =>
+        {
+            contains_random(&node.get_opt("args"))
+                || matches!(node.get_opt("kwargs"), V::Obj(kw) if kw.borrow().entries().iter().any(|(_, value)| contains_random(value)))
+        }
+        _ => automation_fields(&kind).is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| contains_random(&node.get_opt(field)))
+        }),
+    }
+}
+
 /// The per-statement state of `compileChainStatement` that `processChain`
 /// closes over.
 struct ChainCtx {
@@ -802,6 +834,7 @@ pub struct Validator<'r> {
     has_seed_directive: bool,
     /// `true` when the program performed any seeded draw (including seed inheritance).
     draws: bool,
+    compile_decisions: Vec<V>,
     /// Active key-scope segments (e.g. `if_1/b0`).
     key_scope: Vec<String>,
     if_count: usize,
@@ -1527,6 +1560,54 @@ impl<'r> Validator<'r> {
         let count = self.occurrence_counts.entry(name.clone()).or_default();
         *count += 1;
         format!("{name}_{count}")
+    }
+
+    /// Validate both outcomes. A dropped body keeps its diagnostics and
+    /// occurrence numbers, but contributes no steps, IDs or nested decisions.
+    fn compile_maybe(
+        &mut self,
+        node: &V,
+        compile: impl FnOnce(&mut Self, &V) -> Result<V, JsError>,
+    ) -> Result<Option<V>, JsError> {
+        let key = self.next_occurrence("maybe".to_owned());
+        let path = Self::join_key(&self.key_scope.join("/"), &key);
+        let p = self.substitute(&clone(&node.get("probability")?), &[])?;
+        let taken = if p.get_opt("type").is_str("Number")
+            && let V::Num(probability) = p.get_opt("value")
+            && (0.0..=1.0).contains(&probability)
+        {
+            self.draws = true;
+            let draw = crate::draws::draw_u32(self.scope_seed(), &format!("{path}/decide"));
+            f64::from(draw) < (probability * 4_294_967_296.0).floor()
+        } else {
+            if p.truthy() {
+                self.push_diag(
+                    "S012",
+                    node,
+                    Some("maybe(p): the probability must be a number between 0 and 1".to_owned()),
+                )?;
+            }
+            false
+        };
+        self.compile_decisions.push(V::array_from(vec![
+            V::str("maybe"),
+            V::str(&path),
+            V::Bool(taken),
+        ]));
+        let temp = self.temp_index;
+        let decisions = self.compile_decisions.len();
+        // Records use args addresses. Keep discarded args out of the live map
+        // even if the allocator reuses their addresses after this body.
+        let live_ids = (!taken).then(|| std::mem::take(&mut self.element_id_records));
+        self.key_scope.push(key);
+        let body = compile(self, &node.get("body")?);
+        self.key_scope.pop();
+        if let Some(ids) = live_ids {
+            self.element_id_records = ids;
+            self.temp_index = temp;
+            self.compile_decisions.truncate(decisions);
+        }
+        Ok(taken.then_some(body?))
     }
 
     fn let_key_of(&mut self, name: &str, kind: &str) -> String {
@@ -2992,6 +3073,20 @@ impl<'r> Validator<'r> {
         for original in calls {
             let otype = original.get("type")?;
 
+            if otype.is_str("MaybeTail") {
+                let chain = ctx.chain.len();
+                let states = ctx.states.len();
+                if let Some(output) = self.compile_maybe(&original, |this, body| {
+                    this.process_chain(ctx, body, current.clone(), allow_starterless)
+                })? {
+                    current = output;
+                } else {
+                    ctx.chain.truncate(chain);
+                    ctx.states.truncate(states);
+                }
+                continue;
+            }
+
             // Read: the pipeline built-in that reads 2D surfaces (a starter node).
             if otype.is_str("Read") {
                 if !current.is_null() {
@@ -3283,7 +3378,13 @@ impl<'r> Validator<'r> {
         let raw_call_kw = call.get("kwargs")?;
         if raw_call_kw.truthy() {
             let own_seed = raw_call_kw.get("_seed")?;
-            if !own_seed.is_undefined() {
+            if contains_random(&own_seed) {
+                self.push_diag(
+                    "S013",
+                    original,
+                    Some("A random call cannot set _seed: it must be a literal".to_owned()),
+                )?;
+            } else if !own_seed.is_undefined() {
                 let valid = if own_seed.get_opt("type").is_str("Number") {
                     match own_seed.get_opt("value") {
                         V::Num(n)
@@ -4828,18 +4929,57 @@ impl<'r> Validator<'r> {
         plan
     }
 
+    fn compile_if_branch(
+        &mut self,
+        scope: String,
+        body: &V,
+        reachable: bool,
+    ) -> Result<V, JsError> {
+        let before = self.compile_decisions.len();
+        self.key_scope.push(scope);
+        let branch = self.compile_block(body);
+        self.key_scope.pop();
+        if !reachable {
+            self.compile_decisions.truncate(before);
+        }
+        branch
+    }
+
     /// `compileStmt(stmt)`.
     fn compile_stmt(&mut self, stmt: &V) -> Result<V, JsError> {
         let ty = stmt.get("type")?;
+        if ty.is_str("MaybeStmt") {
+            let body = self.compile_maybe(stmt, Self::compile_block)?;
+            return Ok(Self::with_source(
+                V::object_from(vec![
+                    ("type", V::str("Branch")),
+                    ("cond", V::Bool(body.is_some())),
+                    ("then", body.unwrap_or_else(|| V::array_from(Vec::new()))),
+                    ("elif", V::array_from(Vec::new())),
+                    ("else", V::array_from(Vec::new())),
+                ]),
+                stmt,
+            ));
+        }
         if ty.is_str("IfStmt") {
             self.report_reads_before_let(&stmt.get("condition")?)?;
             let cond = self.eval_condition(&stmt.get("condition")?)?;
             self.if_count += 1;
             let if_id = format!("if_{}", self.if_count);
-            self.key_scope.push(format!("{if_id}/b0"));
-            let then_branch = self.compile_block(&stmt.get("then")?);
-            self.key_scope.pop();
-            let then_branch = then_branch?;
+            let path = Self::join_key(&self.key_scope.join("/"), &if_id);
+            let decision = |cond: &V| match cond {
+                V::Bool(_) => cond.clone(),
+                _ => V::str("dynamic"),
+            };
+            let mut entry = vec![V::str("if"), V::str(&path), decision(&cond)];
+            let index = self.compile_decisions.len();
+            self.compile_decisions.push(V::Null);
+            let mut taken = matches!(cond, V::Bool(true));
+            let then_branch = self.compile_if_branch(
+                format!("{if_id}/b0"),
+                &stmt.get("then")?,
+                !matches!(cond, V::Bool(false)),
+            )?;
             let mut elif = Vec::new();
             let elifs = stmt.get("elif")?;
             let elifs = if elifs.truthy() {
@@ -4851,17 +4991,24 @@ impl<'r> Validator<'r> {
             for e in elifs {
                 self.report_reads_before_let(&e.get("condition")?)?;
                 let cond = self.eval_condition(&e.get("condition")?)?;
-                self.key_scope.push(format!("{if_id}/b{branch_index}"));
-                let then = self.compile_block(&e.get("then")?);
-                self.key_scope.pop();
-                let then = then?;
+                if !taken {
+                    entry.push(decision(&cond));
+                }
+                let then = self.compile_if_branch(
+                    format!("{if_id}/b{branch_index}"),
+                    &e.get("then")?,
+                    !taken && !matches!(cond, V::Bool(false)),
+                )?;
+                taken |= matches!(cond, V::Bool(true));
                 branch_index += 1;
                 elif.push(V::object_from(vec![("cond", cond), ("then", then)]));
             }
-            self.key_scope.push(format!("{if_id}/b{branch_index}"));
-            let else_branch = self.compile_block(&stmt.get("else")?);
-            self.key_scope.pop();
-            let else_branch = else_branch?;
+            let else_branch = self.compile_if_branch(
+                format!("{if_id}/b{branch_index}"),
+                &stmt.get("else")?,
+                !taken,
+            )?;
+            self.compile_decisions[index] = V::array_from(entry);
             return Ok(Self::with_source(
                 V::object_from(vec![
                     ("type", V::str("Branch")),
@@ -5011,6 +5158,10 @@ impl<'r> Validator<'r> {
         // list, so the unparser can keep statement order after hosts remove
         // plans.
         result.define_hidden("planOrder", plan_order);
+        result.define_hidden(
+            "compileDecisions",
+            V::array_from(std::mem::take(&mut self.compile_decisions)),
+        );
         Ok(result)
     }
 }

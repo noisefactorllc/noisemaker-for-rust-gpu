@@ -1859,7 +1859,8 @@ impl<'r> Validator<'r> {
         let raw_kw = call.get_opt("kwargs");
         let kw = if raw_kw.truthy() {
             let copy = raw_kw.spread();
-            let _ = aliases::resolve_param_aliases(self.registry, &op_name, &copy)?;
+            let _ =
+                aliases::resolve_param_aliases(self.registry, &op_name, &copy, self.is_legacy_1x)?;
             copy
         } else {
             V::Undefined
@@ -3611,7 +3612,8 @@ impl<'r> Validator<'r> {
         // Resolve deprecated param aliases (`lang/validator.js`): the warnings
         // fire once per aliased key and the kwargs carry the canonical names.
         if kw.truthy() {
-            let warnings = aliases::resolve_param_aliases(self.registry, &op_name, &kw)?;
+            let warnings =
+                aliases::resolve_param_aliases(self.registry, &op_name, &kw, self.is_legacy_1x)?;
             for w in warnings {
                 self.push_diag("S007", original, Some(w))?;
             }
@@ -4876,6 +4878,14 @@ impl<'r> Validator<'r> {
                     }
                 }
             } else {
+                // Edition integers still round before clamping, without the
+                // current edition's precision restriction.
+                let value = match value {
+                    V::Num(raw) if is_int_type && raw.is_finite() => {
+                        V::num(crate::discrete_int::round_discrete_canonical(raw))
+                    }
+                    other => other,
+                };
                 let clamped = clamp(&value, def_min, def_max);
                 if !clamped.strict_equals(&value) {
                     self.push_diag(

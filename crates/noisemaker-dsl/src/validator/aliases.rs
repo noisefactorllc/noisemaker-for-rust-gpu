@@ -29,12 +29,40 @@ pub(crate) fn resolve_param_aliases(
     registry: &Registry,
     op_name: &str,
     kwargs: &V,
+    is_legacy_1x: bool,
 ) -> Result<Vec<String>, JsError> {
-    let (Some(aliases), V::Obj(kwargs)) = (registry.param_aliases.get(op_name), kwargs) else {
+    let V::Obj(kwargs) = kwargs else {
+        return Ok(Vec::new());
+    };
+    let mut kwargs = kwargs.borrow_mut();
+    // A graph can use an isolated edition whose blend input predates the rename.
+    // Translate the current spelling only when the selected spec needs it.
+    if is_legacy_1x
+        && op_name == "mixer.blendMode"
+        && let Some(args) = registry
+            .ops
+            .get(op_name)
+            .and_then(|op| op.get("args").as_array())
+    {
+        let declares = |name: &str| {
+            args.iter()
+                .any(|arg| arg.get("name").as_str() == Some(name))
+        };
+        for (old, current) in crate::migration::renamed_input_aliases_for(op_name) {
+            if declares(old)
+                && !declares(current)
+                && let Some(value) = kwargs.get(current).cloned()
+            {
+                // Keep the current value when both are present.
+                kwargs.insert(old, value);
+                kwargs.remove(current);
+            }
+        }
+    }
+    let Some(aliases) = registry.param_aliases.get(op_name) else {
         return Ok(Vec::new());
     };
     let mut warnings = Vec::new();
-    let mut kwargs = kwargs.borrow_mut();
     for (old_name, new_name) in aliases {
         let Some(value) = kwargs.get(old_name).cloned() else {
             continue;

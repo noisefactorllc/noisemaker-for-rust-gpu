@@ -1,3 +1,4 @@
+use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
 use noisemaker_dsl::shaders_pragma::{
     ShadersPragmaPrecision, is_legacy_1x_edition, is_valid_shaders_pragma, parse_shaders_pragma,
 };
@@ -97,6 +98,52 @@ fn invalid_shaders_pragmas_report_p014() {
     assert!(!is_valid_shaders_pragma("1.00"));
     assert!(!is_valid_shaders_pragma("1.0.01"));
     assert!(!is_valid_shaders_pragma("1.0.0.0"));
+}
+
+#[test]
+fn edition_integer_arguments_round_after_drawing() {
+    let reg = Registry::with_catalog();
+    for (expr, expected) in [("6.33", 6.0), ("6.5", 7.0), ("6.99", 7.0)] {
+        let src = format!("search synth\nshaders 1.0\nnoise(seed: {expr}).write(o0)\nrender(o0)\n");
+        let compiled = compile(&src, &reg).unwrap();
+        let args = compiled.get("plans").at(0).get("chain").at(0).get("args");
+        assert_eq!(args.get("seed").as_f64(), Some(expected));
+        assert!(compiled.get("diagnostics").as_array().unwrap().is_empty());
+    }
+
+    let src = "search synth, filter, mixer\nseed 42\nshaders 1.0\ncell(seed: rand(1, 9)).blur(radiusX: rand(1, 9)).write(o0)\nrender(o0)\n";
+    let compiled = compile(src, &reg).unwrap();
+    let chain = compiled.get("plans").at(0).get("chain");
+    assert_eq!(chain.at(0).get("args").get("seed").as_f64(), Some(3.0));
+    assert_eq!(chain.at(1).get("args").get("radiusX").as_f64(), Some(2.0));
+    let graph = compile_graph(src, &reg, &CompileOptions::default()).unwrap();
+    let uniforms = graph.get("passes").at(0).get("uniforms");
+    assert_eq!(uniforms.get("seed").as_f64(), Some(3.0));
+    // The isolated graph declares radiusX as a float.
+    let blur = graph.get("passes").at(1).get("uniforms");
+    assert_eq!(blur.get("radiusX").as_f64(), Some(1.811161994934082));
+}
+
+#[test]
+fn edition_blend_input_connects_the_nested_effect_under_either_spelling() {
+    let reg = Registry::with_catalog();
+    for (edition, input) in [
+        ("shaders 1.0\n", "blendTex: cell()"),
+        ("shaders 1.0\n", "tex: cell()"),
+        ("shaders 1.0\n", "tex: read(o1), blendTex: cell()"),
+        ("shaders 1.0\n", "blendTex: cell(), tex: read(o1)"),
+        ("", "blendTex: cell()"),
+    ] {
+        let src = format!(
+            "search synth, mixer\n{edition}cell().blendMode({input}, mix: 3).write(o0)\nrender(o0)\n"
+        );
+        let graph = compile_graph(&src, &reg, &CompileOptions::default()).unwrap();
+        let blend = graph.get("passes").at(2);
+        assert_eq!(blend.get("effectKey").as_str(), Some("mixer.blendMode"));
+        let inputs = blend.get("inputs");
+        assert_eq!(inputs.get("inputTex").as_str(), Some("node_0_out"));
+        assert_eq!(inputs.get("tex").as_str(), Some("node_1_out"));
+    }
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub mod aliases;
 pub mod enum_paths;
 pub mod func_syntax;
 mod heap;
+mod randomize;
 #[cfg(test)]
 mod reference_tests;
 pub mod string_literals;
@@ -761,6 +762,7 @@ pub fn validate_with_hooks(
         value_absolute: Vec::new(),
         diagnostics: Vec::new(),
         symbols: HashMap::new(),
+        random_lets: HashSet::new(),
         program_search_order: V::Undefined,
         temp_index: 0.0,
         reported_automation_cycles: HashSet::new(),
@@ -850,6 +852,7 @@ pub struct Validator<'r> {
     diagnostics: Vec<V>,
     /// `symbols` (a Map keyed by variable name).
     symbols: HashMap<String, V>,
+    random_lets: HashSet<String>,
     /// `programSearchOrder`.
     program_search_order: V,
     /// `tempIndex`.
@@ -1384,7 +1387,25 @@ impl<'r> Validator<'r> {
                 return Ok(result);
             }
         }
-        if let Some(fields) = automation_fields(&ty) {
+        if ty.is_str("Random") {
+            let mapped = self.substitute_call(node, "node", resolving)?;
+            let origin = node.get_opt("_origin");
+            mapped.define_hidden(
+                "_origin",
+                if origin.truthy() {
+                    origin
+                } else {
+                    node.clone()
+                },
+            );
+            return Ok(mapped);
+        }
+        let fields = match ty.as_str() {
+            Some("Binary") => Some(&["left", "right"][..]),
+            Some("Unary") => Some(&["arg"][..]),
+            _ => automation_fields(&ty),
+        };
+        if let Some(fields) = fields {
             let mapped = node.spread();
             for field in fields {
                 let value = node.get(field)?;
@@ -1419,11 +1440,17 @@ impl<'r> Validator<'r> {
         for a in array_for(&c.get("args")?, &format!("{expr}.args"), "map")? {
             mapped_args.push(self.substitute(&a, resolving)?);
         }
-        let mapped_call = V::object_from(vec![
-            ("type", V::str("Call")),
-            ("name", c.get("name")?),
-            ("args", V::array_from(mapped_args)),
-        ]);
+        let mapped_call = if c.get_opt("type").is_str("Random") {
+            let mapped = c.spread();
+            mapped.set("args", V::array_from(mapped_args))?;
+            mapped
+        } else {
+            V::object_from(vec![
+                ("type", V::str("Call")),
+                ("name", c.get("name")?),
+                ("args", V::array_from(mapped_args)),
+            ])
+        };
         for key in [
             "loc",
             "positionalsByIndex",
@@ -1460,8 +1487,29 @@ impl<'r> Validator<'r> {
         let v_expr = clone(&v.get("expr")?);
         let v_name = v.get("name")?;
         let resolving = vec![v_name.to_js_string()];
-        let expr = self.substitute(&v_expr, &resolving)?;
-        self.count_let_elements(&v_name.to_js_string(), &expr)?;
+        let mut expr = self.substitute(&v_expr, &resolving)?;
+        let name = v_name.to_js_string();
+        let mut random_let =
+            v_expr.get_opt("type").is_str("Ident") && self.reads_random_let(&v_expr);
+        if Self::is_effect_let(&expr) {
+            if randomize::calls_have_random(&expr) {
+                self.push_diag(
+                    "S013",
+                    v,
+                    Some(format!(
+                        "Random calls in an effect held by a let are not supported yet: '{name}'"
+                    )),
+                )?;
+            }
+            self.count_let_elements(&name, &expr)?;
+        } else if contains_random(&expr) {
+            let key = self.let_key_of(&name, "value");
+            expr = self.resolve_random_at(&expr, &key, self.scope_seed(), false, false)?;
+            if expr.is_undefined() {
+                return Ok(());
+            }
+            random_let = true;
+        }
         self.mark_let_ids(&expr)?;
         if expr.truthy() && self.is_starter_chain(&expr)? {
             let head = first_chain_call(&expr)?;
@@ -1493,7 +1541,12 @@ impl<'r> Validator<'r> {
                 return Ok(());
             }
         }
-        let key = v_name.to_js_string();
+        let key = name;
+        if random_let {
+            self.random_lets.insert(key.clone());
+        } else {
+            self.random_lets.remove(&key);
+        }
         if ty.is_str("Chain")
             && expr
                 .get("chain")?
@@ -1571,14 +1624,17 @@ impl<'r> Validator<'r> {
     ) -> Result<Option<V>, JsError> {
         let key = self.next_occurrence("maybe".to_owned());
         let path = Self::join_key(&self.key_scope.join("/"), &key);
-        let p = self.substitute(&clone(&node.get("probability")?), &[])?;
+        let mut p = self.substitute(&clone(&node.get("probability")?), &[])?;
+        if contains_random(&p) {
+            p = self.resolve_random_at(&p, &format!("{key}/p"), self.scope_seed(), false, false)?;
+        }
         let taken = if p.get_opt("type").is_str("Number")
             && let V::Num(probability) = p.get_opt("value")
             && (0.0..=1.0).contains(&probability)
         {
             self.draws = true;
             let draw = crate::draws::draw_u32(self.scope_seed(), &format!("{path}/decide"));
-            f64::from(draw) < (probability * 4_294_967_296.0).floor()
+            crate::draws::chance_from(draw, probability)
         } else {
             if p.truthy() {
                 self.push_diag(
@@ -2020,17 +2076,18 @@ impl<'r> Validator<'r> {
         Ok(())
     }
 
-    fn count_let_elements(&mut self, var_name: &str, expr: &V) -> Result<(), JsError> {
+    fn is_effect_let(expr: &V) -> bool {
         let ty = expr.get_opt("type");
-        let is_effect_let = ty.is_str("Chain")
+        ty.is_str("Chain")
             || (ty.is_str("Call")
                 && !matches!(
                     expr.get_opt("name").as_str(),
                     Some("vec2" | "vec3" | "vec4")
-                ));
-        if !is_effect_let {
-            return Ok(());
-        }
+                ))
+    }
+
+    fn count_let_elements(&mut self, var_name: &str, expr: &V) -> Result<(), JsError> {
+        let ty = expr.get_opt("type");
         let let_key = self.let_key_of(var_name, "effect");
         let let_scope = self.key_scope.join("/");
         let calls = if ty.is_str("Chain") {
@@ -3100,6 +3157,14 @@ impl<'r> Validator<'r> {
                     )?;
                     continue;
                 }
+                if contains_random(&original.get_opt("surface")) {
+                    self.push_diag(
+                        "S013",
+                        &original,
+                        Some("A random call cannot choose a surface".to_owned()),
+                    )?;
+                    continue;
+                }
                 let surface = to_surface(&original.get("surface")?)?;
                 if !surface.truthy() {
                     self.push_diag(
@@ -3479,6 +3544,7 @@ impl<'r> Validator<'r> {
         // Sidecar map remembering the source form of each arg ('array' for a
         // literal `[…]`); absent until something sets a form.
         let mut arg_sources: Option<V> = None;
+        let mut random_sources: Option<V> = None;
         let kw = call.get("kwargs")?;
         // Resolve deprecated param aliases (`lang/validator.js`): the warnings
         // fire once per aliased key and the kwargs carry the canonical names.
@@ -3567,7 +3633,7 @@ impl<'r> Validator<'r> {
             {
                 authored.push(arg_key.clone());
             }
-            let node = self.substitute(&raw_binding_node, &[])?;
+            let mut node = self.substitute(&raw_binding_node, &[])?;
             if from_keyword {
                 seen.insert(arg_key.clone());
             }
@@ -3596,6 +3662,52 @@ impl<'r> Validator<'r> {
                     i += 1;
                     continue;
                 }
+            }
+            let param_type = def.get("type").as_str();
+            if node.get_opt("type").is_str("Func")
+                && node
+                    .get_opt("src")
+                    .as_str()
+                    .is_some_and(randomize::source_calls_random)
+            {
+                self.push_diag(
+                    "S013",
+                    original,
+                    Some(format!(
+                        "A random call cannot be evaluated at run time, in '{arg_key}' of {}()",
+                        call_name.to_js_string()
+                    )),
+                )?;
+                node = V::Undefined;
+            }
+            if contains_random(&node) {
+                let source = node;
+                let param_key = crate::migration::draw_key_param_name(&op_name, &arg_key);
+                node = self.resolve_random_at(
+                    &source,
+                    &Self::join_key(&element_key, &param_key),
+                    call_seed,
+                    restarts_keys || absolute_key,
+                    param_type == Some("int"),
+                )?;
+                if !node.is_undefined() {
+                    random_sources
+                        .get_or_insert_with(V::new_object)
+                        .set(&arg_key, source)?;
+                }
+            } else if node.truthy()
+                && (matches!(
+                    param_type,
+                    Some("color" | "boolean" | "vec2" | "vec3" | "vec4")
+                ) || matches!(
+                    node.get_opt("type").as_str(),
+                    Some("Oscillator" | "Midi" | "Audio")
+                ))
+                && self.reads_random_let(&raw_binding_node)
+            {
+                random_sources
+                    .get_or_insert_with(V::new_object)
+                    .set(&arg_key, raw_binding_node)?;
             }
             let resolved = self.resolve_arg(
                 ctx,
@@ -3672,6 +3784,13 @@ impl<'r> Validator<'r> {
         // Handle _skip meta-argument (skip this step in the pipeline).
         if kw.truthy() && !kw.get("_skip")?.is_undefined() {
             let skip_node = kw.get("_skip")?;
+            if contains_random(&skip_node) {
+                self.push_diag(
+                    "S013",
+                    original,
+                    Some("A random call cannot set _skip".to_owned()),
+                )?;
+            }
             if skip_node.truthy() && skip_node.get("type")?.is_str("Boolean") {
                 args.set("_skip", skip_node.get("value")?)?;
             } else {
@@ -3784,6 +3903,9 @@ impl<'r> Validator<'r> {
         // Sidecar source-form metadata for unparser round-trip.
         if let Some(sources) = arg_sources {
             step.set("argSources", sources)?;
+        }
+        if let Some(sources) = random_sources {
+            step.set("randomSources", sources)?;
         }
         if !authored_seeds.is_empty() {
             step.set(
@@ -4889,13 +5011,14 @@ impl<'r> Validator<'r> {
         };
         // A `let` inside a block applies to the rest of that block only, so a
         // block cannot change how statements outside it compile.
-        let mut shadowed: Vec<(String, Option<V>)> = Vec::new();
+        let mut shadowed: Vec<(String, Option<V>, bool)> = Vec::new();
         for s in items {
             if s.get("type")?.is_str("VarAssign") {
                 let name = s.get("name")?.to_js_string();
-                if !shadowed.iter().any(|(n, _)| *n == name) {
+                if !shadowed.iter().any(|(n, _, _)| *n == name) {
                     let previous = self.symbols.get(&name).cloned();
-                    shadowed.push((name, previous));
+                    let random = self.random_lets.contains(&name);
+                    shadowed.push((name, previous, random));
                 }
                 self.declare_var(&s)?;
                 // Kept as the parser node, like the top-level `vars` entries
@@ -4907,7 +5030,12 @@ impl<'r> Validator<'r> {
                 result.push(compiled);
             }
         }
-        for (name, previous) in shadowed {
+        for (name, previous, random) in shadowed {
+            if random {
+                self.random_lets.insert(name.clone());
+            } else {
+                self.random_lets.remove(&name);
+            }
             match previous {
                 Some(value) => {
                     self.symbols.insert(name, value);
@@ -4927,6 +5055,30 @@ impl<'r> Validator<'r> {
     fn with_source(plan: V, stmt: &V) -> V {
         plan.define_hidden("source", stmt.clone());
         plan
+    }
+
+    fn branch_condition(
+        &mut self,
+        condition: &V,
+        scope: &str,
+        branch: usize,
+    ) -> Result<V, JsError> {
+        self.report_reads_before_let(condition)?;
+        if !contains_random(condition) {
+            return self.eval_condition(condition);
+        }
+        let value = self.substitute(&clone(condition), &[])?;
+        let resolved = self.resolve_random_at(
+            &value,
+            &format!("{scope}/cond{branch}"),
+            self.scope_seed(),
+            false,
+            false,
+        )?;
+        if resolved.is_undefined() {
+            return Ok(V::Bool(false));
+        }
+        self.eval_condition(&resolved)
     }
 
     fn compile_if_branch(
@@ -4962,10 +5114,9 @@ impl<'r> Validator<'r> {
             ));
         }
         if ty.is_str("IfStmt") {
-            self.report_reads_before_let(&stmt.get("condition")?)?;
-            let cond = self.eval_condition(&stmt.get("condition")?)?;
             self.if_count += 1;
             let if_id = format!("if_{}", self.if_count);
+            let cond = self.branch_condition(&stmt.get("condition")?, &if_id, 0)?;
             let path = Self::join_key(&self.key_scope.join("/"), &if_id);
             let decision = |cond: &V| match cond {
                 V::Bool(_) => cond.clone(),
@@ -4989,8 +5140,7 @@ impl<'r> Validator<'r> {
             };
             let mut branch_index = 1usize;
             for e in elifs {
-                self.report_reads_before_let(&e.get("condition")?)?;
-                let cond = self.eval_condition(&e.get("condition")?)?;
+                let cond = self.branch_condition(&e.get("condition")?, &if_id, branch_index)?;
                 if !taken {
                     entry.push(decision(&cond));
                 }

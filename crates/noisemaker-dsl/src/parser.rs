@@ -120,7 +120,6 @@ pub fn parse_with_options(
         // GAP-027: opt-in strict subchain-argument validation. Default parsing
         // acceptance is unchanged; strict mode rejects unknown keys, duplicate
         // keys, and missing separators with stable diagnostic codes.
-        in_seed: false,
         strict_subchain_arguments: options.subchain_arguments.as_deref() == Some("strict"),
         // Track the search order for the program (set by search directive - REQUIRED)
         program_search_order: None,
@@ -384,7 +383,6 @@ struct Parser<'a> {
     tokens: &'a [Token],
     current: usize,
     strict_subchain_arguments: bool,
-    in_seed: bool,
     program_search_order: Option<Vec<String>>,
     program_shaders: Option<Value>,
     program_seed: Option<Value>,
@@ -2151,7 +2149,8 @@ impl<'a> Parser<'a> {
         let mut kwargs = Object::new();
         let mut keyword = false;
         let mut positional = false;
-        let allow_mixed = name_token.lexeme == "midi" || name_token.lexeme == "audio";
+        let allow_mixed = matches!(name_token.lexeme.as_str(), "midi" | "audio")
+            || crate::draws::is_random_function(&name_token.lexeme);
         self.skip_comments();
         if self.peek()?.kind != TokenType::RParen {
             loop {
@@ -2159,7 +2158,10 @@ impl<'a> Parser<'a> {
                 if self.peek()?.kind == TokenType::Ident
                     && self.type_at(self.current + 1) == Some(TokenType::Colon)
                 {
-                    if positional && !allow_mixed && self.peek()?.lexeme != "_id" {
+                    if positional
+                        && !allow_mixed
+                        && !matches!(self.peek()?.lexeme.as_str(), "_id" | "_seed")
+                    {
                         let t = self.peek()?;
                         return Err(self.error_at(
                             "P007",
@@ -2170,7 +2172,12 @@ impl<'a> Parser<'a> {
                     keyword = true;
                     self.parse_kwarg(&mut kwargs)?;
                 } else {
-                    if keyword && !allow_mixed && kwargs.keys().any(|key| key != "_id") {
+                    if keyword
+                        && !allow_mixed
+                        && kwargs
+                            .keys()
+                            .any(|key| !matches!(key.as_str(), "_id" | "_seed"))
+                    {
                         let t = self.peek()?;
                         return Err(self.error_at(
                             "P007",
@@ -2475,12 +2482,7 @@ impl<'a> Parser<'a> {
                         loc_value(token.line, token.col),
                     )));
                 }
-                // Keep random expressions in _seed intact for the element's S013.
-                if self.in_seed
-                    && matches!(
-                        token.lexeme.as_str(),
-                        "rand" | "randInt" | "pick" | "chance" | "randColor" | "choices"
-                    )
+                if crate::draws::is_random_function(&token.lexeme)
                     && self.type_at(self.current + 1) == Some(TokenType::LParen)
                 {
                     let call = self.parse_call()?;
@@ -2633,10 +2635,7 @@ impl<'a> Parser<'a> {
             let at = self.peek()?;
             (at.line, at.col)
         };
-        let outer_seed = self.in_seed;
-        self.in_seed |= key == "_seed";
         let mut value = self.parse_arg()?.node;
-        self.in_seed = outer_seed;
         // An element id's diagnostics point at its value, whatever its form.
         if key == "_id"
             && let Value::Object(ref mut map) = value

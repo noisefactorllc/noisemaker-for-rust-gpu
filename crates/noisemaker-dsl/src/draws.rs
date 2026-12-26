@@ -41,6 +41,48 @@ pub fn rand_int_from(u: u32, min: i64, max: i64) -> i64 {
     (i128::from(lo) + (i128::from(u) % range)) as i64
 }
 
+pub(crate) fn is_random_function(name: &str) -> bool {
+    matches!(
+        name,
+        "rand" | "randInt" | "pick" | "chance" | "randColor" | "choices"
+    )
+}
+
+pub(crate) fn rand_from(draw: u32, min: f64, max: f64) -> f64 {
+    let fraction = f64::from(draw >> 8) / 16_777_216.0;
+    let span = max - min;
+    if span.is_finite() {
+        min + fraction * span
+    } else {
+        min * (1.0 - fraction) + max * fraction
+    }
+}
+
+pub(crate) fn chance_from(draw: u32, probability: f64) -> bool {
+    f64::from(draw) < (probability * 4_294_967_296.0).floor()
+}
+
+pub(crate) fn rand_color_from(
+    draw: u32,
+    h: Option<f64>,
+    s: Option<f64>,
+    v: Option<f64>,
+) -> [f64; 4] {
+    let component = |name| rand_from(mix32(draw ^ fnv1a32(name)), 0.0, 1.0);
+    let h = h.unwrap_or_else(|| component("h"));
+    let s = s.unwrap_or_else(|| component("s"));
+    let v = v.unwrap_or_else(|| component("v"));
+    let channel = |n: f64| {
+        let mut k = n + 6.0 * (h - h.floor());
+        if k >= 6.0 {
+            k -= 6.0;
+        }
+        let value = v - (v * s) * k.min(4.0 - k).clamp(0.0, 1.0);
+        (255.0 * value + 0.5).floor().clamp(0.0, 255.0) / 255.0
+    };
+    [channel(5.0), channel(3.0), channel(1.0), 1.0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

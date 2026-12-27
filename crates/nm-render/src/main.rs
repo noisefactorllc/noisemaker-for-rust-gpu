@@ -1402,6 +1402,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn base_render_args() -> RenderArgs {
         RenderArgs {
@@ -1496,6 +1497,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The export kit injects the authored program as `program.dsl`
+    /// (`export-kit/kit.config.json`), so the DSL input the renderer is handed
+    /// is exactly this file: the Deck 2.5 download, with its authored seed and
+    /// element label.
+    const SEEDED_KIT_PROGRAM: &str = "\
+search synth, points, render
+seed 7
+noise().pointsEmit(_id: \"emit\").life().pointsRender().write(o0)
+render(o0)
+";
+
+    /// The same program short of the point simulation: a plain emitter.
+    const PLAIN_EMITTER_PROGRAM: &str = "\
+search synth, points, render
+seed 7
+noise().pointsEmit(_id: \"emit\").write(o0)
+render(o0)
+";
+
+    /// A scratch file under the temp directory, removed on drop.
+    struct ScratchFile(PathBuf);
+
+    impl ScratchFile {
+        fn dsl(name: &str, source: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "nm-render-scratch-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, source).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn seeded_kit_check(source: &str) -> Result<(), Failure> {
+        let file = ScratchFile::dsl("program.dsl", source);
+        let registry = std::rc::Rc::new(Registry::with_catalog());
+        check_dsl(file.path(), None, &registry)
+    }
+
+    #[test]
+    fn seeded_kit_program_compiles_as_the_dsl_input() {
+        assert!(seeded_kit_check(SEEDED_KIT_PROGRAM).is_ok());
+    }
+
+    #[test]
+    fn seeded_kit_program_matches_the_plain_emitter() {
+        assert!(seeded_kit_check(PLAIN_EMITTER_PROGRAM).is_ok());
+    }
+
+    #[test]
+    fn seeded_kit_program_malformed_seed_line_fails() {
+        let malformed = SEEDED_KIT_PROGRAM.replacen("seed 7", "seed seven", 1);
+        assert!(malformed.contains("seed seven"));
+        assert!(matches!(seeded_kit_check(&malformed), Err(Failure::Failed)));
     }
 
     #[test]

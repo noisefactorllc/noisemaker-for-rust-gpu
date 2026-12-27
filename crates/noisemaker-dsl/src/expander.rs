@@ -1883,6 +1883,7 @@ pub fn expand(
             // without overwriting authored arguments.
             let from = member(step, "from")?;
             let mut inline_bound_inputs = IndexMap::new();
+            let mut bound_geo = false;
             if !legacy_1x && is_inline_starter && !from.is_null() {
                 let prev_node_id = format!("node_{}", js_string(from));
                 let upstream_2d = texture_map
@@ -1910,7 +1911,6 @@ pub fn expand(
                     .unwrap_or_default();
                 let mut bound_2d = false;
                 let mut bound_3d = false;
-                let mut bound_geo = false;
                 if globals.is_truthy() {
                     for (global_name, def) in js_entries(globals) {
                         if !def.is_truthy() || authored_set.contains(&global_name) {
@@ -2270,6 +2270,17 @@ pub fn expand(
                     lanes.rgba = Value::Null;
                     reset_particle_pipeline = true;
                 }
+            }
+
+            // An inline starter that replaced the upstream geometry must not
+            // forward the stale geometry lane: a solid starter binds none, and
+            // without outputGeo nothing reseeds the lane below.
+            if !legacy_1x
+                && is_inline_starter
+                && !bound_geo
+                && !opt_member(effect_def, "outputGeo").is_truthy()
+            {
+                lanes.geo = Value::Null;
             }
 
             // Update currentInput for the next step in the chain.

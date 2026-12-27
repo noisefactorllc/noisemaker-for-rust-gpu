@@ -1,6 +1,36 @@
 use noisemaker_dsl::expander::{ExpandOptions, expand};
 use noisemaker_dsl::{Registry, Value, compile};
 
+#[test]
+fn volume_renderer_uses_the_current_chain_segment() {
+    let reg = Registry::with_catalog();
+    for (starter, texture, size) in [
+        ("", "node_0_volumeCache", 16.0),
+        (".solid()", "inputTex3d", 64.0),
+    ] {
+        let src = format!(
+            "search synth, synth3d, render\nnoise3d(volumeSize: x16){starter}.render3d().write(o0)\nrender(o0)"
+        );
+        let compiled = compile(&src, &reg).unwrap();
+        let expanded = expand(&compiled, &reg, &ExpandOptions::default()).unwrap();
+        let render = expanded
+            .passes
+            .iter()
+            .find(|pass| pass.get("effectFunc").as_str() == Some("render3d"))
+            .expect("render3d pass");
+        assert_eq!(
+            render.get("inputs").get("volumeCache").as_str(),
+            Some(texture),
+            "{src}"
+        );
+        assert_eq!(
+            render.get("uniforms").get("volumeSize").as_f64(),
+            Some(size),
+            "{src}"
+        );
+    }
+}
+
 /// The 3D source is replaced by the surface effect at the graph boundary: `o0`
 /// is written by `synth.solid`, and that pass takes no inputs, so the volume and
 /// geometry handles produced by `noise3d` are not reused by the surface chain.

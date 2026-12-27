@@ -1884,6 +1884,7 @@ pub fn expand(
             let from = member(step, "from")?;
             let mut inline_bound_inputs = IndexMap::new();
             let mut bound_geo = false;
+            let mut bound_3d = false;
             if !legacy_1x && is_inline_starter && !from.is_null() {
                 let prev_node_id = format!("node_{}", js_string(from));
                 let upstream_2d = texture_map
@@ -1910,7 +1911,6 @@ pub fn expand(
                     })
                     .unwrap_or_default();
                 let mut bound_2d = false;
-                let mut bound_3d = false;
                 if globals.is_truthy() {
                     for (global_name, def) in js_entries(globals) {
                         if !def.is_truthy() || authored_set.contains(&global_name) {
@@ -2281,6 +2281,15 @@ pub fn expand(
                 && !opt_member(effect_def, "outputGeo").is_truthy()
             {
                 lanes.geo = Value::Null;
+            }
+
+            if !legacy_1x
+                && is_inline_starter
+                && !bound_3d
+                && !opt_member(effect_def, "outputTex3d").is_truthy()
+                && !texture_map_get(&texture_map, &format!("{node_id}_out3d")).is_truthy()
+            {
+                lanes.input3d = Value::Null;
             }
 
             // Update currentInput for the next step in the chain.

@@ -11,7 +11,7 @@
 //! Seeds come from `seed 7`, whose first draw is 83. Every step is inspected
 //! field by field; there are no whole-graph snapshots.
 
-use noisemaker_dsl::compiler::{CompileOptions, compile_graph};
+use noisemaker_dsl::compiler::{CompileOptions, compile_graph, format_error};
 use noisemaker_dsl::{Registry, Value};
 
 /// Declares `noise(octaves: 3)`, saves it into the blend, then rebinds `c`.
@@ -22,6 +22,19 @@ const CONTROL: &str = "search synth, mixer\nseed 7\nlet c = noise(octaves: 5)\nl
 
 /// Rebinds the bare callee name from `noise` to `perlin` after saving `a`.
 const REBOUND_CALLEE: &str = "search synth, mixer\nseed 7\nlet n = noise\nlet a = blendMode(blendTex: n())\nlet n = perlin\nsolid().a().write(o0)\nrender(o0)\n";
+
+/// The saved call carries `octaves: 3`, then the bare callee `a` is rebound
+/// to `noise` before the blend is written.
+const REBOUND_ARGUMENT: &str = "search synth, mixer\nseed 7\nlet a = noise().noise()\nlet c = a(octaves: 3)\nlet a = noise\nnoise().blendMode(blendTex: c).write(o0)\nrender(o0)\n";
+
+/// The same shape with `a` rebound to `perlin` and no options on the call.
+const REBOUND_ARGUMENT_PERLIN: &str = "search synth, mixer\nseed 7\nlet a = noise().noise()\nlet c = a()\nlet a = perlin\nnoise().blendMode(blendTex: c).write(o0)\nrender(o0)\n";
+
+/// `octaves: 3` saved with no rebind: `a` names a chain, not an effect.
+const UNREBOUND_ARGUMENT: &str = "search synth, mixer\nseed 7\nlet a = noise().noise()\nlet c = a(octaves: 3)\nnoise().blendMode(blendTex: c).write(o0)\nrender(o0)\n";
+
+/// The bare saved call with no rebind at all.
+const UNREBOUND_CALLEE: &str = "search synth, mixer\nseed 7\nlet a = noise().noise()\nlet c = a()\nnoise().blendMode(blendTex: c).write(o0)\nrender(o0)\n";
 
 /// One compiled pass, flattened to the fields these regressions are about.
 #[derive(Debug, PartialEq)]
@@ -239,4 +252,124 @@ fn the_rebinding_of_the_callee_emits_no_pass_of_its_own() {
         rebound.iter().all(|step| step.effect != "synth.perlin"),
         "the later `let n = perlin` must not reach the saved blend: {rebound:?}"
     );
+}
+
+/// The saved call keeps `octaves: 3` through the rebind of `a` to `noise`:
+/// the producer is the second draw of `seed 7` (32) with octaves 3, and the
+/// chain head `noise()` before the blend draws 61.
+#[test]
+fn rebinding_the_callee_keeps_the_saved_arguments_options() {
+    let rebound = steps(REBOUND_ARGUMENT);
+    let effects: Vec<&str> = rebound.iter().map(|step| step.effect.as_str()).collect();
+    assert_eq!(
+        effects,
+        vec!["synth.noise", "synth.noise", "mixer.blendMode", "write"],
+        "steps for:\n{REBOUND_ARGUMENT}"
+    );
+    let (outer, saved, blend, write) = (&rebound[0], &rebound[1], &rebound[2], &rebound[3]);
+
+    assert_eq!(
+        outer.seed,
+        Some(61.0),
+        "chain noise seed: {REBOUND_ARGUMENT}"
+    );
+    assert_eq!(
+        saved.effect, "synth.noise",
+        "saved callee: {REBOUND_ARGUMENT}"
+    );
+    assert_eq!(
+        saved.seed,
+        Some(32.0),
+        "saved callee seed: {REBOUND_ARGUMENT}"
+    );
+    assert_eq!(
+        saved.octaves,
+        Some(3.0),
+        "the saved call's own argument must survive the rebind: {REBOUND_ARGUMENT}"
+    );
+
+    // The blend reads the saved producer through `tex` and the chain head
+    // through `inputTex` — the two real passes above, not one shared copy.
+    assert_eq!(binding(blend, "tex"), binding(saved, "fragColor"));
+    assert_eq!(binding(blend, "inputTex"), binding(outer, "fragColor"));
+    assert_ne!(
+        binding(blend, "tex"),
+        binding(blend, "inputTex"),
+        "the blend must wire two distinct producers: {blend:?}"
+    );
+    assert_eq!(blend.seed, Some(32.0), "blend inherits the saved draw");
+    assert_eq!(blend.octaves, Some(3.0), "blend inherits octaves 3");
+    assert_eq!(blend.inputs.len(), 2, "blend inputs: {:?}", blend.inputs);
+    assert_eq!(
+        write.inputs,
+        vec![("src".to_owned(), binding(blend, "fragColor").to_owned())]
+    );
+    assert_eq!(
+        write.outputs,
+        vec![("color".to_owned(), "global_o0".to_owned())]
+    );
+}
+
+/// The same shape rebound to `perlin`: the saved bare call becomes a
+/// `synth.perlin` producer with seed 43, and the chain noise still draws 61.
+#[test]
+fn rebinding_the_callee_to_perlin_makes_the_saved_call_perlin() {
+    let rebound = steps(REBOUND_ARGUMENT_PERLIN);
+    let effects: Vec<&str> = rebound.iter().map(|step| step.effect.as_str()).collect();
+    assert_eq!(
+        effects,
+        vec!["synth.noise", "synth.perlin", "mixer.blendMode", "write"],
+        "steps for:\n{REBOUND_ARGUMENT_PERLIN}"
+    );
+    let (outer, saved, blend, write) = (&rebound[0], &rebound[1], &rebound[2], &rebound[3]);
+
+    assert_eq!(
+        outer.effect, "synth.noise",
+        "chain head: {REBOUND_ARGUMENT_PERLIN}"
+    );
+    assert_eq!(
+        outer.seed,
+        Some(61.0),
+        "chain noise seed: {REBOUND_ARGUMENT_PERLIN}"
+    );
+    assert_eq!(
+        saved.effect, "synth.perlin",
+        "saved callee: {REBOUND_ARGUMENT_PERLIN}"
+    );
+    assert_eq!(
+        saved.seed,
+        Some(43.0),
+        "perlin's own draw after the noise: {REBOUND_ARGUMENT_PERLIN}"
+    );
+
+    assert_eq!(binding(blend, "tex"), binding(saved, "color"));
+    assert_eq!(binding(blend, "inputTex"), binding(outer, "fragColor"));
+    assert_ne!(
+        binding(blend, "tex"),
+        binding(blend, "inputTex"),
+        "the blend must wire two distinct producers: {blend:?}"
+    );
+    assert_eq!(blend.seed, Some(43.0), "blend inherits the perlin draw");
+    assert_eq!(blend.inputs.len(), 2, "blend inputs: {:?}", blend.inputs);
+    assert_eq!(
+        write.inputs,
+        vec![("src".to_owned(), binding(blend, "fragColor").to_owned())]
+    );
+}
+
+/// Without the rebind `a` still names a chain, so both saved-call programs are
+/// refused with the pinned diagnostic and emit no graph at all.
+#[test]
+fn saved_calls_are_refused_without_the_rebind() {
+    for src in [UNREBOUND_ARGUMENT, UNREBOUND_CALLEE] {
+        let registry = Registry::with_catalog();
+        let err = compile_graph(src, &registry, &CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected a refusal for:\n{src}"));
+        let rendered = format_error(&err);
+        assert!(
+            rendered.contains("Unknown effect: 'a'"),
+            "refusal for:\n{src}\nwas {rendered}"
+        );
+    }
 }

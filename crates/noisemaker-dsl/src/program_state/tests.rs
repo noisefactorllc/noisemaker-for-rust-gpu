@@ -165,6 +165,21 @@ impl Console for Recorder {
 }
 
 #[test]
+fn extraction_reports_the_parser_location_even_without_a_message_suffix() {
+    let console = Rc::new(Recorder::default());
+    let previous = set_console(console.clone());
+    let effects = extract_effects_from_dsl("search synth\nlet x = -[1, 2]", &registry());
+    set_console(previous);
+
+    assert!(effects.is_empty());
+    let lines = console.0.borrow();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("DSL Syntax Error:"), "{lines:?}");
+    assert!(lines[0].contains("Expected number"), "{lines:?}");
+    assert!(lines[0].contains("line 2, column 10"), "{lines:?}");
+}
+
+#[test]
 fn listener_errors_are_logged_and_do_not_stop_dispatch() {
     let console = Rc::new(Recorder::default());
     let previous = set_console(console.clone());

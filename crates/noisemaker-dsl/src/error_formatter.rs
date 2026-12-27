@@ -9,6 +9,7 @@
 
 use crate::error::JsError;
 use crate::js::{is_js_whitespace, math_max, math_min, number_to_string, trim};
+use crate::lexer::{DiagnosticError, Location};
 use crate::unparser::jsv::{get, get_opt, pad_start, repeat, to_string};
 use crate::value::Value;
 
@@ -141,6 +142,15 @@ pub fn format_dsl_error(
     error: &JsError,
     options: &Value,
 ) -> Result<String, JsError> {
+    format_dsl_error_at(source, error, options, None)
+}
+
+fn format_dsl_error_at(
+    source: &Value,
+    error: &JsError,
+    options: &Value,
+    location: Option<Location>,
+) -> Result<String, JsError> {
     let raw_context = match options {
         Value::Object(_) => get(options, "contextLines")?,
         _ => Value::Undefined,
@@ -166,7 +176,14 @@ pub fn format_dsl_error(
         }
     };
 
-    let loc = parse_location(&message);
+    let loc = location
+        .filter(|loc| {
+            source
+                .as_str()
+                .is_none_or(|s| loc.column <= s.encode_utf16().count() as f64 + 1.0)
+        })
+        .map(|loc| (loc.line, loc.column))
+        .or_else(|| parse_location(&message));
     let core_message = extract_message(&message);
     // `!loc || typeof source !== 'string' || !source`
     let (Some((error_line, error_col)), Value::String(source)) = (loc, source) else {
@@ -277,11 +294,35 @@ pub fn format_compile_error(source: &str, error: &JsError) -> String {
     crate::compiler::format_error(error)
 }
 
-/// `isDslSyntaxError(error)`: a `SyntaxError` whose message carries a location.
+/// Prefer the original token position when multiline tokens put the message
+/// coordinates behind the source, or the parser omits them from the message.
+pub(crate) fn format_syntax_diagnostic(source: &str, err: &DiagnosticError) -> Option<String> {
+    let valid = |n: f64| n > 0.0 && n <= 9_007_199_254_740_991.0 && n.fract() == 0.0;
+    let location = err.diagnostic.as_ref().and_then(|d| d.location);
+    let location = location.filter(|loc| valid(loc.line) && valid(loc.column));
+    if !is_syntax_error_at(&err.error, location) {
+        return None;
+    }
+    Some(
+        format_dsl_error_at(
+            &Value::from(source),
+            &err.error,
+            &Value::Undefined,
+            location,
+        )
+        .unwrap_or_else(|e| e.to_string()),
+    )
+}
+
+/// A plain syntax error with a location in its message.
 pub fn is_dsl_syntax_error(error: &JsError) -> bool {
+    is_syntax_error_at(error, None)
+}
+
+fn is_syntax_error_at(error: &JsError, location: Option<Location>) -> bool {
     match error {
         JsError::Error { name, message } => {
-            name == "SyntaxError" && parse_location(message).is_some()
+            name == "SyntaxError" && (location.is_some() || parse_location(message).is_some())
         }
         JsError::Thrown(_) => false,
     }

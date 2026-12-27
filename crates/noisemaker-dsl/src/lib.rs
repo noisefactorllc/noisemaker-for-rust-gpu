@@ -77,9 +77,17 @@ pub fn compile_with_options(
     options: &parser::ParseOptions,
     registry: &Registry,
 ) -> Result<Value, JsError> {
-    let tokens = lexer::lex(src)?;
-    let ast = parser::parse_with_options(&tokens, registry, options).map_err(JsError::from)?;
-    validator::validate(&ast, registry)
+    compile_with_diagnostics(src, options, registry).map_err(JsError::from)
+}
+
+fn compile_with_diagnostics(
+    src: &str,
+    options: &parser::ParseOptions,
+    registry: &Registry,
+) -> Result<Value, lexer::DiagnosticError> {
+    let tokens = lexer::lex_with_diagnostics(src)?;
+    let ast = parser::parse_with_options(&tokens, registry, options)?;
+    validator::validate(&ast, registry).map_err(lexer::DiagnosticError::plain)
 }
 
 /// The frontend stages that `nm-render dump` and the parity gate compare.

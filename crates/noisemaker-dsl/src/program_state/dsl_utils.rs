@@ -6,7 +6,8 @@ use std::cell::Cell;
 
 use super::console::{self, ConsoleArg};
 use crate::JsError;
-use crate::error_formatter::{format_dsl_error, is_dsl_syntax_error};
+use crate::error_formatter::format_syntax_diagnostic;
+use crate::lexer::DiagnosticError;
 use crate::registry::Registry;
 use crate::unparser::jsv::{cannot_read, entries, get, member, not_a_function, spread_into};
 use crate::value::{Object, Value};
@@ -134,34 +135,27 @@ pub fn extract_effects_from_dsl(dsl: &str, registry: &Registry) -> Vec<EffectInf
     if dsl.is_empty() {
         return effects;
     }
-    if let Err(err) = collect_effects(dsl, registry, &mut effects) {
-        if is_dsl_syntax_error(&err) {
-            let formatted = match format_dsl_error(&Value::from(dsl), &err, &Value::Undefined) {
-                Ok(text) => text,
-                // formatDslError threw inside the catch block: the reference
-                // would propagate that error out of extractEffectsFromDsl. The
-                // formatter only throws for non-string sources, which `dsl` is
-                // not.
-                Err(e) => e.to_string(),
-            };
+    let compiled = if is_legacy_1x_oracle() {
+        compile(dsl, registry).map_err(DiagnosticError::plain)
+    } else {
+        crate::compile_with_diagnostics(dsl, &Default::default(), registry)
+    };
+    if let Err(err) = compiled
+        .and_then(|result| collect_effects(result, &mut effects).map_err(DiagnosticError::plain))
+    {
+        if let Some(formatted) = format_syntax_diagnostic(dsl, &err) {
             console::warn(&[ConsoleArg::from(format!("DSL Syntax Error:\n{formatted}"))]);
         } else {
             console::warn(&[
                 "Failed to parse DSL for effect extraction:".into(),
-                err.into(),
+                err.error.into(),
             ]);
         }
     }
     effects
 }
 
-fn collect_effects(
-    dsl: &str,
-    registry: &Registry,
-    effects: &mut Vec<EffectInfo>,
-) -> Result<(), JsError> {
-    // Compile to get resolved args with rawKwargs preserved on each step
-    let result = compile(dsl, registry)?;
+fn collect_effects(result: Value, effects: &mut Vec<EffectInfo>) -> Result<(), JsError> {
     let plans = member(&result, "plans");
     if !result.is_truthy() || !plans.is_truthy() {
         return Ok(());

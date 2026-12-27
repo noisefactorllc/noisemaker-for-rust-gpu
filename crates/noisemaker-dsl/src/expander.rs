@@ -2253,6 +2253,25 @@ pub fn expand(
                 passes.push(pass);
             }
 
+            let mut reset_particle_pipeline = false;
+
+            // An inline starter that replaces the emitter never writes xyz/vel/rgba,
+            // so the previous pipeline's particle lanes must be dropped here rather
+            // than inherited by the next step's pointsRender deposits.
+            if !legacy_1x && is_inline_starter && !creates_particle_textures {
+                let node_output_xyz =
+                    texture_map_get(&texture_map, &format!("{node_id}_outXyz")).is_truthy();
+                if !opt_member(effect_def, "outputXyz").is_truthy()
+                    && !node_output_xyz
+                    && find_cooperating_group_resource(effect_def, "global_xyz").is_none()
+                {
+                    lanes.xyz = Value::Null;
+                    lanes.vel = Value::Null;
+                    lanes.rgba = Value::Null;
+                    reset_particle_pipeline = true;
+                }
+            }
+
             // Update currentInput for the next step in the chain.
             lanes.input = texture_map_get(&texture_map, &format!("{node_id}_out"));
 
@@ -2377,6 +2396,13 @@ pub fn expand(
                 }
             }
             tracker.finish(&mut element_keys, &mut step_state_keys);
+
+            // Release the previous particle pipeline once this step no longer
+            // borrows it as the active pipeline.
+            if reset_particle_pipeline {
+                current_particle_pipeline_id = None;
+                current_particle_owner = None;
+            }
         }
 
         // The final output of the chain (.write(o0)).

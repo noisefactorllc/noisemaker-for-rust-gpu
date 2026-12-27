@@ -3860,6 +3860,37 @@ impl<'r> Validator<'r> {
             seen.insert("_skip".to_owned());
         }
 
+        // Handle _drawOp meta-argument: the op this call site draws. It is a
+        // call-site directive, never a graph parameter, so it is consumed here
+        // and kept off `args`: the step-arg mapping turns every `args` entry
+        // into a uniform, and the drawn pass must be identical to plain noise
+        // (50d8877f). Malformed values are reported the way the sibling
+        // `_skip`/`_id` directives report them: a random call is S013, a
+        // non-literal is S001. The key is marked seen either way so the value
+        // is never re-reported as an unknown argument.
+        if kw.truthy() && !kw.get("_drawOp")?.is_undefined() {
+            let draw_op = kw.get("_drawOp")?;
+            if contains_random(&draw_op) {
+                self.push_diag(
+                    "S013",
+                    original,
+                    Some("A random call cannot set _drawOp".to_owned()),
+                )?;
+            } else if !(draw_op.get_opt("type").is_str("String")
+                && draw_op.get_opt("_varRef").is_undefined())
+            {
+                self.push_diag(
+                    "S001",
+                    &draw_op,
+                    Some(
+                        "_drawOp: takes a string literal naming the op this call site draws"
+                            .to_owned(),
+                    ),
+                )?;
+            }
+            seen.insert("_drawOp".to_owned());
+        }
+
         if kw.truthy() {
             for key in object_keys(&kw)? {
                 if !seen.contains(&key) {

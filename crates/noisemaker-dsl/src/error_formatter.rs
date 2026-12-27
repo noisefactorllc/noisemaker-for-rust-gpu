@@ -58,33 +58,14 @@ fn parse_location(message: &str) -> Option<(f64, f64)> {
     None
 }
 
-/// Whether `s` is exactly `at line \d+ col(?:umn)? \d+` (the suffix the
-/// location regex anchors at the end of the message).
-fn location_suffix_matches(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("at line ") else {
-        return false;
-    };
-    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if n == 0 {
-        return false;
-    }
-    let Some(rest) = rest[n..].strip_prefix(" col") else {
-        return false;
-    };
-    let tail = |r: &str| {
-        let n = r.bytes().take_while(u8::is_ascii_digit).count();
-        n > 0 && n == r.len()
-    };
-    rest.strip_prefix("umn ").is_some_and(tail) || rest.strip_prefix(' ').is_some_and(tail)
-}
-
-/// `extractMessage(message)`: the message without its trailing location suffix
-/// (`message.replace(/\s+at line \d+ col(?:umn)? \d+$/, '').trim()`).
+/// `extractMessage(message)`: the message without its first
+/// `\s+at line \d+ col(?:umn)? \d+` that ends the message or sits directly
+/// before `. Valid:` (`message.replace(..., '').trim()`); the hint is kept.
 fn extract_message(message: &str) -> String {
     let chars: Vec<(usize, char)> = message.char_indices().collect();
-    // The leftmost match: the start of a whitespace run followed by the suffix.
+    // The leftmost match: the start of a whitespace run followed by a location
+    // and then the end of the message or `. Valid:`.
     let mut i = 0;
-    let mut stripped: Option<&str> = None;
     while i < chars.len() {
         if !is_js_whitespace(chars[i].1) {
             i += 1;
@@ -96,13 +77,40 @@ fn extract_message(message: &str) -> String {
             j += 1;
         }
         let after = chars.get(j).map_or(message.len(), |c| c.0);
-        if j > i && location_suffix_matches(&message[after..]) {
-            stripped = Some(&message[..run_start]);
-            break;
+        if j > i
+            && let Some(len) = location_end_before_hint(&message[after..])
+        {
+            let rest = &message[after + len..];
+            return trim(&format!("{}{rest}", &message[..run_start])).to_owned();
         }
         i = j;
     }
-    trim(stripped.unwrap_or(message)).to_owned()
+    trim(message).to_owned()
+}
+
+/// The length of the `at line \d+ col(?:umn)? \d+` at the start of `s`, when
+/// the location ends `s` or is followed directly by `. Valid:`.
+fn location_end_before_hint(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("at line ")?;
+    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    let rest = rest[n..].strip_prefix(" col")?;
+    // `col(?:umn)? ` -- the longer alternative first.
+    let rest = rest
+        .strip_prefix("umn ")
+        .or_else(|| rest.strip_prefix(' '))?;
+    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    let tail = &rest[n..];
+    if tail.is_empty() || tail.starts_with(". Valid:") {
+        Some(s.len() - tail.len())
+    } else {
+        None
+    }
 }
 
 /// `lines[index]` for a numeric index (`undefined` outside the array or for a
@@ -169,6 +177,10 @@ pub fn format_dsl_error(
     }
     let lines: Vec<&str> = source.split('\n').collect();
     let line_count = lines.len() as f64;
+    // The marker column is capped at the whole source's UTF-16 length, so a
+    // stale column past the end pads only to the source's end; the reported
+    // column above keeps its number.
+    let source_len = source.encode_utf16().count() as f64;
 
     let mut parts = vec![
         format!("SyntaxError: {core_message}"),
@@ -186,7 +198,7 @@ pub fn format_dsl_error(
 
     let marker = |width: usize, text: &str| -> Result<String, JsError> {
         let pointer_padding = repeat(" ", (width + 5) as f64)?;
-        let col_padding = repeat(" ", math_max(0.0, error_col - 1.0))?;
+        let col_padding = repeat(" ", math_min(math_max(0.0, error_col - 1.0), source_len))?;
         Ok(format!("{pointer_padding}{col_padding}^-- {text}"))
     };
 
@@ -304,7 +316,16 @@ mod tests {
         );
         assert_eq!(
             extract_message("  osc() unknown at line 1 col 2. Valid: x  "),
-            "osc() unknown at line 1 col 2. Valid: x"
+            "osc() unknown. Valid: x"
+        );
+        // Only a location that ends the message or precedes `. Valid:` goes.
+        assert_eq!(
+            extract_message("osc() unknown at line 1 col 20. Valid: rate, phase"),
+            "osc() unknown. Valid: rate, phase"
+        );
+        assert_eq!(
+            extract_message("a at line 1 column 2. Valid: x"),
+            "a. Valid: x"
         );
     }
 
@@ -339,6 +360,49 @@ mod tests {
         assert_eq!(
             out,
             "SyntaxError: x\n  --> line 3, column 1\n\n  1 | a\n      ^-- end of program"
+        );
+    }
+
+    #[test]
+    fn caps_marker_at_source_length() {
+        // A stale column past the source end keeps its reported number but pads
+        // the marker only to the end of the whole source: `a\nsearch synth` is 14
+        // UTF-16 units, so the maximum padding is 14, not that line's 1.
+        let src = Value::from("a\nsearch synth");
+        assert_eq!("a\nsearch synth".encode_utf16().count(), 14);
+        let err = JsError::syntax("x at line 1 col 40");
+        let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
+        // 6 spaces of line-number padding plus the capped 14.
+        let marker = format!("{}^-- error here", " ".repeat(6 + 14));
+        assert_eq!(
+            out,
+            format!(
+                "SyntaxError: x\n  --> line 1, column 40\n\n  1 | a\n{marker}\n  2 | search synth"
+            )
+        );
+
+        // A column inside the whole source is not capped by its own line:
+        // line 1 column 10 pads 9, not the 7 of `noise()`.
+        let src = Value::from("noise()\nfoo\nbar()");
+        let err = JsError::syntax("x at line 1 col 10");
+        let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
+        let marker = format!("{}^-- error here", " ".repeat(6 + 9));
+        assert_eq!(
+            out,
+            format!(
+                "SyntaxError: x\n  --> line 1, column 10\n\n  1 | noise()\n{marker}\n  2 | foo\n  3 | bar()"
+            )
+        );
+    }
+
+    #[test]
+    fn keeps_valid_hint() {
+        let src = Value::from("osc()\nrender(o0)");
+        let err = JsError::syntax("osc() unknown at line 1 col 2. Valid: rate, phase");
+        let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
+        assert_eq!(
+            out,
+            "SyntaxError: osc() unknown. Valid: rate, phase\n  --> line 1, column 2\n\n  1 | osc()\n       ^-- error here\n  2 | render(o0)"
         );
     }
 }

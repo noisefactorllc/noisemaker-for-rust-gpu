@@ -4034,10 +4034,23 @@ impl<'r> Validator<'r> {
         // array with its source form recorded.
         if node.truthy() && ntype.is_str("ArrayLiteral") {
             let mut value = Vec::new();
+            // A nonfinite component in the `[...]` form of a vec3 argument takes
+            // the same S002 fallback as the `vec3(...)` form below.
+            let finite_required = def.get("type").as_str() == Some("vec3");
+            let mut nonfinite = false;
             let elements = iterate(&node.get("elements")?, Some("node.elements"))?;
             for el in elements {
                 if el.get("type")?.is_str("Number") {
-                    value.push(el.get("value")?);
+                    let item = el.get("value")?;
+                    if finite_required && !matches!(item, V::Num(n) if n.is_finite()) {
+                        self.push_diag(
+                            "S002",
+                            &el,
+                            Some(format!("Argument out of range for '{shown_def}' in {shown_call}() (got {}, requires a finite number)", item.to_js_string())),
+                        )?;
+                        nonfinite = true;
+                    }
+                    value.push(item);
                 } else {
                     self.push_diag(
                         "S002",
@@ -4051,6 +4064,9 @@ impl<'r> Validator<'r> {
             }
             let sources = arg_sources.get_or_insert_with(V::new_object);
             sources.set(arg_key, V::str("array"))?;
+            if nonfinite {
+                return Ok(Some(V::from_value(def_default)));
+            }
             return Ok(Some(V::array_from(value)));
         }
 
@@ -4069,6 +4085,7 @@ impl<'r> Validator<'r> {
                 _ => 4.0,
             };
             let paired = (def_type == Some("vec2") && callee == "vec2")
+                || (def_type == Some("vec3") && callee == "vec3")
                 || (def_type == Some("color") && (callee == "vec3" || callee == "vec4"));
             if paired
                 && !node.get_opt("kwargs").truthy()

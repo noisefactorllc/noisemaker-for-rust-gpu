@@ -206,7 +206,7 @@ fn compute_noise_value(
 
     var value : f32 = clamp(base_noise * 0.5 + 0.5, 0.0, 1.0);
 
-    if (speed != 0.0 && time != 0.0) {
+    if (speed != 0.0) {
         let time_seed : vec3<f32> = vec3<f32>(
             base_seed.x + 54.0,
             base_seed.y + 82.0,
@@ -219,7 +219,10 @@ fn compute_noise_value(
         ));
         let time_value : f32 = clamp(time_noise * 0.5 + 0.5, 0.0, 1.0);
         let scaled_time : f32 = periodic_value(time, time_value) * speed;
-        value = clamp01(periodic_value(scaled_time, value));
+        let warped : f32 = clamp01(periodic_value(scaled_time, value));
+        let anchor_s : f32 = sin(angle * 0.5);
+        let anchor : f32 = anchor_s * anchor_s;
+        value = value + (warped - value) * anchor;
     }
 
     return clamp01(value);
@@ -392,7 +395,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let base_pos : vec2<f32> = vec2<f32>(f32(gid.x), f32(gid.y));
     let coord : vec2<u32> = vec2<u32>(global_px);
 
-    let time : f32 = params.dims0.w;
+    let time : f32 = fract(params.dims0.w);
     let speed : f32 = params.dims1.x;
 
     let red : f32 = warped_channel_value(

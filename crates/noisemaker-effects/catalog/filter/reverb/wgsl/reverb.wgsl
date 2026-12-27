@@ -22,10 +22,6 @@ fn applyWrap(uv: vec2<f32>) -> vec2<f32> {
     return clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));  // clamp
 }
 
-fn ridge_transform(color: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(1.0) - abs(color * 2.0 - vec4<f32>(1.0));
-}
-
 @fragment
 fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dimsU: vec2<u32> = textureDimensions(inputTex, 0);
@@ -38,18 +34,19 @@ fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Save original input for alpha blending
     let original: vec4<f32> = textureSample(inputTex, inputSampler, localUV);
 
-    // Sample at current position
-    var current: vec4<f32> = original;
-
-    // Apply ridge transform if enabled
+    // ridges folds the sampling domain, not the field values, so
+    // the ridged variant keeps the unridged value distribution across seeds.
     let useRidges: bool = ridges != 0;
+    var baseUV: vec2<f32> = localUV;
     if (useRidges) {
-        current = ridge_transform(current);
+        baseUV = 1.0 - abs(2.0 * baseUV - 1.0);
     }
+    let current: vec4<f32> = textureSample(inputTex, inputSampler, baseUV);
 
-    // Accumulate multiple scaled samples based on iterations
-    var accum: vec4<f32> = current;
-    var totalWeight: f32 = 1.0;
+    // Centered echo accumulation with an RMS weight norm keeps the blended
+    // field's spread constant across iteration counts.
+    var accum: vec4<f32> = current - vec4<f32>(0.5);
+    var weightNormAcc: f32 = 1.0;
     var weight: f32 = 0.5;
     var scale: f32 = 2.0;
 
@@ -58,20 +55,20 @@ fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let warpedGlobalUV: vec2<f32> = globalUV * scale;
         let wrappedGlobalUV: vec2<f32> = applyWrap(warpedGlobalUV);
         let sampledLocalUV: vec2<f32> = fract((wrappedGlobalUV * fullResolution - tileOffset) / dims);
-        var scaled: vec4<f32> = textureSample(inputTex, inputSampler, sampledLocalUV);
-
+        var sampledUV: vec2<f32> = sampledLocalUV;
         if (useRidges) {
-            scaled = ridge_transform(scaled);
+            sampledUV = 1.0 - abs(2.0 * sampledUV - 1.0);
         }
+        let scaled: vec4<f32> = textureSample(inputTex, inputSampler, sampledUV);
 
-        accum = accum + scaled * weight;
-        totalWeight = totalWeight + weight;
+        accum = accum + (scaled - vec4<f32>(0.5)) * weight;
+        weightNormAcc = weightNormAcc + weight * weight;
 
         scale = scale * 2.0;
         weight = weight * 0.5;
     }
 
-    let result: vec4<f32> = accum / totalWeight;
+    let result: vec4<f32> = clamp(vec4<f32>(0.5) + accum / sqrt(max(weightNormAcc, 1e-12)), vec4<f32>(0.0), vec4<f32>(1.0));
 
     return vec4<f32>(mix(original.rgb, result.rgb, alpha), 1.0);
 }

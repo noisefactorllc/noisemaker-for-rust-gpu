@@ -195,7 +195,7 @@ fn sample_value_noise(
         spline_order,
     );
 
-    if (speed_value == 0.0 || time_value == 0.0) {
+    if (speed_value == 0.0) {
         return base_value;
     }
 
@@ -209,7 +209,10 @@ fn sample_value_noise(
         spline_order,
     );
     let scaled_time : f32 = periodic_value(time_value, time_field) * speed_value;
-    return periodic_value(scaled_time, base_value);
+    let warped : f32 = periodic_value(scaled_time, base_value);
+    let anchor_s : f32 = sin(time_value * PI);
+    let anchor : f32 = anchor_s * anchor_s;
+    return base_value + (warped - base_value) * anchor;
 }
 
 fn sample_grain_noise(
@@ -264,8 +267,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         return;
     }
 
-    // When paused, use time=0 for static noise; otherwise use actual time
-    let effective_time : f32 = select(params.time, 0.0, params.pause > 0.5);
+    // When paused, use time=0 for static noise; otherwise wrap loop time
+    let effective_time : f32 = select(fract(params.time), 0.0, params.pause > 0.5);
 
     let rs : f32 = max(params.renderScale, 1.0);
     let noise_value : f32 = sample_grain_noise(

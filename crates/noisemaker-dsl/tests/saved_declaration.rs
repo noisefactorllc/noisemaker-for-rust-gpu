@@ -94,3 +94,20 @@ fn written_label_survives_the_rebind() {
     );
     check(&src, vec![("synth.noise".to_owned(), 93)]);
 }
+
+/// A labelled call still consumes its occurrence: `let b = a(_id: "q")` takes
+/// `a_1` (drawing as the written label `q`), so the unlabelled `let c = a()`
+/// is `a_2` and seeds 66 rather than 32.
+#[test]
+fn labelled_call_consumes_the_occurrence() {
+    let src = format!(
+        "{HEAD}let a = noise().noise()\n\
+         let b = a(_id: \"q\")\n\
+         let c = a()\n\
+         let a = noise\n\
+         let d = c\n\
+         d().write(o0)\n\
+         render(o0)\n"
+    );
+    check(&src, vec![("synth.noise".to_owned(), 66)]);
+}

@@ -1336,6 +1336,51 @@ fn format_let_binding(expr: &Value, options: &UnparseOptions<'_>) -> Result<Valu
     format_let_expr(expr, &options)
 }
 
+/// `true` when a `none` surface argument is a blank surface the expander must
+/// still see: `step.from` is non-nullish and the step is an inline starter or a
+/// particles reader-writer, and the key was authored (in `authoredInputs`, in
+/// a non-`undefined` `step.rawKwargs[key]`, or by an original
+/// `step.args[key]` whose `name ?? original` is not `'none'`).
+fn blank_surface_is_explicit(call: &Value, key: &str) -> bool {
+    let step = get_opt(call, "step");
+    if step.is_nullish() || get_opt(&step, "from").is_nullish() {
+        return false;
+    }
+    let is_inline_starter = get_opt(&step, "inlineStarter").is_truthy();
+    let is_particles_rw = get_opt(&get_opt(call, "effectDef"), "cooperatingGroups")
+        .as_array()
+        .map(|groups| {
+            groups.iter().any(|entry| {
+                get_opt(entry, "group").as_str() == Some("particles")
+                    && get_opt(entry, "role").as_str() == Some("reader-writer")
+            })
+        })
+        .unwrap_or(false);
+    if !is_inline_starter && !is_particles_rw {
+        return false;
+    }
+    let authored = get_opt(&step, "authoredInputs")
+        .as_array()
+        .map(|items| items.iter().any(|item| item.as_str() == Some(key)))
+        .unwrap_or(false)
+        || get_opt(&step, "rawKwargs")
+            .as_object()
+            .is_some_and(|o| o.get(key).is_some_and(|v| !v.is_undefined()));
+    if authored {
+        return true;
+    }
+    // `original.name ?? original` strictly equals 'none' is an omitted default,
+    // not an authored blank: presence of `name`/`value` alone proves nothing.
+    let original = get_opt(&get_opt(&step, "args"), key);
+    let original_name = get_opt(&original, "name");
+    let source = if original_name.is_nullish() {
+        original
+    } else {
+        original_name
+    };
+    !strict_equals(&source, &"none".into())
+}
+
 /// `unparseCall(call, options)`: one `{name, kwargs, args}` call as DSL.
 ///
 /// Keyword arguments equal (after formatting) to their spec's default are
@@ -1412,14 +1457,14 @@ pub fn unparse_call(call: &Value, options: &UnparseOptions<'_>) -> Result<String
                     let formatted_value = format_argument(&value, &spec, &source_form)?;
                     let formatted_default =
                         format_value(&default, &spec, options, &Value::Undefined)?;
-                    // For surface params, 'none' must always be explicit when set
-                    // (so the expander binds the blank texture) — unless the default IS 'none'
-                    let none = Value::from("none");
-                    let is_explicit_none =
-                        strict_equals(&get_opt(&spec, "type"), &"surface".into())
-                            && strict_equals(&formatted_value, &none)
-                            && !strict_equals(&formatted_default, &none);
-                    if strict_equals(&formatted_value, &formatted_default) && !is_explicit_none {
+                    // A blank surface the expander must see: an inline starter
+                    // input or a particles reader-writer either forwards the
+                    // upstream image or keeps the authored blank, so an equal
+                    // default must not drop the argument.
+                    let keeps_blank_surface = strict_equals(&formatted_value, &"none".into())
+                        && strict_equals(&get_opt(&spec, "type"), &"surface".into())
+                        && blank_surface_is_explicit(call, &key);
+                    if strict_equals(&formatted_value, &formatted_default) && !keeps_blank_surface {
                         continue;
                     }
                 }
@@ -2845,6 +2890,12 @@ pub fn unparse(
             if inherited_seeds.is_truthy() {
                 call.insert("inheritedSeeds", inherited_seeds);
             }
+            // The step and its effect definition let unparse_call keep a blank
+            // surface that the expander binds from the upstream image.
+            call.insert("step", step.clone());
+            if effect_def.is_truthy() {
+                call.insert("effectDef", effect_def.clone());
+            }
             let authored_seeds = get(step, "authoredSeeds")?;
             if authored_seeds.is_truthy() {
                 let mut authored_map = Object::new();
@@ -3147,6 +3198,145 @@ mod tests {
             &"array".into(),
         );
         assert!(formatted.is_ok());
+    }
+
+    /// A blank surface on an inline starter or a particles reader-writer is
+    /// kept only when the key was authored: an omitted default stays omitted.
+    #[test]
+    fn blank_surface_kept_for_inline_starter_and_particles_reader_writer() {
+        let specs = js!({"inputTex": {"type": "surface", "default": "none"}});
+        let options = UnparseOptions {
+            specs: std::rc::Rc::new(specs),
+            ..UnparseOptions::default()
+        };
+        // Omitted default: the original source is `{name: 'none'}`, so the
+        // argument is not authored and the equal default is dropped.
+        let omitted = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "filter.blur",
+                "from": 1,
+                "inlineStarter": true,
+                "args": {"inputTex": {"name": "none", "value": "none"}}
+            }
+        });
+        assert_eq!(unparse_call(&omitted, &options).unwrap(), "blur()");
+
+        // Authored, but no upstream `from` to forward: nothing to keep.
+        let no_from = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "filter.blur",
+                "inlineStarter": true,
+                "authoredInputs": ["inputTex"],
+                "args": {}
+            }
+        });
+        assert_eq!(unparse_call(&no_from, &options).unwrap(), "blur()");
+
+        // Authored in rawKwargs: the blank is kept.
+        let authored = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "filter.blur",
+                "from": 1,
+                "inlineStarter": true,
+                "rawKwargs": {"inputTex": "none"},
+                "args": {}
+            }
+        });
+        assert_eq!(
+            unparse_call(&authored, &options).unwrap(),
+            "blur(inputTex: none)"
+        );
+
+        // A non-none original string edited to `none` is retained, both as a
+        // bare string and as an `{name, value}` record.
+        let edited = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "filter.blur",
+                "from": 1,
+                "inlineStarter": true,
+                "args": {"inputTex": "o1"}
+            }
+        });
+        assert_eq!(
+            unparse_call(&edited, &options).unwrap(),
+            "blur(inputTex: none)"
+        );
+
+        let edited_record = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "filter.blur",
+                "from": 1,
+                "inlineStarter": true,
+                "args": {"inputTex": {"name": "o1", "value": "o1"}}
+            }
+        });
+        assert_eq!(
+            unparse_call(&edited_record, &options).unwrap(),
+            "blur(inputTex: none)"
+        );
+
+        // Same call without the inline-starter step: the default is dropped.
+        let plain = js!({
+            "name": "blur",
+            "kwargs": {"inputTex": "none"},
+            "args": []
+        });
+        assert_eq!(unparse_call(&plain, &options).unwrap(), "blur()");
+
+        // A particles reader-writer keeps the authored blank too.
+        let particles = js!({
+            "name": "emit",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {
+                "op": "particles.emit",
+                "from": 1,
+                "authoredInputs": ["inputTex"],
+                "args": {}
+            },
+            "effectDef": {
+                "cooperatingGroups": [
+                    {"group": "particles", "role": "reader-writer", "resources": {"inputTex": "read-write"}}
+                ]
+            }
+        });
+        assert_eq!(
+            unparse_call(&particles, &options).unwrap(),
+            "emit(inputTex: none)"
+        );
+
+        // ... and keeps it when there is no original source at all: only an
+        // original `name ?? original` of 'none' marks an omitted default.
+        let particles_plain = js!({
+            "name": "emit",
+            "kwargs": {"inputTex": "none"},
+            "args": [],
+            "step": {"op": "particles.emit", "from": 1, "args": {}},
+            "effectDef": {
+                "cooperatingGroups": [
+                    {"group": "particles", "role": "reader-writer", "resources": {"inputTex": "read-write"}}
+                ]
+            }
+        });
+        assert_eq!(
+            unparse_call(&particles_plain, &options).unwrap(),
+            "emit(inputTex: none)"
+        );
     }
 
     #[test]

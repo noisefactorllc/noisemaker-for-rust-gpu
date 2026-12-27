@@ -70,9 +70,9 @@ fn feedback_owner() {
         read, written,
         "the hero step must read back the history it writes"
     );
-    assert!(
-        read.contains("hero"),
-        "the hero history surface is owned by its label, got {read}"
+    assert_eq!(
+        read, "id_hero@filter.feedback__selfTex",
+        "the hero history surface is named by its label"
     );
 
     // A second feedback labelled `other` keeps its own history.
@@ -87,6 +87,14 @@ fn feedback_owner() {
     assert_ne!(
         hero_read, other_read,
         "two labelled feedbacks must not share one history surface"
+    );
+    assert_eq!(
+        other_read, "id_other@filter.feedback__selfTex",
+        "other's history surface is named by its label"
+    );
+    assert_eq!(
+        hero_read, "id_hero@filter.feedback__selfTex",
+        "hero keeps its exact surface beside other"
     );
     assert_eq!(
         hero_read, read,
@@ -104,5 +112,35 @@ fn feedback_owner() {
     assert_eq!(
         shifted_read, read,
         "inserting an earlier chain must not move hero's history surface"
+    );
+
+    // Reverse order: `other` on o2 is inserted before hero. Both labelled
+    // histories must stay where they were, only their step indices shift.
+    let reverse = "search synth, filter\n\
+                   noise(seed: 4).feedback(_id: \"other\").write(o2)\n\
+                   noise(seed: 3).feedback(_id: \"hero\").write(o0)\n\
+                   render(o0)\n";
+    let (rev_hero_read, rev_hero_written) = surfaces(reverse, "hero");
+    let (rev_other_read, rev_other_written) = surfaces(reverse, "other");
+    assert_eq!(
+        rev_hero_read, rev_hero_written,
+        "hero still writes what it reads when other is inserted first"
+    );
+    assert_eq!(
+        rev_other_read, rev_other_written,
+        "other still writes what it reads when inserted before hero"
+    );
+    assert_eq!(
+        rev_hero_read, "id_hero@filter.feedback__selfTex",
+        "hero's history surface must not move when other precedes it"
+    );
+    assert_eq!(
+        rev_other_read, "id_other@filter.feedback__selfTex",
+        "other's history surface is still named by its label"
+    );
+    assert_eq!(
+        (rev_hero_read, rev_other_read),
+        (read, other_read),
+        "reversing the chains must not rename or swap either history surface"
     );
 }

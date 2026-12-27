@@ -2334,6 +2334,37 @@ pub fn unparse(
     // `compiled.planOrder`, the plans in source order. Without them, every
     // let comes before the plans.
     let vars = get(compiled, "vars")?;
+    // A `let` that declares an effect call with an explicit `_id` label can
+    // stand in for a chain head that reused it: `let hero = noise(_id: "hero")`
+    // unparses `hero()` at the head instead of repeating the labelled call.
+    // Only a label that names exactly one visible declaration is substituted.
+    let mut held_names: Vec<((String, String), String)> = Vec::new();
+    if let Some(var_items) = vars.as_array() {
+        for v in var_items {
+            if get_opt(v, "type").as_str() != Some("VarAssign") {
+                continue;
+            }
+            let name = get_opt(v, "name");
+            let Some(name) = name.as_str() else {
+                continue;
+            };
+            let expr = get_opt(v, "expr");
+            if expr.as_str().is_some() {
+                continue;
+            }
+            let effect = get_opt(&expr, "name");
+            let Some(effect) = effect.as_str() else {
+                continue;
+            };
+            // A let's `_id` stays a parsed `String` AST node, not a plain
+            // string; `element_id_value` accepts either form.
+            let label = element_id_value(&get_opt(&get_opt(&expr, "kwargs"), "_id"));
+            let Some(label) = label else {
+                continue;
+            };
+            held_names.push(((effect.to_owned(), label), name.to_owned()));
+        }
+    }
     let plans = or(get(compiled, "plans")?, || Value::Array(Vec::new()));
     // `const remaining = new Set(plans)`: a truthy non-iterable plans throws
     // before the lets are read.
@@ -2879,9 +2910,66 @@ pub fn unparse(
                 kwargs.remove("volumeSize");
             }
 
+            // Head position: keep a uniquely declared `_id` binding named.
+            let held_head = if keep_let_names && current_chain.is_empty() && !builtin {
+                match element_id_value(&get_opt(&args, "_id")) {
+                    Some(label) => {
+                        let held_label = (to_string(&call_name)?, label);
+                        // The name must still resolve to this exact
+                        // declaration where the head is written: a later `let`
+                        // rebinding it to another label wins, and naming the
+                        // head would then swap in the wrong one.
+                        let mut matches = held_names
+                            .iter()
+                            .filter(|(key, _)| *key == held_label)
+                            .map(|(_, name)| name)
+                            .filter(|name| {
+                                held_names
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, other)| other == *name)
+                                    .is_some_and(|(key, _)| *key == held_label)
+                            });
+                        match (matches.next(), matches.next()) {
+                            (Some(name), None) if options.visible_lets.contains(name) => {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            // A named head only carries the values written on this step or
+            // supplied by a live parameter override; every other argument
+            // already comes from the declaration the name refers to.
+            let emit_kwargs = match &held_head {
+                Some(_) => {
+                    let mut head_kwargs = Object::new();
+                    for (key, value) in kwargs.iter() {
+                        if key == "_id" {
+                            continue;
+                        }
+                        let authored = !raw_kwargs.get(key).is_undefined();
+                        let overridden =
+                            matches!(&step_overrides, Value::Object(o) if o.contains_key(key));
+                        if authored || overridden {
+                            set_plain(&mut head_kwargs, key, value.clone());
+                        }
+                    }
+                    Value::Object(head_kwargs)
+                }
+                None => Value::Object(kwargs),
+            };
+
             let mut call = Object::new();
-            call.insert("name", call_name);
-            call.insert("kwargs", Value::Object(kwargs));
+            match &held_head {
+                Some(name) => call.insert("name", Value::from(name.clone())),
+                None => call.insert("name", call_name),
+            };
+            call.insert("kwargs", emit_kwargs);
             call.insert("args", Value::Array(Vec::new()));
             let arg_sources = get(step, "argSources")?;
             if arg_sources.is_truthy() {

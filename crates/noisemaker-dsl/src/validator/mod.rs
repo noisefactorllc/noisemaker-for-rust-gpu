@@ -1520,12 +1520,9 @@ impl<'r> Validator<'r> {
             random_let = true;
         }
         self.mark_let_ids(&expr)?;
-        if expr.truthy() && self.is_starter_chain(&expr)? {
-            let head = first_chain_call(&expr)?;
-            if head.truthy() {
-                self.push_diag("S006", &head, None)?;
-            }
-        }
+        // A chain saved into a `let` is a declaration, not a standalone
+        // expression: it has no terminal write() of its own (it is consumed by
+        // a later chain), so S006 does not apply here. Only statements report it.
         if expr.is_nullish() || {
             let ty = expr.get("type")?;
             let name = if ty.is_str("Ident") {

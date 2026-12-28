@@ -95,6 +95,9 @@ mod skipped_inline_starters;
 mod top_level_directive_tests;
 
 #[cfg(test)]
+mod header_directive_tests;
+
+#[cfg(test)]
 mod volume_copy_atlas_preservation;
 
 #[cfg(test)]

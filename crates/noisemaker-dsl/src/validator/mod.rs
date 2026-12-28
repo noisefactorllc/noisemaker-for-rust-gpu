@@ -5745,6 +5745,172 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------- audio()/midi() names
+
+    /// `CODE@line` for every diagnostic of `body`, in order. A program the
+    /// frontend rejects outright hands back `{code, diagnostics}` instead of a
+    /// validated program, and those diagnostics count too.
+    fn diag_codes(body: &str) -> Vec<String> {
+        let reg = Registry::with_catalog();
+        let src = format!("search synth, filter, mixer\n{body}\nrender(o0)\n");
+        let rendered = |value: &Value| -> Vec<String> {
+            value
+                .get("diagnostics")
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|d| {
+                    let line = d.get("location").get("line").as_f64().unwrap_or(-1.0);
+                    format!("{}@{line}", d.get("code").as_str().unwrap_or("?"))
+                })
+                .collect()
+        };
+        match crate::compile(&src, &reg) {
+            Ok(value) | Err(crate::JsError::Thrown(value)) => rendered(&value),
+            Err(err) => panic!("compile failed for:\n{src}\n{err:?}"),
+        }
+    }
+
+    /// The `octaves` uniform of the first pass of `body`: `audio()`/`midi()`
+    /// collapse into it, with the resolved `band`/`mode` beside the `_ast`.
+    fn octaves_uniform(body: &str) -> Value {
+        let reg = Registry::with_catalog();
+        let src = format!("search synth, filter, mixer\n{body}\nrender(o0)\n");
+        crate::compiler::compile_graph(&src, &reg, &Default::default())
+            .unwrap_or_else(|err| panic!("compile failed for:\n{src}\n{err:?}"))
+            .get("passes")
+            .at(0)
+            .get("uniforms")
+            .get("octaves")
+            .clone()
+    }
+
+    #[test]
+    fn audio_band_keyword_is_shadowed_by_a_let() {
+        // A bare `low`/`mid`/`high` is the band keyword: 0, 1, 2.
+        for (body, band) in [
+            ("noise(octaves: audio(low)).write(o0)", 0.0),
+            ("noise(octaves: audio(mid)).write(o0)", 1.0),
+            ("noise(octaves: audio(high)).write(o0)", 2.0),
+        ] {
+            assert_eq!(
+                octaves_uniform(body).get("band").as_f64(),
+                Some(band),
+                "{body}"
+            );
+            assert_eq!(diag_codes(body), Vec::<String>::new(), "{body}");
+        }
+        // A `let` rebinds the name: the reference resolves to the variable.
+        let mid = octaves_uniform("let mid = 4\nnoise(octaves: audio(mid)).write(o0)");
+        assert_eq!(mid.get("band").as_f64(), Some(4.0));
+        assert_eq!(
+            mid.get("_ast").get("band").get("_varRef").as_str(),
+            Some("mid")
+        );
+        // The binding wins over the keyword, and the band range check sees it.
+        assert_eq!(
+            diag_codes("let low = 9\nnoise(octaves: audio(low)).write(o0)"),
+            ["S002@2"]
+        );
+        assert_eq!(
+            diag_codes("let high = 9\nnoise(octaves: audio(high)).write(o0)"),
+            ["S002@2"]
+        );
+        // The explicit `band:` keyword is shadowed the same way.
+        assert_eq!(
+            diag_codes("let band = 9\nnoise(octaves: audio(band: band)).write(o0)"),
+            ["S002@2"]
+        );
+        let band = octaves_uniform("let band = 2\nnoise(octaves: audio(band: band)).write(o0)");
+        assert_eq!(band.get("band").as_f64(), Some(2.0));
+        assert_eq!(
+            band.get("_ast").get("band").get("_varRef").as_str(),
+            Some("band")
+        );
+        // A later `let` does not reach back: reading it first is S003.
+        assert_eq!(
+            diag_codes("noise(octaves: audio(low)).write(o0)\nlet low = 1"),
+            ["S003@2"]
+        );
+    }
+
+    #[test]
+    fn midi_mode_keyword_is_shadowed_by_a_let() {
+        // `note` and `channel` are no midiMode members, so bare they are S002
+        // with no location; `velocity` is a member (mode 4).
+        assert_eq!(
+            diag_codes("noise(octaves: midi(1, note)).write(o0)"),
+            ["S002@-1"]
+        );
+        assert_eq!(
+            diag_codes("noise(octaves: midi(1, channel)).write(o0)"),
+            ["S002@-1"]
+        );
+        assert_eq!(
+            diag_codes("noise(octaves: midi(1, velocity)).write(o0)"),
+            Vec::<String>::new()
+        );
+        // A `let` rebinds the name and the mode range check sees the variable.
+        let note = octaves_uniform("let note = 2\nnoise(octaves: midi(1, note)).write(o0)");
+        assert_eq!(note.get("mode").as_f64(), Some(2.0));
+        assert_eq!(
+            note.get("_ast").get("mode").get("_varRef").as_str(),
+            Some("note")
+        );
+        assert_eq!(
+            diag_codes("let note = 11\nnoise(octaves: midi(1, note)).write(o0)"),
+            ["S002@2"]
+        );
+        assert_eq!(
+            diag_codes("let velocity = 3\nnoise(octaves: midi(1, velocity)).write(o0)"),
+            Vec::<String>::new()
+        );
+        // The explicit `channel:` keyword resolves the variable, and the mode
+        // keeps its `velocity` default.
+        let channel =
+            octaves_uniform("let channel = 2\nnoise(octaves: midi(channel: channel)).write(o0)");
+        assert_eq!(channel.get("channel").as_f64(), Some(2.0));
+        assert_eq!(
+            channel.get("_ast").get("channel").get("_varRef").as_str(),
+            Some("channel")
+        );
+        assert_eq!(channel.get("mode").as_f64(), Some(4.0));
+        assert_eq!(
+            diag_codes("let channel = 2\nnoise(octaves: midi(channel: channel)).write(o0)"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn random_in_seed_reports_s013() {
+        // `_seed` takes a literal only: a random call there is S013, reported on
+        // the statement.
+        for seed in ["randInt(1, 5)", "rand()", "chance(0.5)"] {
+            assert_eq!(
+                diag_codes(&format!(
+                    "part p {{.invert()}}\nnoise().use(p, _seed: {seed}).write(o0)"
+                )),
+                ["S013@3"],
+                "{seed}"
+            );
+            assert_eq!(
+                diag_codes(&format!("noise(_seed: {seed}).write(o0)")),
+                ["S013@2"],
+                "{seed}"
+            );
+        }
+        // A non-literal name is S012, and a literal is accepted.
+        assert_eq!(
+            diag_codes("part p {.invert()}\nlet s = 3\nnoise().use(p, _seed: s).write(o0)"),
+            ["S012@4"]
+        );
+        assert_eq!(
+            diag_codes("part p {.invert()}\nnoise().use(p, _seed: 3).write(o0)"),
+            Vec::<String>::new()
+        );
+    }
+
     #[test]
     fn missing_search_directive_throws() {
         let reg = Registry::new();

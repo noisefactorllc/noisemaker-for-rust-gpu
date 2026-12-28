@@ -1818,6 +1818,227 @@ mod tests {
         assert!(parsed.to_json().is_some());
     }
 
+    /// Block comments do not nest: the lexer ends the token at the first `*/`,
+    /// so a second `*/` and the text after it lex as ordinary tokens (and can
+    /// then fail in the parser, never in the comment scanner).
+    #[test]
+    fn block_comments_close_at_the_first_terminator() {
+        // `/* outer /* inner */` is one complete comment: nothing is left over.
+        let tokens = lex("/* outer /* inner */").unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].kind, TokenType::Comment);
+        assert_eq!(tokens[0].lexeme, "/* outer /* inner */");
+        assert_eq!(tokens[0].position.map(|p| (p.line, p.column)), Some((1, 1)));
+        assert_eq!(tokens[1].kind, TokenType::Eof);
+
+        // The comment stops at the first `*/`; the rest is `c`, `*`, `/`.
+        let tokens = lex("/* a /* b */ c */").unwrap();
+        let got: Vec<(String, String, f64)> = tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.kind.to_js_string().to_owned(),
+                    t.lexeme.clone(),
+                    t.col.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("COMMENT".to_owned(), "/* a /* b */".to_owned(), 1.0),
+                ("IDENT".to_owned(), "c".to_owned(), 14.0),
+                ("STAR".to_owned(), "*".to_owned(), 16.0),
+                ("SLASH".to_owned(), "/".to_owned(), 17.0),
+                ("EOF".to_owned(), String::new(), 18.0),
+            ]
+        );
+
+        // The leftover closer is a deterministic parse error, not silent input.
+        let err = crate::parser::parse_with_options(
+            &tokens,
+            &crate::registry::Registry::new(),
+            &crate::parser::ParseOptions::default(),
+        )
+        .expect_err("unpaired `*/` must not parse");
+        let diagnostic = *err.diagnostic.expect("diagnostic attached");
+        assert_eq!(diagnostic.code, "P001");
+        assert_eq!(diagnostic.stage, "parser");
+        assert_eq!(diagnostic.message, "Expect '(' at line 1 col 16");
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 1.0,
+                column: 16.0
+            })
+        );
+
+        // A closed comment before `search` leaves the program untouched.
+        let src = "search synth\n/* outer /* inner */ render(o0)";
+        let ast = crate::parser::parse(&lex(src).unwrap()).expect("non-nested comment parses");
+        assert!(ast.to_json().is_some());
+        assert_eq!(
+            lex(src).unwrap()[2].position.map(|p| (p.line, p.column)),
+            Some((2, 1))
+        );
+        assert_eq!(
+            lex(src).unwrap()[3].position.map(|p| (p.line, p.column)),
+            Some((2, 22))
+        );
+    }
+
+    /// A stray `*/` outside any comment is never swallowed or treated as an
+    /// unterminated comment: it lexes as `*` then `/`, and the parser rejects
+    /// the resulting token stream with a stable P001.
+    #[test]
+    fn stray_block_comment_closer_is_a_deterministic_parse_error() {
+        // `*/` alone: two punctuation tokens, no COMMENT, no L003.
+        let tokens = lex("*/").unwrap();
+        let kinds: Vec<String> = tokens.iter().map(|t| t.kind.to_js_string()).collect();
+        assert_eq!(kinds, ["STAR", "SLASH", "EOF"]);
+        assert_eq!(
+            (tokens[0].lexeme.as_str(), tokens[1].lexeme.as_str()),
+            ("*", "/")
+        );
+        assert_eq!(tokens[0].position.map(|p| (p.line, p.column)), Some((1, 1)));
+        assert_eq!(tokens[1].position.map(|p| (p.line, p.column)), Some((1, 2)));
+
+        // (source, diagnostic message, line, column of the offending token.)
+        let cases: [(&str, &str, f64, f64); 2] = [
+            ("*/", "Expected identifier at line 1 col 1", 1.0, 1.0),
+            (" */ ", "Expected identifier at line 1 col 2", 1.0, 2.0),
+        ];
+        for (src, message, line, column) in cases {
+            let lexed = lex(src).expect("stray closer lexes");
+            let run = || {
+                crate::parser::parse_with_options(
+                    &lexed,
+                    &crate::registry::Registry::new(),
+                    &crate::parser::ParseOptions::default(),
+                )
+            };
+            let diagnostic = *run().expect_err("stray closer fails").diagnostic.unwrap();
+            assert_eq!(diagnostic.code, "P001", "{src:?}");
+            assert_eq!(diagnostic.stage, "parser", "{src:?}");
+            assert_eq!(diagnostic.severity, "error", "{src:?}");
+            assert_eq!(diagnostic.message, message, "{src:?}");
+            assert_eq!(
+                diagnostic.location,
+                Some(Location { line, column }),
+                "{src:?}"
+            );
+            // Same input, same failure.
+            assert_eq!(
+                run().unwrap_err().diagnostic.map(|d| d.message),
+                Some(message.to_owned()),
+                "{src:?}"
+            );
+        }
+    }
+
+    /// Inline and multiline `/* ... */` comments between tokens are ordinary
+    /// COMMENT tokens: the neighbours keep their lexemes and coordinates, and
+    /// a program with comments in any gap still parses.
+    #[test]
+    fn inline_and_multiline_block_comments_lex_between_tokens() {
+        // Two inline comments, one blank line before `render`.
+        let src = "search synth\n/* a */ /* b */ render(o0)";
+        let tokens = lex(src).unwrap();
+        let got: Vec<(String, String, f64, f64)> = tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.kind.to_js_string().to_owned(),
+                    t.lexeme.clone(),
+                    t.line.unwrap(),
+                    t.col.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("SEARCH".to_owned(), "search".to_owned(), 1.0, 1.0),
+                ("IDENT".to_owned(), "synth".to_owned(), 1.0, 8.0),
+                ("COMMENT".to_owned(), "/* a */".to_owned(), 2.0, 1.0),
+                ("COMMENT".to_owned(), "/* b */".to_owned(), 2.0, 9.0),
+                ("RENDER".to_owned(), "render".to_owned(), 2.0, 17.0),
+                ("LPAREN".to_owned(), "(".to_owned(), 2.0, 23.0),
+                ("OUTPUT_REF".to_owned(), "o0".to_owned(), 2.0, 24.0),
+                ("RPAREN".to_owned(), ")".to_owned(), 2.0, 26.0),
+                ("EOF".to_owned(), String::new(), 2.0, 27.0),
+            ]
+        );
+        assert!(crate::parser::parse(&tokens).is_ok());
+
+        // A comment that ends the input, and one that spans lines including
+        // CRLF, both stay a single COMMENT token with correct coordinates.
+        let tokens = lex("search synth\nrender(o0)/*c*/").unwrap();
+        assert_eq!(tokens[6].kind, TokenType::Comment);
+        assert_eq!(tokens[6].lexeme, "/*c*/");
+        assert_eq!(
+            tokens[6].position.map(|p| (p.line, p.column)),
+            Some((2, 11))
+        );
+        assert!(crate::parser::parse(&tokens).is_ok());
+
+        let src = "search synth\r\n/* a\r\nb */\r\nnoise()";
+        let tokens = lex(src).unwrap();
+        assert_eq!(tokens[2].kind, TokenType::Comment);
+        assert_eq!(tokens[2].lexeme, "/* a\r\nb */");
+        assert_eq!(tokens[2].position.map(|p| (p.line, p.column)), Some((2, 1)));
+        assert_eq!(tokens[3].position.map(|p| (p.line, p.column)), Some((4, 1)));
+        assert!(crate::parser::parse(&tokens).is_ok());
+
+        // Between tokens with no surrounding whitespace the split still holds.
+        let tokens = lex("filter/* mid */feedback").unwrap();
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|t| (t.kind.to_js_string(), t.lexeme.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("IDENT".to_owned(), "filter".to_owned()),
+                ("COMMENT".to_owned(), "/* mid */".to_owned()),
+                ("IDENT".to_owned(), "feedback".to_owned()),
+                ("EOF".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    /// The 2.x canonical failure for an unclosed comment: L003 at the opening
+    /// `/*`, no tokens, no hang, and the same error on every attempt.
+    #[test]
+    fn unclosed_block_comment_fails_with_l003_before_any_tokens() {
+        // (source, line, column of the `/*`).
+        let cases: [(&str, f64, f64); 3] = [
+            ("search synth\nnoise() /* unterminated", 2.0, 9.0),
+            ("search synth /* unterminated", 1.0, 14.0),
+            ("search synth\nrender(o0) /* trailing", 2.0, 12.0),
+        ];
+        for (src, line, column) in cases {
+            let err = lex_error(src);
+            assert_eq!(
+                err.error,
+                JsError::syntax(format!("Unterminated comment at line {line} col {column}")),
+                "{src:?}"
+            );
+            let diagnostic = *err.diagnostic.clone().expect("diagnostic attached");
+            assert_eq!(diagnostic.code, "L003", "{src:?}");
+            assert_eq!(diagnostic.stage, "lexer", "{src:?}");
+            assert_eq!(diagnostic.severity, "error", "{src:?}");
+            assert_eq!(
+                diagnostic.location,
+                Some(Location { line, column }),
+                "{src:?}"
+            );
+            // Deterministic: the error repeats exactly, and no token array
+            // (partial or complete) is returned alongside it.
+            assert_eq!(lex_error(src), err, "{src:?}");
+            assert!(lex_with_diagnostics(src).is_err(), "{src:?}");
+        }
+    }
+
     #[test]
     fn legacy_coordinates_drift_like_the_reference() {
         // A function token spanning lines inside parentheses does not advance the

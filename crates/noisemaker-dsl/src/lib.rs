@@ -55,6 +55,9 @@ pub mod value;
 #[cfg(test)]
 mod color_precision_tests;
 
+#[cfg(test)]
+mod gap064_partial_call_blend_tex;
+
 pub use error::JsError;
 pub use registry::Registry;
 pub use value::{Object, Value};

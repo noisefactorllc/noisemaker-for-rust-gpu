@@ -399,3 +399,163 @@ process.stdout.write(JSON.stringify(out))
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+// --- Labelled particle chain: pointsEmit -> life -> pointsRender ----------------
+
+/// The shipped catalog chain with a labelled emitter.
+const LABELLED_PARTICLE_CHAIN: &str = "\
+search synth, points, render
+seed 7
+noise()
+  .pointsEmit(_id: \"emit\")
+  .life()
+  .pointsRender()
+  .write(o0)
+render(o0)
+";
+
+/// The same chain with the `_id` label removed.
+const UNLABELLED_PARTICLE_CHAIN: &str = "\
+search synth, points, render
+seed 7
+noise()
+  .pointsEmit()
+  .life()
+  .pointsRender()
+  .write(o0)
+render(o0)
+";
+
+const EMIT_STATE: &str = "id_emit@render.pointsEmit";
+
+fn compiled_chain(src: &str) -> Value {
+    let registry = Registry::with_catalog();
+    compile_graph(src, &registry, &CompileOptions::default())
+        .unwrap_or_else(|_| panic!("compile failed for:\n{src}"))
+}
+
+/// The first pass of `func` named `name`, in draw order.
+fn named_pass<'a>(graph: &'a Value, func: &str, name: &str) -> &'a Value {
+    graph
+        .get("passes")
+        .as_array()
+        .expect("compiled passes")
+        .iter()
+        .find(|pass| {
+            pass.get("effectFunc").as_str() == Some(func) && pass.get("name").as_str() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("the graph has a {func}/{name} pass"))
+}
+
+fn port_input(pass: &Value, name: &str) -> String {
+    pass.get("inputs")
+        .get(name)
+        .as_str()
+        .unwrap_or_else(|| panic!("the pass binds input {name}"))
+        .to_owned()
+}
+
+fn port_output(pass: &Value, name: &str) -> String {
+    pass.get("outputs")
+        .get(name)
+        .as_str()
+        .unwrap_or_else(|| panic!("the pass writes output {name}"))
+        .to_owned()
+}
+
+/// A labelled `pointsEmit` publishes `id_emit@render.pointsEmit` as its state
+/// key and names its particle textures after it; the unlabelled control keeps
+/// the `node_N` temp naming. `life` and `pointsRender` read those same labelled
+/// textures, while trail and life state stay chain-scoped in both programs.
+#[test]
+fn labelled_emit_binds_through_life_and_points_render() {
+    let labelled = compiled_chain(LABELLED_PARTICLE_CHAIN);
+    let unlabelled = compiled_chain(UNLABELLED_PARTICLE_CHAIN);
+
+    // --- Labelled: the emitter key and textures carry the label.
+    let init = named_pass(&labelled, "pointsEmit", "init");
+    assert_eq!(init.get("stateId").as_str(), Some(EMIT_STATE));
+    let xyz = format!("global_xyz_{EMIT_STATE}");
+    let vel = format!("global_vel_{EMIT_STATE}");
+    let rgba = format!("global_rgba_{EMIT_STATE}");
+    assert_eq!(port_output(init, "outXYZ"), xyz);
+    assert_eq!(port_output(init, "outVel"), vel);
+    assert_eq!(port_output(init, "outRGBA"), rgba);
+    assert_eq!(port_input(init, "xyzTex"), xyz);
+    assert_eq!(port_input(init, "velTex"), vel);
+    assert_eq!(port_input(init, "rgbaTex"), rgba);
+    let emit_key = labelled.get("elementKeys").get("emit");
+    assert_eq!(emit_key.get("op").as_str(), Some("render.pointsEmit"));
+    assert_eq!(emit_key.get("key").as_str(), Some(EMIT_STATE));
+
+    // --- Labelled: `life` reads and rewrites the emitter's xyz/vel/rgba.
+    let agent = named_pass(&labelled, "life", "agent");
+    assert_eq!(port_input(agent, "xyzTex"), xyz);
+    assert_eq!(port_input(agent, "velTex"), vel);
+    assert_eq!(port_input(agent, "rgbaTex"), rgba);
+    assert_eq!(port_output(agent, "outXYZ"), xyz);
+    assert_eq!(port_output(agent, "outVel"), vel);
+    assert_eq!(port_output(agent, "outRGBA"), rgba);
+
+    // --- Labelled: `pointsRender` deposits from the same labelled textures.
+    for name in ["deposit_0", "deposit_1", "deposit_2"] {
+        let deposit = named_pass(&labelled, "pointsRender", name);
+        assert_eq!(port_input(deposit, "xyzTex"), xyz, "{name}");
+        assert_eq!(port_input(deposit, "rgbaTex"), rgba, "{name}");
+    }
+    let blend = named_pass(&labelled, "pointsRender", "blend");
+    assert_eq!(port_input(blend, "trailTex"), "global_points_trail_chain_0");
+
+    // --- Both programs: trail and life state stay chain-scoped, not id-scoped.
+    for graph in [&labelled, &unlabelled] {
+        let data = port_output(named_pass(graph, "life", "agent"), "outData");
+        assert_eq!(data, "global_life_data_chain_0");
+        let base_color = port_output(named_pass(graph, "life", "baseColor"), "fragColor");
+        assert_eq!(base_color, "global_life_base_color_chain_0");
+        let trail = port_output(named_pass(graph, "pointsRender", "diffuse"), "fragColor");
+        assert_eq!(trail, "global_points_trail_chain_0");
+    }
+
+    // --- Control: the unlabelled emitter keeps `node_N` naming throughout.
+    let control_init = named_pass(&unlabelled, "pointsEmit", "init");
+    assert_eq!(control_init.get("stateId").as_str(), None);
+    assert_eq!(port_output(control_init, "outXYZ"), "global_xyz_node_1");
+    assert_eq!(port_output(control_init, "outVel"), "global_vel_node_1");
+    assert_eq!(port_output(control_init, "outRGBA"), "global_rgba_node_1");
+    let control_agent = named_pass(&unlabelled, "life", "agent");
+    assert_eq!(port_input(control_agent, "xyzTex"), "global_xyz_node_1");
+    assert_eq!(port_input(control_agent, "velTex"), "global_vel_node_1");
+    assert_eq!(port_output(control_agent, "outVel"), "global_vel_node_1");
+    let control_deposit = named_pass(&unlabelled, "pointsRender", "deposit_0");
+    assert_eq!(port_input(control_deposit, "xyzTex"), "global_xyz_node_1");
+    assert_eq!(port_input(control_deposit, "rgbaTex"), "global_rgba_node_1");
+    assert!(unlabelled.get("elementKeys").is_nullish());
+
+    // --- The compiler records the label as the owner of the shared resources.
+    for (step, resource, role) in [
+        ("2", "global_xyz", "reader-writer"),
+        ("2", "global_vel", "reader-writer"),
+        ("3", "global_xyz", "reader"),
+        ("3", "global_rgba", "reader"),
+    ] {
+        let entry = labelled
+            .get("stepStateKeys")
+            .get(step)
+            .get("shared")
+            .get(resource);
+        assert_eq!(
+            entry.get("key").as_str(),
+            Some(if resource == "global_vel" {
+                vel.as_str()
+            } else if resource == "global_rgba" {
+                rgba.as_str()
+            } else {
+                xyz.as_str()
+            }),
+            "step {step} {resource}"
+        );
+        assert_eq!(entry.get("role").as_str(), Some(role));
+        assert_eq!(entry.get("ownerIdentity").as_str(), Some("emit"));
+        assert_eq!(entry.get("ownerKey").as_str(), Some(EMIT_STATE));
+    }
+}

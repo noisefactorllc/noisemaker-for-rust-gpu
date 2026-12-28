@@ -580,9 +580,22 @@ impl<'a> Lexer<'a> {
         });
     }
 
-    /// `fail(code, message, start, end)`: the error to throw. Only scans source
-    /// coordinates on failure; legacy error messages retain their existing
-    /// position bookkeeping.
+    /// The one-based line and column of a UTF-16 offset (LF-only line breaks),
+    /// derived from `self.src` rather than the drifting `line`/`col`.
+    fn source_location(&self, offset: usize) -> (usize, usize) {
+        let mut line = 1usize;
+        let mut column = 1usize;
+        for index in 0..offset {
+            if self.src.get(index) == Some(&NL) {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        (line, column)
+    }
+
     fn fail(
         &self,
         code: &'static str,
@@ -590,16 +603,7 @@ impl<'a> Lexer<'a> {
         start: usize,
         end: usize,
     ) -> DiagnosticError {
-        let mut error_line = 1usize;
-        let mut column = 1usize;
-        for offset in 0..start {
-            if self.src.get(offset) == Some(&NL) {
-                error_line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
+        let (error_line, column) = self.source_location(start);
         DiagnosticError::syntax(Diagnostic::new(
             code,
             message,
@@ -1000,6 +1004,9 @@ impl<'a> Lexer<'a> {
                 let mut j = i + 3;
                 // Find closing """ (`while (j < src.length - 2)`)
                 while j + 2 < len {
+                    // Triple-quoted content is verbatim: no escape processing,
+                    // so a value ending in a backslash stays readable (the
+                    // unparser emits `"""a\"""` for it).
                     if src[j] == unit(b'"') && src[j + 1] == unit(b'"') && src[j + 2] == unit(b'"')
                     {
                         break;
@@ -1057,12 +1064,10 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 if j >= len || src[j] == NL {
+                    let (line, col) = self.source_location(i);
                     return Err(self.fail(
                         "L002",
-                        format!(
-                            "Unterminated string literal at line {} col {}",
-                            self.line, self.col
-                        ),
+                        format!("Unterminated string literal at line {line} col {col}"),
                         i,
                         j,
                     ));
@@ -1745,5 +1750,162 @@ mod tests {
                 ("", 3.0, 8.0),
             ]
         );
+    }
+
+    fn strings_of(tokens: &[Token]) -> Vec<String> {
+        tokens
+            .iter()
+            .filter(|t| t.kind == TokenType::String)
+            .map(|t| t.lexeme.clone())
+            .collect()
+    }
+
+    #[test]
+    fn string_escapes_2x_keep_lexemes_verbatim() {
+        // `\"` and `\\` do not end the literal; the lexeme keeps them as written.
+        assert_eq!(
+            strings_of(&lex(r#"read("a\"b", x: "c\\d", 'e\'f')"#).unwrap()),
+            vec![
+                r#"a\"b"#.to_owned(),
+                r#"c\\d"#.to_owned(),
+                r#"e\'f"#.to_owned()
+            ]
+        );
+        // An escaped newline continues a single-quoted literal (the reference's
+        // L002 case, which then reports the character after it).
+        assert_eq!(
+            strings_of(&lex("\"a\\\nb\"").unwrap()),
+            vec!["a\\\nb".to_owned()]
+        );
+        // A trailing backslash at EOF is an unterminated literal, not an escape
+        // running past the end.
+        assert_eq!(
+            lex_error(r#"x = "abc\"#).error,
+            JsError::syntax("Unterminated string literal at line 1 col 5")
+        );
+    }
+
+    #[test]
+    fn string_escapes_2x_triple_quoted_content_is_verbatim() {
+        // Triple quotes hold their content verbatim: no escape processing. A
+        // trailing backslash therefore does not swallow the closing delimiter,
+        // which is the form the unparser emits for such a value.
+        assert_eq!(
+            strings_of(&lex(r#"a """x\""" """y""""#).unwrap()),
+            vec!["x\\".to_owned(), "y".to_owned()]
+        );
+        assert_eq!(lex("a \"\"\"b\"\"\"").unwrap()[1].lexeme, "b");
+        assert_eq!(lex("a \"\"\"b\\\"\"\"").unwrap()[1].lexeme, "b\\");
+        // A Windows-style path ending in a single backslash survives the trip
+        // through the unparser and back through the lexer unchanged.
+        use crate::unparser::{UnparseOptions, format_value};
+        for text in ["a\\", "a\\n\\", "\\", "a\\b", "C:\\tmp\\"] {
+            let value = Value::from(text);
+            let literal = format_value(
+                &value,
+                &Value::from("string"),
+                &UnparseOptions::default(),
+                &Value::Undefined,
+            )
+            .expect("format")
+            .as_str()
+            .expect("literal")
+            .to_owned();
+            let round_tripped = strings_of(&lex(&literal).expect("lex the emitted literal"))
+                .pop()
+                .expect("string token");
+            assert_eq!(round_tripped, text, "literal {literal:?}");
+        }
+    }
+
+    #[test]
+    fn string_escapes_2x_unterminated_reports_accurate_location() {
+        // EOF: the literal opened at line 2 col 9 is reported there, and the
+        // span stops at end of input.
+        let err = lex_error("search synth\nlet x = \"abc");
+        let diag = *err.diagnostic.expect("diagnostic");
+        assert_eq!(diag.code, "L002");
+        assert_eq!(diag.stage, "lexer");
+        assert_eq!(diag.message, "Unterminated string literal at line 2 col 9");
+        assert_eq!(
+            diag.location,
+            Some(Location {
+                line: 2.0,
+                column: 9.0
+            })
+        );
+        assert_eq!(
+            diag.span,
+            Some(Span {
+                start: 21.0,
+                end: 25.0
+            })
+        );
+        assert_eq!(
+            err.error,
+            JsError::syntax("Unterminated string literal at line 2 col 9")
+        );
+
+        // Unescaped newline: the same location, with the span ending at the
+        // newline rather than past it, and no crash on the next line.
+        let err = lex_error("search synth\nlet x = \"ab\ncd\"");
+        let diag = *err.diagnostic.expect("diagnostic");
+        assert_eq!(diag.code, "L002");
+        assert_eq!(
+            diag.location,
+            Some(Location {
+                line: 2.0,
+                column: 9.0
+            })
+        );
+        assert_eq!(
+            diag.span,
+            Some(Span {
+                start: 21.0,
+                end: 24.0
+            })
+        );
+
+        // The message matches the source-derived location even after a literal
+        // holding an escaped newline, whose drifting legacy bookkeeping used to
+        // lag one line behind (it reported col 9 of line 2 for a line-3 literal).
+        let drifted = lex_error("let x = \"a\\\nb\"\nlet y = \"oops");
+        let diag = *drifted.diagnostic.expect("diagnostic");
+        assert_eq!(diag.message, "Unterminated string literal at line 3 col 9");
+        assert_eq!(
+            diag.location,
+            Some(Location {
+                line: 3.0,
+                column: 9.0
+            })
+        );
+        assert_eq!(
+            diag.span,
+            Some(Span {
+                start: 23.0,
+                end: 28.0
+            })
+        );
+
+        let clean = lex_error("let x = 1\nlet y = \"oops");
+        let diag = *clean.diagnostic.expect("diagnostic");
+        assert_eq!(diag.message, "Unterminated string literal at line 2 col 9");
+        assert_eq!(
+            diag.location,
+            Some(Location {
+                line: 2.0,
+                column: 9.0
+            })
+        );
+    }
+
+    #[test]
+    fn string_escapes_2x_parser_accepts_escaped_arguments() {
+        use crate::parser::parse;
+        let src = "search synth\nread(o0).subchain(name: \"a\\\"b\", id: \"c\\\\d\") { .subchainFilter() }.write(o1)";
+        let ast = parse(&lex(src).unwrap()).expect("escaped subchain arguments parse");
+        let subchain = ast.get("plans").at(0).get("chain").at(1);
+        assert_eq!(*subchain.get("name"), Value::from(r#"a\"b"#));
+        assert_eq!(*subchain.get("id"), Value::from(r#"c\\d"#));
     }
 }

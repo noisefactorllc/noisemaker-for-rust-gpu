@@ -3310,7 +3310,10 @@ fn resolve_export(
         return texture_specs.get_or_undefined(&key).clone();
     }
     let spec = resolve_export(&source, exported_textures, texture_specs, visited);
-    if spec.is_truthy() {
+    // A surface already carrying its own spec snapshot: write3d() copied the
+    // dimensions at write time, so later writers to the source chain must not
+    // re-size it.
+    if spec.is_truthy() && !texture_specs.get_or_undefined(&key).is_truthy() {
         texture_specs.insert(key.clone(), Value::Object(spread(&spec)));
     }
     texture_specs.get_or_undefined(&key).clone()

@@ -543,6 +543,9 @@ pub fn dump_graph_from_validated(
 }
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

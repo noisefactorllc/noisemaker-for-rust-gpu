@@ -4065,9 +4065,11 @@ impl<'r> Validator<'r> {
         // array with its source form recorded.
         if node.truthy() && ntype.is_str("ArrayLiteral") {
             let mut value = Vec::new();
-            // A nonfinite component in the `[...]` form of a vec3 argument takes
-            // the same S002 fallback as the `vec3(...)` form below.
-            let finite_required = def.get("type").as_str() == Some("vec3");
+            // A nonfinite component in the `[...]` form of a required-finite
+            // argument (vec3, color, mat3) takes the same S002 fallback as the
+            // `vec3(...)` form below, leaving the declared default in place.
+            let finite_required =
+                matches!(def.get("type").as_str(), Some("vec3" | "color" | "mat3"));
             let mut nonfinite = false;
             let elements = iterate(&node.get("elements")?, Some("node.elements"))?;
             for el in elements {
@@ -5751,6 +5753,135 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Missing required 'search' directive")
+        );
+    }
+}
+
+#[cfg(test)]
+mod nonfinite_inline_array_tests {
+    use super::*;
+    use crate::compile;
+
+    fn compiled_json(body: &str) -> Value {
+        let src = format!("search synth, render\n{body}");
+        compile(&src, &Registry::with_catalog())
+            .unwrap_or_else(|err| panic!("compile failed for:\n{src}\n{err}"))
+    }
+
+    fn diagnostics(value: &Value) -> Vec<Value> {
+        value
+            .get("diagnostics")
+            .as_array()
+            .expect("diagnostics")
+            .to_vec()
+    }
+
+    fn args_of<'a>(value: &'a Value, op: &str) -> &'a Value {
+        value
+            .get("plans")
+            .at(0)
+            .get("chain")
+            .as_array()
+            .expect("chain")
+            .iter()
+            .find(|step| step.get("op").as_str() == Some(op))
+            .unwrap_or_else(|| panic!("a {op} step"))
+            .get("args")
+    }
+
+    fn assert_nonfinite_falls_back(body: &str, op: &str, key: &str, got: &str, want: &str) {
+        let program = compiled_json(body);
+        let diags = diagnostics(&program);
+        assert_eq!(diags.len(), 1, "expected one diagnostic for:\n{body}");
+        assert_eq!(diags[0].get("code").as_str(), Some("S002"), "for:\n{body}");
+        let message = diags[0].get("message").as_str().expect("message");
+        assert!(
+            message.contains(&format!("'{key}'")) && message.contains(&format!("got {got},")),
+            "the diagnostic must name '{key}' and {got} for:\n{body}\ngot {message}"
+        );
+        assert!(
+            message.contains("requires a finite number"),
+            "the diagnostic must require a finite number for:\n{body}\ngot {message}"
+        );
+        assert_eq!(
+            args_of(&program, op).get(key).to_json().as_deref(),
+            Some(want),
+            "the declared default must replace the array for:\n{body}"
+        );
+    }
+
+    fn assert_finite_kept(body: &str, op: &str, key: &str, want: &str) {
+        let program = compiled_json(body);
+        assert!(
+            diagnostics(&program).is_empty(),
+            "expected no diagnostics for:\n{body}"
+        );
+        assert_eq!(
+            args_of(&program, op).get(key).to_json().as_deref(),
+            Some(want),
+            "a finite array must be preserved for:\n{body}"
+        );
+    }
+
+    #[test]
+    fn nonfinite_color_array_falls_back_to_default() {
+        for (body, got) in [
+            (
+                "solid(color: [0 / 0, 0.2, 0.3]).write(o0)\nrender(o0)\n",
+                "NaN",
+            ),
+            (
+                "solid(color: [0.1, 1 / 0, 0.3]).write(o0)\nrender(o0)\n",
+                "Infinity",
+            ),
+            (
+                "solid(color: [0.1, 0.2, -1 / 0]).write(o0)\nrender(o0)\n",
+                "-Infinity",
+            ),
+        ] {
+            assert_nonfinite_falls_back(body, "synth.solid", "color", got, "[0.5,0.5,0.5]");
+        }
+    }
+
+    #[test]
+    fn nonfinite_cube_basis_array_falls_back_to_identity() {
+        for (body, got) in [
+            (
+                "solid().renderCubemap3d(cubeBasis: [0 / 0, 0, 0, 0, 1, 0, 0, 0, 1]).write(o0)\nrender(o0)\n",
+                "NaN",
+            ),
+            (
+                "solid().renderCubemap3d(cubeBasis: [1, 0, 0, 0, 1, 0, 0, 0, 1 / 0]).write(o0)\nrender(o0)\n",
+                "Infinity",
+            ),
+            (
+                "solid().renderCubemap3d(cubeBasis: [-1 / 0, 0, 0, 0, 1, 0, 0, 0, 1]).write(o0)\nrender(o0)\n",
+                "-Infinity",
+            ),
+        ] {
+            assert_nonfinite_falls_back(
+                body,
+                "render.renderCubemap3d",
+                "cubeBasis",
+                got,
+                "[1,0,0,0,1,0,0,0,1]",
+            );
+        }
+    }
+
+    #[test]
+    fn finite_color_and_cube_basis_arrays_are_kept() {
+        assert_finite_kept(
+            "solid(color: [0.1, 0.2, 0.3]).write(o0)\nrender(o0)\n",
+            "synth.solid",
+            "color",
+            "[0.1,0.2,0.3]",
+        );
+        assert_finite_kept(
+            "solid().renderCubemap3d(cubeBasis: [0.5, 0, 0, 0, 0.5, 0, 0, 0, 0.5]).write(o0)\nrender(o0)\n",
+            "render.renderCubemap3d",
+            "cubeBasis",
+            "[0.5,0,0,0,0.5,0,0,0,0.5]",
         );
     }
 }

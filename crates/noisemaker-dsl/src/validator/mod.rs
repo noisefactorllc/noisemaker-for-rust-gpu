@@ -26,6 +26,8 @@ mod parts;
 mod randomize;
 #[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod seed_s012_tests;
 pub mod string_literals;
 
 use std::collections::{HashMap, HashSet};

@@ -192,3 +192,6 @@ pub fn run_stage_from(
         ))),
     }
 }
+
+#[cfg(test)]
+mod reserved_identifier_isolation;

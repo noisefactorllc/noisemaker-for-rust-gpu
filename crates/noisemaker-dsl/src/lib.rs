@@ -53,6 +53,9 @@ pub mod validator;
 pub mod value;
 
 #[cfg(test)]
+mod arg_comment_tests;
+
+#[cfg(test)]
 mod color_precision_tests;
 #[cfg(test)]
 mod cr_comment_tests;

@@ -120,6 +120,263 @@ fn expand_reports_missing_render_surface() {
     );
 }
 
+// --- Volume and labelled-emitter key isolation ------------------------------------
+
+/// Compile and expand `src` against the shipped catalog, requiring no errors.
+fn expand_catalog_source(src: &str) -> Expansion {
+    let registry = Registry::with_catalog();
+    let compiled = crate::compile(src, &registry).expect("compile");
+    let expansion = expand(&compiled, &registry, &ExpandOptions::default()).expect("expand");
+    assert_eq!(
+        Value::Array(expansion.errors.clone()).to_json().unwrap(),
+        "[]",
+        "unexpected expansion errors"
+    );
+    expansion
+}
+
+/// The `width.param` of a texture spec, or a panic naming the offending key.
+fn spec_width_param(specs: &Object, key: &str) -> String {
+    let spec = specs.get_or_undefined(key);
+    assert!(spec.is_truthy(), "no texture spec for {key}");
+    spec.get("width")
+        .get("param")
+        .as_str()
+        .unwrap_or_else(|| panic!("no width.param for {key}: {}", json_value(spec)))
+        .to_owned()
+}
+
+fn json_value(value: &Value) -> String {
+    value.to_json().unwrap()
+}
+
+/// `(src, target)` for every blit pass.
+fn blit_edges(expansion: &Expansion) -> Vec<(String, String)> {
+    expansion
+        .passes
+        .iter()
+        .filter(|p| p.get("program").as_str() == Some("blit"))
+        .map(|p| {
+            (
+                p.get("inputs").get("src").as_str().unwrap_or("").to_owned(),
+                p.get("outputs")
+                    .get("color")
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Two `write3d`/`read3d` chains targeting distinct volume names must not alias:
+/// each name gets its own volume and geometry buffer, its own blit pair, its own
+/// size param scope, and each `read3d` reads back only its own name.
+#[test]
+fn write3d_read3d_volumes_stay_isolated_by_volume_name() {
+    let expansion = expand_catalog_source(
+        "search synth, synth3d, render\n\
+noise3d(volumeSize: x16).write3d(vol0, geo0)\n\
+noise3d(volumeSize: x32).write3d(vol1, geo1)\n\
+read3d(tex3d: vol0, geo: geo0).render3d().write(o0)\n\
+read3d(tex3d: vol1, geo: geo1).render3d().write(o1)\n\
+render(o0)\n",
+    );
+    let specs = &expansion.texture_specs;
+
+    // Every exporter has its own buffer; the chain caches stay distinct too.
+    for key in ["global_vol0", "global_vol1", "global_geo0", "global_geo1"] {
+        assert!(specs.contains_key(key), "{key} missing: {}", {
+            let mut keys: Vec<&String> = specs.keys().collect();
+            keys.sort();
+            format!("{keys:?}")
+        });
+    }
+    let mut own: Vec<String> = specs
+        .keys()
+        .filter(|k| k.ends_with("volumeCache") || k.ends_with("geoBuffer"))
+        .cloned()
+        .collect();
+    own.sort();
+    assert_eq!(
+        own,
+        vec![
+            "node_0_geoBuffer",
+            "node_0_volumeCache",
+            "node_2_geoBuffer",
+            "node_2_volumeCache",
+        ],
+        "chain caches collided"
+    );
+
+    // Distinct volume names scope their sizes to distinct params.
+    assert_ne!(
+        spec_width_param(specs, "global_vol0"),
+        spec_width_param(specs, "global_vol1"),
+        "distinct volume names shared one size param"
+    );
+    assert_ne!(
+        spec_width_param(specs, "global_geo0"),
+        spec_width_param(specs, "global_geo1"),
+        "distinct geometry names shared one size param"
+    );
+    assert_eq!(
+        spec_width_param(specs, "global_vol0"),
+        spec_width_param(specs, "global_geo0")
+    );
+    assert_eq!(
+        spec_width_param(specs, "global_vol1"),
+        spec_width_param(specs, "global_geo1")
+    );
+
+    // Each write3d blits its own source into its own target, and only that one.
+    let blits: Vec<(String, String)> = blit_edges(&expansion)
+        .into_iter()
+        .filter(|(_, target)| target.starts_with("global_vol") || target.starts_with("global_geo"))
+        .collect();
+    let expected = vec![
+        ("node_0_volumeCache".to_owned(), "global_vol0".to_owned()),
+        ("node_0_geoBuffer".to_owned(), "global_geo0".to_owned()),
+        ("node_2_volumeCache".to_owned(), "global_vol1".to_owned()),
+        ("node_2_geoBuffer".to_owned(), "global_geo1".to_owned()),
+    ];
+    for edge in &expected {
+        assert!(blits.contains(edge), "missing blit {edge:?} in {blits:?}");
+    }
+    // No blit carries one chain's cache into the other chain's exported volume.
+    for (src, target) in &blits {
+        let consistent = (src.starts_with("node_0_") && target.ends_with('0'))
+            || (src.starts_with("node_2_") && target.ends_with('1'));
+        assert!(consistent, "blit {src} -> {target} crosses volume names");
+    }
+    assert_eq!(blits.len(), 4, "expected four write3d blits, got {blits:?}");
+
+    // Each read3d step samples its own exported volume.
+    let reads: Vec<(String, String)> = expansion
+        .passes
+        .iter()
+        .filter(|p| p.get("effectFunc").as_str() == Some("render3d"))
+        .map(|p| {
+            (
+                p.get("nodeId").as_str().unwrap_or("").to_owned(),
+                p.get("inputs")
+                    .get("volumeCache")
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        vec![
+            ("node_5".to_owned(), "global_vol0".to_owned()),
+            ("node_8".to_owned(), "global_vol1".to_owned()),
+        ],
+        "read3d steps aliased a volume"
+    );
+}
+
+/// Two `pointsEmit` emitters with distinct `_id` labels must keep separate state:
+/// distinct element keys, distinct xyz/vel/rgba buffers and state sizes, and no
+/// pass may read one label's particle state where the other's belongs.
+#[test]
+fn labelled_point_emitters_keep_independent_state_keys() {
+    let expansion = expand_catalog_source(
+        "search synth, points, render\n\
+seed 7\n\
+noise().pointsEmit(_id: \"a\").life().pointsRender().write(o0)\n\
+noise().pointsEmit(_id: \"b\").pointsRender().write(o1)\n\
+render(o0)\n",
+    );
+    const RESOURCES: [&str; 3] = ["global_xyz", "global_vel", "global_rgba"];
+
+    let labels: Vec<&String> = expansion.element_keys.keys().collect();
+    assert_eq!(labels, vec!["a", "b"], "labelled emitters missing");
+
+    let mut seen: Vec<String> = Vec::new();
+    for label in ["a", "b"] {
+        let entry = expansion.element_keys.get_or_undefined(label);
+        assert_eq!(entry.get("op").as_str(), Some("render.pointsEmit"));
+        let state_key = format!("id_{label}@render.pointsEmit");
+        assert_eq!(entry.get("key").as_str(), Some(state_key.as_str()));
+
+        let state = entry.get("state");
+        let mut label_keys: Vec<String> = Vec::new();
+        for resource in RESOURCES {
+            let key = state.get(resource).as_str().unwrap_or("").to_owned();
+            assert_eq!(key, format!("{resource}_id_{label}@render.pointsEmit"));
+            assert!(
+                expansion.texture_specs.contains_key(&key),
+                "{key} has no texture spec"
+            );
+            assert!(!seen.contains(&key), "{key} is shared across labels");
+            label_keys.push(key);
+        }
+        assert_eq!(label_keys.len(), RESOURCES.len());
+
+        // The emitter's single `init` pass owns this label's three buffers, both
+        // as its inputs and as its outputs.
+        let emitters: Vec<&Value> = expansion
+            .passes
+            .iter()
+            .filter(|p| {
+                p.get("effectFunc").as_str() == Some("pointsEmit")
+                    && p.get("stateId").as_str() == Some(state_key.as_str())
+                    && p.get("name").as_str() == Some("init")
+            })
+            .collect();
+        assert_eq!(emitters.len(), 1, "expected one init pass for {label}");
+        let emitter = emitters[0];
+        for (slot, out_slot, resource) in [
+            ("xyzTex", "outXYZ", "global_xyz"),
+            ("velTex", "outVel", "global_vel"),
+            ("rgbaTex", "outRGBA", "global_rgba"),
+        ] {
+            assert_eq!(
+                emitter.get("inputs").get(slot).as_str(),
+                state.get(resource).as_str(),
+                "emitter {label} {slot} aliases another label"
+            );
+            assert_eq!(
+                emitter.get("outputs").get(out_slot).as_str(),
+                state.get(resource).as_str(),
+                "emitter {label} {out_slot} aliases another label"
+            );
+        }
+        assert_eq!(
+            emitter.get("scopedParams").get("stateSize").as_str(),
+            state.get("stateSize").as_str(),
+            "stateSize not scoped per label"
+        );
+
+        // The renderer deposits this label's state three times (one per layer)
+        // and never the other label's.
+        let deposits: Vec<&Value> = expansion
+            .passes
+            .iter()
+            .filter(|p| p.get("effectFunc").as_str() == Some("pointsRender"))
+            .filter(|p| p.get("name").as_str().unwrap_or("").starts_with("deposit_"))
+            .filter(|p| p.get("inputs").get("xyzTex").as_str() == state.get("global_xyz").as_str())
+            .collect();
+        assert_eq!(deposits.len(), 3, "wrong deposit count for {label}");
+        for deposit in deposits {
+            assert_eq!(
+                deposit.get("inputs").get("rgbaTex").as_str(),
+                state.get("global_rgba").as_str(),
+                "deposit {label} mixed rgba buffers"
+            );
+        }
+        seen.extend(label_keys);
+    }
+    // Six distinct state buffers across the two labels: no collision at all.
+    assert_eq!(seen.len(), 6);
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 6, "state keys collided: {unique:?}");
+}
+
 // --- Differential tests against the reference engine ------------------------------
 
 fn reference_root(test: &str) -> Option<String> {

@@ -429,6 +429,19 @@ impl<'a> Parser<'a> {
         self.tokens.get(index).map(|t| t.kind)
     }
 
+    /// The first index at or after `index` whose token is not a COMMENT.
+    ///
+    /// The keyword-argument lookaheads test the fixed shape `IDENT COLON`. An
+    /// inline `/*c*/` between the two is a COMMENT token of its own, so the
+    /// shape has to be read through comments rather than off `index + 1`.
+    fn next_non_comment(&self, index: usize) -> usize {
+        let mut i = index;
+        while self.type_at(i) == Some(TokenType::Comment) {
+            i += 1;
+        }
+        i
+    }
+
     /// `parserError(code, message, token, severityOverride)`.
     fn parser_error(
         &self,
@@ -1893,7 +1906,9 @@ impl<'a> Parser<'a> {
                 ));
             };
             let surface = named_node(surface_type, &self.advance().lexeme);
+            self.skip_comments();
             let id = self.parse_write_id()?;
+            self.skip_comments();
             self.expect(TokenType::RParen, "Expect ')'")?;
             let mut node = object(vec![
                 ("type", "Write".into()),
@@ -1921,10 +1936,12 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
+            self.skip_comments();
             self.expect(
                 TokenType::Comma,
                 "Expect ',' between tex3d and geo in write3d()",
             )?;
+            self.skip_comments();
             // Parse geo reference
             let next = self.peek()?;
             let geo = match next.kind {
@@ -1935,7 +1952,9 @@ impl<'a> Parser<'a> {
                     return Err(self.error_at("P005", "Expected geo reference in write3d()", next));
                 }
             };
+            self.skip_comments();
             let id = self.parse_write_id()?;
+            self.skip_comments();
             self.expect(TokenType::RParen, "Expect ')'")?;
             let mut node = object(vec![
                 ("type", "Write3D".into()),
@@ -1968,13 +1987,15 @@ impl<'a> Parser<'a> {
         if self.type_at(self.current) != Some(TokenType::Comma)
             || !self
                 .tokens
-                .get(self.current + 1)
+                .get(self.next_non_comment(self.current + 1))
                 .is_some_and(|t| t.kind == TokenType::Ident && t.lexeme == "_id")
-            || self.type_at(self.current + 2) != Some(TokenType::Colon)
+            || self.type_at(self.next_non_comment(self.next_non_comment(self.current + 1) + 1))
+                != Some(TokenType::Colon)
         {
             return Ok(None);
         }
-        self.advance();
+        self.advance(); // consume ','
+        self.skip_comments();
         let mut kwargs = Object::new();
         self.parse_kwarg(&mut kwargs)?;
         Ok(Some(kwargs.get_or_undefined("_id").clone()))
@@ -2058,10 +2079,12 @@ impl<'a> Parser<'a> {
         // Parse subchain arguments (name and optional id)
         let mut kwargs = Object::new();
         let is_keyword_start = |p: &Parser<'a>| -> PResult<bool> {
+            let key = p.next_non_comment(p.current);
             Ok(p.peek()?.kind == TokenType::Ident
-                && p.type_at(p.current + 1) == Some(TokenType::Colon))
+                && p.type_at(p.next_non_comment(key + 1)) == Some(TokenType::Colon))
         };
         if self.peek()?.kind != TokenType::RParen {
+            self.skip_comments();
             // Check for keyword or positional first argument
             if self.peek()?.kind == TokenType::String {
                 // Positional name: subchain("name")
@@ -2072,7 +2095,9 @@ impl<'a> Parser<'a> {
                 while is_keyword_start(self)? {
                     let key_token = self.advance();
                     let key = key_token.lexeme.clone();
+                    self.skip_comments();
                     self.advance(); // consume ':'
+                    self.skip_comments();
                     if self.peek()?.kind != TokenType::String {
                         let t = self.peek()?;
                         return Err(self.error_at(
@@ -2107,8 +2132,10 @@ impl<'a> Parser<'a> {
                         )?;
                     }
                     kwargs.insert(key, string_node(&value));
+                    self.skip_comments();
                     if self.peek()?.kind == TokenType::Comma {
                         self.advance(); // consume ','
+                        self.skip_comments();
                     } else if is_keyword_start(self)? {
                         let t = self.peek()?;
                         self.report_arg_issue(
@@ -2125,6 +2152,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.skip_comments();
         self.expect(TokenType::RParen, "Expect ')' after subchain arguments")?;
 
         // Parse the subchain body block
@@ -2244,8 +2272,13 @@ impl<'a> Parser<'a> {
         if self.peek()?.kind != TokenType::RParen {
             loop {
                 self.skip_comments();
+                // A comment may sit between the keyword and its `:`.
+                let mut after_key = self.current + 1;
+                while self.type_at(after_key) == Some(TokenType::Comment) {
+                    after_key += 1;
+                }
                 if self.peek()?.kind == TokenType::Ident
-                    && self.type_at(self.current + 1) == Some(TokenType::Colon)
+                    && self.type_at(after_key) == Some(TokenType::Colon)
                 {
                     if positional
                         && !allow_mixed
@@ -2721,6 +2754,7 @@ impl<'a> Parser<'a> {
             .expect(TokenType::Ident, "Expected identifier")?
             .lexeme
             .clone();
+        self.skip_comments();
         self.expect(TokenType::Colon, "Expect ':'")?;
         self.skip_comments();
         if !is_expr_start(self.peek()?.kind) {

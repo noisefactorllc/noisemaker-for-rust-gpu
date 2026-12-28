@@ -133,29 +133,17 @@ fn line_number(n: f64, width: usize) -> String {
     pad_start(&number_to_string(n), width, ' ')
 }
 
-/// The width a terminal advances a tab to: the next multiple of 8 cells.
-const TAB_WIDTH: usize = 8;
-
-/// The caret's column padding in cells: where the character at 1-based
-/// `column` of `line` lands once the line is printed after a `prefix`-cell
-/// line-number gutter, minus that gutter. A tab advances to the next multiple
-/// of 8 of the terminal column, gutter included, so a tab after the gutter is
-/// not eight cells wide. The column is capped at the whole source's length and
-/// units past the line's end count one cell each, as before.
-fn caret_padding(line: &str, column: f64, source_len: f64, prefix: usize) -> usize {
+/// The caret's column padding: the 1-based `column` minus one, capped at the
+/// whole source's length. Each UTF-16 unit counts one cell, a tab included, so
+/// the padding does not depend on the line's text and the caret sits a fixed
+/// distance past the `prefix`-cell line-number gutter. Units past the line's
+/// end count one cell each.
+fn caret_padding(column: f64, source_len: f64) -> usize {
     let width = math_min(math_max(0.0, column - 1.0), source_len);
     if !width.is_finite() || width <= 0.0 {
         return 0;
     }
-    let mut display = prefix;
-    let mut units = line.encode_utf16();
-    for _ in 0..width as usize {
-        match units.next() {
-            Some(unit) if unit == b'\t' as u16 => display += TAB_WIDTH - display % TAB_WIDTH,
-            _ => display += 1,
-        }
-    }
-    display - prefix
+    width as usize
 }
 
 /// `formatDslError(source, error, options)`: a syntax error with the offending
@@ -238,12 +226,12 @@ fn format_dsl_error_at(
         return Ok(parts.join("\n"));
     }
 
-    // One space per UTF-16 unit would leave the caret short of its character on
-    // a line whose leading text holds tabs, since a terminal advances a tab to
-    // the next tab stop. The padding is therefore measured in terminal cells.
-    let marker = |width: usize, text: &str, line: &str| -> Result<String, JsError> {
+    // One space per UTF-16 unit, capped at the whole source's length: the
+    // reference counts a tab as one unit rather than expanding it to a tab
+    // stop, so the caret sits `column - 1` cells past the gutter.
+    let marker = |width: usize, text: &str| -> Result<String, JsError> {
         let pointer_padding = repeat(" ", (width + 5) as f64)?;
-        let cells = caret_padding(line, error_col, source_len, width + 5);
+        let cells = caret_padding(error_col, source_len);
         let col_padding = repeat(" ", cells as f64)?;
         Ok(format!("{pointer_padding}{col_padding}^-- {text}"))
     };
@@ -262,7 +250,7 @@ fn format_dsl_error_at(
             ));
             i += 1.0;
         }
-        parts.push(marker(width, "end of program", "")?);
+        parts.push(marker(width, "end of program")?);
         return Ok(parts.join("\n"));
     }
 
@@ -292,11 +280,7 @@ fn format_dsl_error_at(
     ));
 
     // Pointer line
-    let error_line_text = lines
-        .get((error_line - 1.0) as usize)
-        .copied()
-        .unwrap_or_default();
-    parts.push(marker(line_num_width, "error here", error_line_text)?);
+    parts.push(marker(line_num_width, "error here")?);
 
     // Context lines after
     let mut i = error_line + 1.0;
@@ -489,13 +473,13 @@ mod tests {
 
     #[test]
     fn error_formatter_tab_caret_lf_leading_tab() {
-        // `\tnoise(` after the six-cell `  1 | ` gutter: the tab advances the
-        // terminal to column 8, so `n` of `noise` is at display column 8 and
-        // the reported column 2 is one UTF-16 unit in.
+        // The reference pads `column - 1` spaces past the six-cell `  1 | `
+        // gutter and counts a tab as one UTF-16 unit: column 2 pads 1, so the
+        // caret sits at 7, not at the 8 a tab stop would give.
         let src = Value::from("\tnoise(\nrender(o0)");
         let err = JsError::syntax("Unexpected token at line 1 col 2");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
-        assert_eq!(caret_column(&out), 8);
+        assert_eq!(caret_column(&out), 7);
         // Anything but the caret line is unchanged by the tab.
         assert!(out.starts_with(
             "SyntaxError: Unexpected token\n  --> line 1, column 2\n\n  1 | \tnoise(\n"
@@ -506,16 +490,16 @@ mod tests {
     #[test]
     fn error_formatter_tab_caret_inline_tab() {
         // `noise(\t.blur()`: units are `noise(` (1..6), the tab (7), `.` (8).
-        // The tab starts at display column 12 and advances to 16.
+        // A tab is one unit, so column 7 pads 6 and column 8 pads 7.
         let src = Value::from("noise(\t.blur()\nrender(o0)");
         let err = JsError::syntax("Unexpected token at line 1 col 7");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
         assert_eq!(caret_column(&out), 12);
-        // The character after the tab is one past the run's display end.
+        // The character after the tab is the next unit.
         let err = JsError::syntax("Unexpected token at line 1 col 8");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
-        assert_eq!(caret_column(&out), 16);
-        // Text before the tab is unaffected: `(` is unit 6, column 11.
+        assert_eq!(caret_column(&out), 13);
+        // Text before the tab: `(` is unit 6, column 11.
         let err = JsError::syntax("Unexpected token at line 1 col 6");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
         assert_eq!(caret_column(&out), 11);
@@ -524,32 +508,31 @@ mod tests {
     #[test]
     fn error_formatter_tab_caret_crlf() {
         // CRLF: `\r` stays in the printed line but is one unit of padding, so
-        // the gutter and the tab stop are the same as under LF.
+        // the gutter and the unit count are the same as under LF.
         let src = Value::from("search synth\r\n\tnoise(\r\nrender(o0)\r\n");
         let err = JsError::syntax("Unexpected token at line 2 col 2");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
         assert!(out.starts_with(
             "SyntaxError: Unexpected token\n  --> line 2, column 2\n\n  1 | search synth\r\n  2 | \tnoise(\r\n"
         ));
-        assert_eq!(caret_column(&out), 8);
-        // Two tabs on a CRLF line land on the second tab stop, column 16.
+        assert_eq!(caret_column(&out), 7);
+        // Two tabs are two units: column 3 pads 2, so the caret is at 8.
         let src = Value::from("\t\tnoise(\r\nrender(o0)\r\n");
         let err = JsError::syntax("Unexpected token at line 1 col 3");
         let out = format_dsl_error(&src, &err, &Value::Undefined).unwrap();
-        assert_eq!(caret_column(&out), 16);
+        assert_eq!(caret_column(&out), 8);
     }
 
     #[test]
     fn error_formatter_tab_caret_eof_and_out_of_bounds() {
         // A column past the end of a tabbed line keeps the raw cap at the whole
-        // source's length (18 UTF-16 units here) and pads that many units with
-        // the tab still expanding: gutter 6, tab to 8, then 17 more units.
+        // source's length (18 UTF-16 units here): gutter 6 plus 18 units.
         let src = "\tnoise(\nrender(o0)";
         assert_eq!(src.encode_utf16().count(), 18);
         let err = JsError::syntax("x at line 1 col 40");
         let out = format_dsl_error(&Value::from(src), &err, &Value::Undefined).unwrap();
         assert!(out.starts_with("SyntaxError: x\n  --> line 1, column 40\n\n  1 | \tnoise(\n"));
-        assert_eq!(caret_column(&out), 25);
+        assert_eq!(caret_column(&out), 24);
 
         // A line past the end marks the program end with the same
         // `column - 1` padding capped at the source length: column 3 pads 2.
@@ -564,13 +547,12 @@ mod tests {
         assert_eq!(caret_column(&out), 6);
 
         // A column past the end of a CRLF source: the `\r` units count, so the
-        // cap is the whole source's 21 units, and the 13 units past this
-        // line's 8 count one cell each after the tab reaches column 8.
+        // cap is the whole source's 21 units after the six-cell gutter.
         let src = "\tnoise(\r\nrender(o0)\r\n";
         assert_eq!(src.encode_utf16().count(), 21);
         let err = JsError::syntax("x at line 1 col 99");
         let out = format_dsl_error(&Value::from(src), &err, &Value::Undefined).unwrap();
-        assert_eq!(caret_column(&out), 28);
+        assert_eq!(caret_column(&out), 27);
     }
 
     #[test]

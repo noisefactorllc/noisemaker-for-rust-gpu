@@ -3317,4 +3317,6 @@ fn resolve_export(
 }
 
 #[cfg(test)]
+mod particle_label;
+#[cfg(test)]
 mod tests;

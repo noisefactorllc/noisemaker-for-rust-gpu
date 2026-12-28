@@ -2286,6 +2286,13 @@ impl<'a> Parser<'a> {
                 if self.peek()?.kind == TokenType::RParen {
                     break;
                 }
+                // A comma directly after the separator is an empty argument,
+                // not a positional one: report it here so the keyword/positional
+                // mixing rules cannot mask it with a misleading P007.
+                if self.peek()?.kind == TokenType::Comma {
+                    let t = self.peek()?;
+                    return Err(self.error_at("P001", "Unexpected token COMMA", t));
+                }
             }
         }
         self.expect(TokenType::RParen, "Expect ')'")?;
@@ -2910,6 +2917,64 @@ mod tests {
             ),
         ] {
             assert_parser_failure(src, code, message, line, column);
+        }
+    }
+
+    /// Argument-list separators: a missing value after `:` and empty argument
+    /// slots are deterministic parser errors, while a single trailing comma is
+    /// accepted and never becomes an argument.
+    #[test]
+    fn argument_list_separator_diagnostics() {
+        for (src, message, line, column) in [
+            (
+                "search synth\nnoise(scale:)",
+                "Expected expression after '=' at line 2 col 13",
+                2,
+                13,
+            ),
+            (
+                "search synth\nnoise(scale:, octaves: 2)",
+                "Expected expression after '=' at line 2 col 13",
+                2,
+                13,
+            ),
+        ] {
+            assert_parser_failure(src, "P001", message, line, column);
+        }
+        for (src, line, column) in [
+            ("search synth\nnoise(,)", 2, 7),
+            ("search synth\nnoise(, 1)", 2, 7),
+            ("search synth\nnoise(1,,2)", 2, 9),
+            ("search synth\nnoise(scale: 1,, octaves: 2)", 2, 16),
+            ("search synth\nnoise(scale: 1, ,)", 2, 17),
+        ] {
+            assert_parser_failure(
+                src,
+                "P001",
+                &format!("Unexpected token COMMA at line 2 col {column}"),
+                line,
+                column,
+            );
+        }
+        // Trailing commas are dropped, never turned into arguments.
+        for (src, args, kwargs) in [
+            ("search synth\nnoise(1,)", 1, 0),
+            ("search synth\nnoise(1, 2,)", 2, 0),
+            ("search synth\nnoise(scale: 1,)", 0, 1),
+            ("search synth\nnoise(scale: 1, /* c */ )", 0, 1),
+        ] {
+            let ast = parse_src(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+            let call = ast.get("plans").at(0).get("chain").at(0);
+            assert_eq!(
+                call.get("args").as_array().map(Vec::len),
+                Some(args),
+                "{src:?}"
+            );
+            assert_eq!(
+                call.get("kwargs").as_object().map(|m| m.len()).unwrap_or(0),
+                kwargs,
+                "{src:?}"
+            );
         }
     }
 

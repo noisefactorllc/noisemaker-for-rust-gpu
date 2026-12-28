@@ -54,6 +54,8 @@ pub mod value;
 
 #[cfg(test)]
 mod color_precision_tests;
+#[cfg(test)]
+mod cr_comment_tests;
 
 #[cfg(test)]
 mod surface_diagnostics_tests;

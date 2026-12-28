@@ -56,6 +56,9 @@ pub mod value;
 mod arg_comment_tests;
 
 #[cfg(test)]
+mod arrow_function_lexing_tests;
+
+#[cfg(test)]
 mod color_precision_tests;
 #[cfg(test)]
 mod cr_comment_tests;

@@ -236,6 +236,9 @@ mod feedback_read_tests;
 mod reserved_identifier_isolation;
 
 #[cfg(test)]
+mod reserved_keyword_boundaries;
+
+#[cfg(test)]
 mod multi_output_clear_tests;
 
 #[cfg(test)]

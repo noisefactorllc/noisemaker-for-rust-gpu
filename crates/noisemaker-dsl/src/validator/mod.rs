@@ -5636,6 +5636,113 @@ mod tests {
         assert!(positive_zero(&array[4]));
     }
 
+    /// The compiled graph pass for `filter.blur`, if the source produced one.
+    fn mixed_args_blur_pass(graph: &V) -> Option<V> {
+        graph
+            .get_opt("passes")
+            .elements()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|pass| pass.get_opt("effectKey").as_str() == Some("filter.blur"))
+    }
+
+    /// `uniforms` of the `blur` pass compiled from `body`, as `(radiusX, radiusY)`.
+    fn mixed_args_blur_radii(body: &str) -> (f64, f64) {
+        let src = format!("search synth, filter\n{body}\nrender(o0)\n");
+        let reg = Registry::with_catalog();
+        let graph = crate::compiler::compile_graph(&src, &reg, &Default::default())
+            .unwrap_or_else(|err| panic!("compile failed for {src:?}: {err}"));
+        let graph = V::from_value(&graph);
+        let pass = mixed_args_blur_pass(&graph)
+            .unwrap_or_else(|| panic!("no filter.blur pass for {src:?}"));
+        let uniforms = pass.get_opt("uniforms");
+        (
+            uniforms.get_opt("radiusX").to_number(),
+            uniforms.get_opt("radiusY").to_number(),
+        )
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_bind_sequentially_after_a_dot() {
+        // Non-vacuity: the held head alone leaves radiusY at its default 5.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(2)\nnoise().b().write(o0)"),
+            (2.0, 5.0)
+        );
+        // The held positional fills radiusX; the call positional takes radiusY.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(2)\nnoise().b(3).write(o0)"),
+            (2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_keep_a_default_when_nothing_is_held() {
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur()\nnoise().b().write(o0)"),
+            (5.0, 5.0)
+        );
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur()\nnoise().b(radiusX: 6, radiusY: 8).write(o0)"),
+            (6.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_let_a_call_keyword_override_a_held_slot() {
+        // The call keyword replaces the held positional and keeps radiusY at 4.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(2, 4)\nnoise().b(radiusX: 9).write(o0)"),
+            (9.0, 4.0)
+        );
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(2)\nnoise().b(radiusY: 7).write(o0)"),
+            (2.0, 7.0)
+        );
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_accept_a_directive_beside_a_positional() {
+        // `_id:` is not an effect parameter, so it does not consume radiusY.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(2)\nnoise().b(3, _id: \"z\").write(o0)"),
+            (2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn mixed_positional_args_at_one_call_site_are_a_syntax_error() {
+        let reg = Registry::with_catalog();
+        let err = crate::compile(
+            "search synth, filter\nnoise().blur(3, radiusX: 9).write(o0)\nrender(o0)",
+            &reg,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("mixed args at one call site compiled"));
+        assert!(
+            err.to_string()
+                .contains("Cannot mix positional and keyword arguments"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_reject_an_unknown_parameter() {
+        let reg = Registry::with_catalog();
+        for src in [
+            "search synth\nnoise(bogus: 2).write(o0)\nrender(o0)",
+            "search synth, filter\nnoise().blur(bogus: 2).write(o0)\nrender(o0)",
+        ] {
+            let err = crate::compiler::compile_graph(src, &reg, &Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("{src:?} compiled without an error"));
+            assert!(
+                err.to_string().contains("Unknown argument 'bogus'"),
+                "{src:?}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn missing_search_directive_throws() {
         let reg = Registry::new();

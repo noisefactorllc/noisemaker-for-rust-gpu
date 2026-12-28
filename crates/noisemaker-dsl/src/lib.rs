@@ -64,6 +64,8 @@ mod color_precision_tests;
 mod cr_comment_tests;
 #[cfg(test)]
 mod inline_block_comment_tests;
+#[cfg(test)]
+mod object_literal_tests;
 
 #[cfg(test)]
 mod surface_diagnostics_tests;

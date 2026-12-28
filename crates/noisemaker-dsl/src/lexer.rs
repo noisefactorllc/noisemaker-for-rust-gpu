@@ -1351,6 +1351,246 @@ mod tests {
         );
     }
 
+    /// Line breaks advance on LF only: CRLF compiles to the same coordinates as
+    /// LF, and CR is a one-column character, never a line break
+    /// (test_diagnostic_locations.js:10-11, f03c7769).
+    #[test]
+    fn dsl_line_endings_cr_is_a_column_and_lf_breaks_lines() {
+        // CR alone: `b` stays on line 1, one column past the CR.
+        let tokens = lex("a\rb").unwrap();
+        let coords: Vec<_> = tokens
+            .iter()
+            .map(|t| (t.lexeme.as_str(), t.line.unwrap(), t.col.unwrap()))
+            .collect();
+        assert_eq!(coords, [("a", 1.0, 1.0), ("b", 1.0, 3.0), ("", 1.0, 4.0)]);
+        assert_eq!(
+            tokens[1].position,
+            Some(Position {
+                line: 1,
+                column: 3,
+                start: 2,
+                end: 3
+            })
+        );
+
+        // A diagnostic after a CR reports column 3 of line 1, not line 2.
+        let err = lex_error("a\r@");
+        let diagnostic = *err.diagnostic.expect("diagnostic");
+        assert_eq!(
+            err.error,
+            JsError::syntax("Unexpected character '@' at line 1 col 3")
+        );
+        assert_eq!(diagnostic.code, "L001");
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 1.0,
+                column: 3.0
+            })
+        );
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 2.0,
+                end: 3.0
+            })
+        );
+
+        // `//` comments consume until LF, so a CR does not end them.
+        let tokens = lex("// a\rb\nc").unwrap();
+        let coords: Vec<_> = tokens
+            .iter()
+            .map(|t| (t.kind, t.lexeme.as_str(), t.line.unwrap(), t.col.unwrap()))
+            .collect();
+        assert_eq!(
+            coords,
+            [
+                (TokenType::Comment, "// a\rb", 1.0, 1.0),
+                (TokenType::Ident, "c", 2.0, 1.0),
+                (TokenType::Eof, "", 2.0, 2.0),
+            ]
+        );
+    }
+
+    /// CRLF is one LF line break: the same token coordinates and diagnostics as
+    /// the LF spelling, since the CR only occupies a column.
+    #[test]
+    fn dsl_line_endings_crlf_matches_lf_coordinates() {
+        let lf = "search synth\n  let x = 1\nrender(o0)\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let coordinates = |src: &str| -> Vec<(TokenType, String, usize, usize)> {
+            lex(src)
+                .unwrap()
+                .into_iter()
+                .map(|t| {
+                    let p = t.position.expect("position");
+                    (t.kind, t.lexeme.clone(), p.line, p.column)
+                })
+                .collect()
+        };
+        assert_eq!(coordinates(lf), coordinates(&crlf));
+        let positions: Vec<_> = lex(&crlf)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.position)
+            .collect();
+        assert!(positions.iter().all(Option::is_some));
+        // One-based, and stopped at the `search` keyword: `search synth`
+        // occupies line 1 columns 1..7 (the trailing span is the header node).
+        assert_eq!(
+            positions[0],
+            Some(Position {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 6
+            })
+        );
+        let lets: Vec<_> = lex(&crlf)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.lexeme == "let")
+            .collect();
+        assert_eq!(lets.len(), 1);
+        assert_eq!(
+            lets[0].position,
+            Some(Position {
+                line: 2,
+                column: 3,
+                start: 16,
+                end: 19
+            })
+        );
+        // One-based lines: `render` sits on line 3, EOF on line 4.
+        let tokens = lex(&crlf).unwrap();
+        let render = tokens
+            .iter()
+            .find(|t| t.lexeme == "render")
+            .and_then(|t| t.position)
+            .expect("render position");
+        assert_eq!((render.line, render.column), (3, 1));
+        let eof = tokens.last().and_then(|t| t.position).expect("eof");
+        assert_eq!((eof.line, eof.column), (4, 1));
+
+        // A CRLF diagnostic reports the LF line too (`\t@` on line 2).
+        let err = lex_error("// 😀\r\n\t@");
+        let diagnostic = *err.diagnostic.expect("diagnostic");
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 2.0,
+                column: 2.0
+            })
+        );
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 8.0,
+                end: 9.0
+            })
+        );
+    }
+
+    /// A backslash escapes one code unit, so an escaped LF stays inside a
+    /// string while an escaped CRLF ends it (only the CR is escaped, the LF is
+    /// still a line break) — the reference's lexer strings behave identically.
+    /// A string literal that does span a CRLF consumes it as one LF break, so
+    /// later tokens and diagnostics keep their LF positions.
+    #[test]
+    fn dsl_line_endings_escaped_break_in_literals_keeps_positions() {
+        // Escaped LF inside double quotes is part of the string.
+        let err = lex_error("\"a\\\nb\" @");
+        let diagnostic = *err.diagnostic.expect("diagnostic");
+        assert_eq!(diagnostic.code, "L001");
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 2.0,
+                column: 4.0
+            })
+        );
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 7.0,
+                end: 8.0
+            })
+        );
+
+        // Escaped CRLF: the backslash escapes the CR, the LF terminates L002.
+        let err = lex_error("\"a\\\r\nb\" @");
+        let diagnostic = *err.diagnostic.expect("diagnostic");
+        assert_eq!(diagnostic.code, "L002");
+        assert_eq!(
+            err.error,
+            JsError::syntax("Unterminated string literal at line 1 col 1")
+        );
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 1.0,
+                column: 1.0
+            })
+        );
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 0.0,
+                end: 4.0
+            })
+        );
+
+        // An arrow body with a CRLF keeps the following token and diagnostic
+        // where the LF spelling puts them (columns count the CR).
+        let lf = lex("() => (1\n + 2), x").unwrap();
+        let crlf = lex("() => (1\r\n + 2), x").unwrap();
+        assert_eq!(
+            lf[1].position.map(|p| (p.line, p.column)),
+            crlf[1].position.map(|p| (p.line, p.column))
+        );
+        assert_eq!(
+            crlf[1].position.map(|p| (p.line, p.column, p.start, p.end)),
+            Some((2, 6, 15, 16))
+        );
+        let lf_err = lex_error("() => (1\n + 2), @");
+        let crlf_err = lex_error("() => (1\r\n + 2), @");
+        let (lf_diag, crlf_diag) = (
+            *lf_err.diagnostic.expect("diagnostic"),
+            *crlf_err.diagnostic.expect("diagnostic"),
+        );
+        assert_eq!(crlf_diag.code, "L001");
+        assert_eq!(
+            crlf_diag.location,
+            Some(Location {
+                line: 2.0,
+                column: 8.0
+            })
+        );
+        assert_eq!(
+            crlf_diag.span,
+            Some(Span {
+                start: 17.0,
+                end: 18.0
+            })
+        );
+        assert_eq!(crlf_diag.location, lf_diag.location);
+
+        // A triple-quoted literal spanning CRLF does not shift later tokens.
+        let tokens = lex("\"\"\"a\r\nbc\"\"\" y").unwrap();
+        assert_eq!(
+            tokens[1]
+                .position
+                .map(|p| (p.line, p.column, p.start, p.end)),
+            Some((2, 7, 12, 13))
+        );
+        assert_eq!(
+            tokens[1].position.map(|p| (p.line, p.column)),
+            lex("\"\"\"a\nbc\"\"\" y").unwrap()[1]
+                .position
+                .map(|p| (p.line, p.column))
+        );
+    }
+
     #[test]
     fn legacy_coordinates_drift_like_the_reference() {
         // A function token spanning lines inside parentheses does not advance the

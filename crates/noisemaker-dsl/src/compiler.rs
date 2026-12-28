@@ -546,6 +546,68 @@ pub fn dump_graph_from_validated(
 mod tests {
     use super::*;
 
+    /// The two spellings of one program differ only in their CR columns: every
+    /// program token and diagnostic location is identical, and both compile
+    /// cleanly (test_diagnostic_locations.js:10-11, f03c7769).
+    #[test]
+    fn dsl_line_endings_crlf_program_compiles_with_matching_locations() {
+        let registry = crate::Registry::with_catalog();
+        let lf = "search synth, filter\nnoise(seed: 1, scaleX: 50, scaleY: 50).adjust().write(o0)\nrender(o0)\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let locations = |src: &str| -> Vec<(String, f64, f64)> {
+            let program = crate::compile(src, &registry).expect("compile");
+            assert_eq!(
+                program.get("diagnostics").as_array().map(Vec::len),
+                Some(0),
+                "{src:?}"
+            );
+            crate::lexer::lex(src)
+                .expect("lex")
+                .iter()
+                .map(|t| (t.lexeme.clone(), t.line.unwrap(), t.col.unwrap()))
+                .collect()
+        };
+        let lf_locations = locations(lf);
+        assert_eq!(lf_locations, locations(&crlf));
+        assert!(
+            lf_locations
+                .iter()
+                .any(|(lexeme, line, _)| lexeme == "noise" && *line == 2.0)
+        );
+        // One-based: `render` is on line 3 in both spellings.
+        let tokens = crate::lexer::lex(&crlf).unwrap();
+        assert_eq!(
+            tokens
+                .iter()
+                .find(|t| t.lexeme == "render")
+                .map(|t| (t.line, t.col)),
+            Some((Some(3.0), Some(1.0)))
+        );
+
+        // A CRLF validator diagnostic keeps the LF line: the unknown effect on
+        // line 2 reports line 2, column 16, in both spellings.
+        let lf_bad = "search synth\nnoise(seed: 1).adjust().write(o0)\nrender(o0)\n";
+        let crlf_bad = lf_bad.replace('\n', "\r\n");
+        let first_error = |src: &str| -> (String, Value, Value) {
+            let program = crate::compile(src, &registry).expect("compile");
+            let diagnostics = program.get("diagnostics").as_array().unwrap().to_owned();
+            let diagnostic = diagnostics
+                .iter()
+                .find(|d| d.get("severity").as_str() == Some("error"))
+                .unwrap_or_else(|| panic!("no error for {src:?}"));
+            (
+                diagnostic.get("message").as_str().unwrap_or("").to_owned(),
+                diagnostic.get("location").get("line").clone(),
+                diagnostic.get("location").get("column").clone(),
+            )
+        };
+        let crlf_error = first_error(&crlf_bad);
+        assert_eq!(first_error(lf_bad), crlf_error);
+        assert_eq!(crlf_error.0, "Unknown effect: 'adjust'");
+        assert_eq!(crlf_error.1, Value::Number(2.0));
+        assert_eq!(crlf_error.2, Value::Number(16.0));
+    }
+
     #[test]
     fn hash_matches_reference_examples() {
         assert_eq!(hash_source(""), "0");

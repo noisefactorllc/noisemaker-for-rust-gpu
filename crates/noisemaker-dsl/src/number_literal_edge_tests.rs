@@ -7,7 +7,7 @@
 //! part, and `e`/`E` are never part of a NUMBER lexeme.
 
 use crate::js;
-use crate::lexer::{lex, TokenType};
+use crate::lexer::{TokenType, lex};
 
 /// `TYPE:lexeme` for every non-EOF token of `src`.
 fn tokens(src: &str) -> Vec<String> {

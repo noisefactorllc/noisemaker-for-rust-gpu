@@ -548,6 +548,7 @@ mod contract_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draws::{draw_u32, rand_int_from};
 
     /// The two spellings of one program differ only in their CR columns: every
     /// program token and diagnostic location is identical, and both compile
@@ -619,6 +620,358 @@ mod tests {
                 "search synth, filter\nnoise(seed: 1, scaleX: 50, scaleY: 50).adjust().write(o0)\nrender(o0)\n"
             ),
             "-5u2z87"
+        );
+    }
+
+    // ---- seed inheritance / `_seed:` isolation -------------------------------
+
+    /// Compile `src` to a graph, failing the test with the diagnostic payload.
+    fn seed_case_graph(src: &str) -> Value {
+        compile_graph(src, &Registry::with_catalog(), &CompileOptions::default())
+            .unwrap_or_else(|err| panic!("compile failed for {src}:\n{err:?}"))
+    }
+
+    /// The inherited/declared `seed` uniform of every seeded draw pass, in pass
+    /// order. Each draw under test is marked with `speed: 1`, and every blit
+    /// pass carries empty uniforms, so these are exactly the draw seeds.
+    fn seed_case_draw_seeds(graph: &Value) -> Vec<Value> {
+        graph
+            .get("passes")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|pass| pass.get("uniforms"))
+            .filter(|uniforms| !uniforms.get("speed").is_undefined())
+            .map(|uniforms| uniforms.get("seed").clone())
+            .collect()
+    }
+
+    /// The draw seed the compiler must derive for a sibling that inherits the
+    /// program seed: the pure function of `N` and the draw's occurrence.
+    fn seed_case_inherited(program_seed: u32, occurrence: &str) -> Value {
+        let key = format!("synth.noise@{occurrence}/seed/inherit");
+        Value::Number(rand_int_from(draw_u32(program_seed, &key), 1, 100) as f64)
+    }
+
+    /// The draw seed a sibling must derive from its own `_seed: K`, keyed at the
+    /// element itself rather than at a program-seed occurrence.
+    fn seed_case_own(element_seed: u32) -> Value {
+        Value::Number(
+            rand_int_from(draw_u32(element_seed, "synth.noise/seed/inherit"), 1, 100) as f64,
+        )
+    }
+
+    /// Every uniform member name reachable from `uniforms`, nested objects included.
+    fn seed_case_uniform_keys(uniforms: &Value, out: &mut Vec<String>) {
+        if let Some(map) = uniforms.as_object() {
+            for (key, value) in map.iter() {
+                out.push(key.clone());
+                seed_case_uniform_keys(value, out);
+            }
+        }
+    }
+
+    /// `seed N` is inherited by every effect in the program: each draw keys the
+    /// inherited seed under its own occurrence, so recompiles agree exactly and
+    /// a different program seed moves every draw.
+    #[test]
+    fn seed_inheritance_isolation_program_seed_reaches_each_effect() {
+        let src = "search synth\nseed 5\n\
+                   noise(speed: 1).write(o0)\n\
+                   noise(speed: 1).write(o1)\n\
+                   noise(speed: 1).write(o2)\n\
+                   render(o0)\n";
+        let expected = vec![
+            seed_case_inherited(5, "noise_1"),
+            seed_case_inherited(5, "noise_2"),
+            seed_case_inherited(5, "noise_3"),
+        ];
+        let first = seed_case_graph(src);
+        assert_eq!(
+            seed_case_draw_seeds(&first),
+            expected,
+            "each sibling effect must inherit the program seed under its own key"
+        );
+        assert_ne!(
+            expected[0], expected[1],
+            "sibling draws must not collapse onto one value"
+        );
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(src)),
+            expected,
+            "recompiling the same source must reproduce every draw"
+        );
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(&src.replace("seed 5", "seed 6"))),
+            vec![
+                seed_case_inherited(6, "noise_1"),
+                seed_case_inherited(6, "noise_2"),
+                seed_case_inherited(6, "noise_3"),
+            ],
+            "a different program seed must move every inherited draw"
+        );
+    }
+
+    /// `seed N` reaches effects of different kinds: each effect keys the
+    /// inherited seed under its own occurrence and draws inside its own bound,
+    /// and a sibling `_seed:` on one effect kind leaves the others alone.
+    #[test]
+    fn seed_inheritance_isolation_spans_effect_kinds() {
+        let src = "search synth\nseed 5\n\
+                   noise(speed: 1).write(o0)\n\
+                   perlin(speed: 1).write(o1)\n\
+                   bitwise(speed: 1).write(o2)\n\
+                   render(o0)\n";
+        let inherited = |op: &str, occurrence: &str, min: i64, max: i64| {
+            let key = format!("synth.{op}@{occurrence}/seed/inherit");
+            Value::Number(rand_int_from(draw_u32(5, &key), min, max) as f64)
+        };
+        let expected = vec![
+            inherited("noise", "noise_1", 1, 100),
+            inherited("perlin", "perlin_1", 0, 100),
+            inherited("bitwise", "bitwise_1", 0, 255),
+        ];
+        assert_eq!(
+            expected,
+            vec![
+                Value::Number(84.0),
+                Value::Number(80.0),
+                Value::Number(168.0)
+            ],
+            "inherited draws must follow each effect's own seed range"
+        );
+        assert_eq!(seed_case_draw_seeds(&seed_case_graph(src)), expected);
+
+        let seeded = src.replace("perlin(speed: 1)", "perlin(_seed: 3, speed: 1)");
+        let draws = seed_case_draw_seeds(&seed_case_graph(&seeded));
+        assert_eq!(draws.len(), 3);
+        assert_eq!(
+            (&draws[0], &draws[2]),
+            (&expected[0], &expected[2]),
+            "a _seed: on one effect kind moved another kind's draw: {draws:?}"
+        );
+        let perlin_own =
+            Value::Number(rand_int_from(draw_u32(3, "synth.perlin/seed/inherit"), 0, 100) as f64);
+        assert_eq!(
+            draws[1], perlin_own,
+            "the reseeded sibling keeps its own draw"
+        );
+        assert_ne!(draws[1], expected[1], "the reseeded sibling must move");
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(src)),
+            expected,
+            "recompiling must reproduce every cross-effect draw"
+        );
+    }
+
+    /// A sibling's `_seed: K` stays local to that effect: no other sibling's
+    /// draw moves, and neither does any sibling move when a fresh draw is
+    /// appended to the program or when a draw of another kind is prepended.
+    #[test]
+    fn seed_inheritance_isolation_sibling_element_seed_override() {
+        let plain = "search synth\nseed 5\n\
+                     noise(speed: 1).write(o0)\n\
+                     noise(speed: 1).write(o1)\n\
+                     noise(speed: 1).write(o2)\n\
+                     render(o0)\n";
+        let baseline = seed_case_draw_seeds(&seed_case_graph(plain));
+        assert_eq!(
+            baseline,
+            vec![
+                seed_case_inherited(5, "noise_1"),
+                seed_case_inherited(5, "noise_2"),
+                seed_case_inherited(5, "noise_3"),
+            ]
+        );
+
+        for element_seed in [0u32, 2, 4, 9, 4_294_967_295] {
+            let overridden = plain.replace(
+                "noise(speed: 1).write(o1)",
+                &format!("noise(_seed: {element_seed}, speed: 1).write(o1)"),
+            );
+            let draws = seed_case_draw_seeds(&seed_case_graph(&overridden));
+            assert_eq!(draws.len(), 3, "for _seed: {element_seed}");
+            assert_eq!(
+                (&draws[0], &draws[2]),
+                (&baseline[0], &baseline[2]),
+                "sibling _seed: {element_seed} altered an unrelated sibling draw"
+            );
+            assert_eq!(
+                draws[1],
+                seed_case_own(element_seed),
+                "the overridden sibling must derive its draw from its own _seed: {element_seed}"
+            );
+            assert_ne!(
+                draws[1], baseline[1],
+                "sibling _seed: {element_seed} did not restate its own draw"
+            );
+        }
+
+        let appended = plain.replace(
+            "render(o0)",
+            "noise(_seed: 9, speed: 1).write(o3)\nrender(o0)",
+        );
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(&appended)),
+            vec![
+                baseline[0].clone(),
+                baseline[1].clone(),
+                baseline[2].clone(),
+                seed_case_own(9),
+            ],
+            "appending a sibling draw must leave the existing siblings untouched"
+        );
+
+        // Prepending a draw of another effect kind gives it its own occurrence
+        // namespace, so every existing sibling draw stays bit-identical.
+        let prepended = plain.replace(
+            "noise(speed: 1).write(o0)",
+            "perlin(speed: 1).write(o3)\nnoise(speed: 1).write(o0)",
+        );
+        let prepended_draws = seed_case_draw_seeds(&seed_case_graph(&prepended));
+        assert_eq!(
+            prepended_draws.len(),
+            4,
+            "prepending must add one draw, got {prepended_draws:?}"
+        );
+        assert_eq!(
+            &prepended_draws[1..],
+            &baseline[..],
+            "prepending another kind disturbed an existing sibling draw: {prepended_draws:?}"
+        );
+
+        // Known limitation: inherited seeds are keyed by occurrence ordinal
+        // (`noise_1`, `noise_2`, ...), so inserting a draw of the *same* kind
+        // before an existing sibling renumbers it. The inserted sibling's own
+        // `_seed:` draw stays fixed and no two siblings collapse onto one draw.
+        let same_kind = plain.replace(
+            "noise(speed: 1).write(o0)",
+            "noise(_seed: 9, speed: 1).write(o3)\nnoise(speed: 1).write(o0)",
+        );
+        let same_kind_draws = seed_case_draw_seeds(&seed_case_graph(&same_kind));
+        assert_eq!(
+            same_kind_draws.len(),
+            4,
+            "prepending must add one draw, got {same_kind_draws:?}"
+        );
+        assert_eq!(
+            same_kind_draws[0],
+            seed_case_own(9),
+            "the prepended seeded sibling must keep its own draw: {same_kind_draws:?}"
+        );
+        assert!(
+            same_kind_draws[1..]
+                .iter()
+                .all(|draw| draw != &same_kind_draws[0]),
+            "distinct siblings must not collapse onto one draw: {same_kind_draws:?}"
+        );
+    }
+
+    /// A nested draw passed as a surface value (`blendMode(blendTex: ...)`) is
+    /// keyed inside its own effect, so `_seed:` on one sibling reseeds that
+    /// sibling's nested draw without touching the other sibling's.
+    #[test]
+    fn seed_inheritance_isolation_nested_draw_under_sibling_seed() {
+        let base = "search synth, mixer\nseed 5\n\
+                    noise().blendMode(blendTex: noise()).write(o0)\n\
+                    noise().blendMode(blendTex: noise()).write(o1)\n\
+                    render(o0)\n";
+        let baseline = seed_case_draw_seeds(&seed_case_graph(base));
+        assert_eq!(baseline.len(), 6, "each blendTex draw is its own step");
+
+        let overridden = base.replace(
+            "noise().blendMode(blendTex: noise()).write(o1)",
+            "noise().blendMode(_seed: 3, blendTex: noise()).write(o1)",
+        );
+        let draws = seed_case_draw_seeds(&seed_case_graph(&overridden));
+        assert_eq!(draws.len(), 6);
+        assert_eq!(
+            &draws[..3],
+            &baseline[..3],
+            "an overriding sibling disturbed the first sibling's draws: {draws:?}"
+        );
+        assert_ne!(
+            &draws[3..],
+            &baseline[3..],
+            "_seed: on the second sibling must reseed its own draws: {draws:?}"
+        );
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(base)),
+            baseline,
+            "recompiling the nested program must reproduce every draw"
+        );
+    }
+
+    /// `_seed` is compile-time only: it never becomes a pass uniform, never
+    /// reaches the emitted shader source, and the inherited `seed` uniform it
+    /// produces does.
+    #[test]
+    fn seed_inheritance_isolation_no_seed_uniform_leakage() {
+        let src = "search synth, mixer\nseed 5\n\
+                   noise(_seed: 7, speed: 1).write(o0)\n\
+                   noise(_seed: 9).blendMode(blendTex: noise()).write(o1)\n\
+                   render(o0)\n";
+        let graph = seed_case_graph(src);
+        let passes = graph.get("passes").as_array().cloned().unwrap_or_default();
+        let mut keys = Vec::new();
+        for pass in &passes {
+            let uniforms = pass.get("uniforms");
+            assert!(
+                uniforms.get("_seed").is_undefined(),
+                "_seed leaked into pass uniforms: {}",
+                uniforms.to_json().unwrap_or_default()
+            );
+            seed_case_uniform_keys(uniforms, &mut keys);
+        }
+        assert!(
+            keys.iter().any(|key| key == "seed"),
+            "inherited seed uniform missing, keys: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|key| key.contains("_seed")),
+            "_seed leaked into pass uniforms: {keys:?}"
+        );
+        let draws = seed_case_draw_seeds(&graph);
+        assert!(
+            draws.len() >= 3,
+            "expected the two seeded siblings plus a nested draw: {draws:?}"
+        );
+        assert_eq!(
+            (&draws[0], &draws[1]),
+            (&seed_case_own(7), &seed_case_own(9)),
+            "each authored _seed must reach the draw it annotates"
+        );
+        assert!(
+            draws[2..].iter().all(|draw| draw != &draws[0]),
+            "the nested draw under _seed: 9 must not fall back to the first sibling: {draws:?}"
+        );
+        let programs = graph
+            .get("programs")
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for (name, program) in programs.iter() {
+            let source = program.get("wgsl").as_str().unwrap_or_default().to_owned();
+            assert!(
+                !source.contains("_seed"),
+                "compiler: _seed reached the shader source of {name}"
+            );
+        }
+        // `_seed` is consumed by the compiler: outside the echoed program
+        // source the whole graph JSON must not mention it at all.
+        let echoed = graph.get("source").to_json().unwrap_or_default();
+        let whole = graph.to_json().unwrap_or_default();
+        let authored = src.matches("_seed").count();
+        assert_eq!(
+            echoed.matches("_seed").count(),
+            authored,
+            "the echoed source must keep every authored _seed metaproperty"
+        );
+        assert_eq!(
+            whole.matches("_seed").count(),
+            authored,
+            "_seed escaped into the compiled graph outside the echoed source"
         );
     }
 
@@ -963,6 +1316,71 @@ process.stdout.write(JSON.stringify({{ hashes: sources.map(hashSource), formatte
             (hero_after.0.as_str(), other_after.0.as_str()),
             (HERO, OTHER),
             "each label keeps its own independent, non-colliding state key"
+        );
+    }
+
+    /// `seed N` plus per-sibling `_seed:` draws reproduce byte-for-byte across
+    /// independent registries and repeated compiles, and the inherited `seed`
+    /// uniform stays inside its effect's declared `[min, max]` (1..=100).
+    #[test]
+    fn seed_inheritance_isolation_compiles_repeatably_across_registries() {
+        let src = "search synth, mixer\nseed 12\n\
+                   noise(speed: 1).blendMode(blendTex: noise()).write(o0)\n\
+                   noise(_seed: 4, speed: 1).write(o1)\n\
+                   perlin(_seed: 7, speed: 1).write(o2)\n\
+                   render(o0)\n";
+        let first = seed_case_graph(src);
+        let draws = seed_case_draw_seeds(&first);
+        assert_eq!(draws.len(), 5, "four draws plus one nested: {draws:?}");
+        for draw in &draws {
+            let n = draw.as_f64().expect("each draw seed is a number");
+            assert!(
+                (1.0..=100.0).contains(&n),
+                "inherited seed {n} left the effect's [1, 100] range"
+            );
+        }
+        // Same process, second compile: identical draws.
+        assert_eq!(
+            seed_case_draw_seeds(&seed_case_graph(src)),
+            draws,
+            "recompiling the program moved a draw"
+        );
+        // A fresh registry (no shared caches) must agree too.
+        let fresh = compile_graph(src, &Registry::with_catalog(), &CompileOptions::default())
+            .expect("compile with a fresh registry");
+        assert_eq!(
+            seed_case_draw_seeds(&fresh),
+            draws,
+            "a fresh registry produced different draws"
+        );
+        // `_seed: 4` is authored, so it must survive a program-seed change
+        // while the inherited draws move.
+        let reseeded = src.replace("seed 12", "seed 99");
+        let moved = seed_case_draw_seeds(&seed_case_graph(&reseeded));
+        assert_eq!(moved.len(), 5, "same pass count for a new program seed");
+        let nums = |v: &[Value]| -> Vec<i64> {
+            v.iter()
+                .map(|d| d.as_f64().expect("numeric draw") as i64)
+                .collect()
+        };
+        let before = nums(&draws);
+        let after = nums(&moved);
+        let mut sorted_before = before.clone();
+        let mut sorted_after = after.clone();
+        sorted_before.sort_unstable();
+        sorted_after.sort_unstable();
+        assert_ne!(
+            sorted_after, sorted_before,
+            "changing `seed` must move at least one inherited draw"
+        );
+        let authored = seed_case_own(4).as_f64().unwrap() as i64;
+        assert!(
+            before.contains(&authored),
+            "the authored `_seed: 4` draw {authored} missing from {before:?}"
+        );
+        assert!(
+            after.contains(&authored),
+            "the authored `_seed: 4` draw {authored} moved with the program seed: {after:?}"
         );
     }
 }

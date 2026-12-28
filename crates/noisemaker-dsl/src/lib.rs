@@ -56,6 +56,9 @@ pub mod value;
 mod color_precision_tests;
 
 #[cfg(test)]
+mod surface_diagnostics_tests;
+
+#[cfg(test)]
 mod gap064_partial_call_blend_tex;
 
 #[cfg(test)]

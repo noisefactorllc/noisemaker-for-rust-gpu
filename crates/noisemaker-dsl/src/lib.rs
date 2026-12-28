@@ -59,6 +59,9 @@ mod color_precision_tests;
 mod gap064_partial_call_blend_tex;
 
 #[cfg(test)]
+mod let_non_effect_shadowing;
+
+#[cfg(test)]
 mod skipped_inline_starters;
 
 #[cfg(test)]

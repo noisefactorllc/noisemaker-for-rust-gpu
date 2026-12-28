@@ -21,6 +21,8 @@
 pub mod aliases;
 pub mod enum_paths;
 pub mod func_syntax;
+#[cfg(test)]
+mod gap_838_tests;
 mod heap;
 mod parts;
 mod randomize;
@@ -772,6 +774,7 @@ pub fn validate_with_hooks(
         program_search_order: V::Undefined,
         temp_index: 0.0,
         reported_automation_cycles: HashSet::new(),
+        expanding_let_chains: HashSet::new(),
         reads_before_let: HashSet::new(),
         pending_lets: HashSet::new(),
         top_level_vars: Vec::new(),
@@ -867,6 +870,11 @@ pub struct Validator<'r> {
     temp_index: f64,
     /// `reportedAutomationCycles`.
     reported_automation_cycles: HashSet<String>,
+    /// (GAP-838) Let-held chains currently being expanded, keyed by the
+    /// let's `_letKey`. Re-entering one means the chain is self-referential
+    /// (e.g. `let c = blendMode(blendTex: noise().c())`), which would
+    /// otherwise re-expand the same let forever and blow the stack.
+    expanding_let_chains: HashSet<String>,
     /// `readsBeforeLet`: identifier nodes that already have their S003 for a
     /// read before the let (the addresses of the nodes' objects).
     reads_before_let: HashSet<usize>,
@@ -3414,6 +3422,63 @@ impl<'r> Validator<'r> {
         allow_starterless: bool,
     ) -> Result<Option<V>, JsError> {
         let call = self.resolve_call(&original.spread())?;
+        let Some(expansion) = self.begin_let_expansion(original, &call)? else {
+            return Ok(None);
+        };
+        let result = self.process_call_inner(ctx, original, &call, current, allow_starterless);
+        self.end_let_expansion(expansion);
+        result
+    }
+
+    /// (GAP-838) Marks the let-held chain `call` as being expanded. A let-held
+    /// chain referenced from inside its own body (for example
+    /// `let c = blendMode(blendTex: noise().c())`) is re-entered through the
+    /// inlined argument chain; re-expanding it never terminates, so it is
+    /// reported as an illegal chain structure (S005) instead. Returns the
+    /// `_letKey` to release in [`Self::end_let_expansion`], or `None` when the
+    /// call was a cycle and the caller must stop.
+    fn begin_let_expansion(
+        &mut self,
+        original: &V,
+        call: &V,
+    ) -> Result<Option<Option<String>>, JsError> {
+        let let_key = call
+            .get_opt("_letKey")
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        if let Some(key) = &let_key
+            && !self.expanding_let_chains.insert(key.clone())
+        {
+            self.push_diag(
+                "S005",
+                original,
+                Some(format!(
+                    "Illegal chain structure: '{}'",
+                    call.get("name")?.to_js_string()
+                )),
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(let_key))
+    }
+
+    /// Releases the expansion mark taken by [`Self::begin_let_expansion`].
+    fn end_let_expansion(&mut self, expansion: Option<String>) {
+        if let Some(key) = expansion {
+            self.expanding_let_chains.remove(&key);
+        }
+    }
+
+    fn process_call_inner(
+        &mut self,
+        ctx: &mut ChainCtx,
+        original: &V,
+        call: &V,
+        current: &V,
+        allow_starterless: bool,
+    ) -> Result<Option<V>, JsError> {
+        let call = call.clone();
         let call_name = call.get("name")?;
         let call_ns = call.get("namespace")?;
         let effective_namespace = if call_ns.truthy() {

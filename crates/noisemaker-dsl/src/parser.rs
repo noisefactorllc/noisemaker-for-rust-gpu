@@ -3925,6 +3925,9 @@ mod tests {
         let midi = ast.get("vars").at(0).get("expr");
         assert_eq!(midi.get("type").as_str(), Some("Midi"));
         assert_eq!(midi.get("channel").get("value"), &Value::Number(1.0));
-        assert_eq!(midi.get("mode").get("path").at(1).as_str(), Some("gateNote"));
+        assert_eq!(
+            midi.get("mode").get("path").at(1).as_str(),
+            Some("gateNote")
+        );
     }
 }

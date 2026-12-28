@@ -5858,7 +5858,11 @@ mod tests {
             Ok(value) | Err(crate::JsError::Thrown(value)) => value,
             Err(err) => panic!("compile failed: {err:?}"),
         };
-        let diags = value.get("diagnostics").as_array().cloned().unwrap_or_default();
+        let diags = value
+            .get("diagnostics")
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let found = diags.iter().find(|d| {
             d.get("code").as_str() == Some("S001")
                 && d.get("message")

@@ -72,6 +72,9 @@ mod gap064_partial_call_blend_tex;
 mod let_non_effect_shadowing;
 
 #[cfg(test)]
+mod lexer_surface_ident_tests;
+
+#[cfg(test)]
 mod number_literal_edge_tests;
 
 #[cfg(test)]

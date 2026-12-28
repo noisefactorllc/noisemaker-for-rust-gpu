@@ -1166,6 +1166,94 @@ mod tests {
         tokens_to_value(&lex(src).unwrap()).to_json().unwrap()
     }
 
+    /// The 2.x literal grammar is `digits ['.' digits]` with an optional
+    /// leading dot; it has no exponent form, so `1e-3` is a number followed by
+    /// an identifier, never one NUMBER token (and never a NaN-producing one).
+    #[test]
+    fn number_literals_2x_lex_floats_and_signs() {
+        let tokens = lex("1.5 -2 .25 0.5 -0.75").unwrap();
+        let got: Vec<(String, String)> = tokens
+            .iter()
+            .map(|t| (t.kind.to_js_string().to_owned(), t.lexeme.clone()))
+            .collect();
+        let want: Vec<(String, String)> = [
+            ("NUMBER", "1.5"),
+            ("MINUS", "-"),
+            ("NUMBER", "2"),
+            ("NUMBER", ".25"),
+            ("NUMBER", "0.5"),
+            ("MINUS", "-"),
+            ("NUMBER", "0.75"),
+            ("EOF", ""),
+        ]
+        .iter()
+        .map(|(k, l)| ((*k).to_owned(), (*l).to_owned()))
+        .collect();
+        assert_eq!(got, want);
+        // No NUMBER lexeme ever carries an exponent marker.
+        for token in &tokens {
+            if token.kind == TokenType::Number {
+                assert!(!token.lexeme.contains(['e', 'E']), "{:?}", token.lexeme);
+            }
+        }
+    }
+
+    #[test]
+    fn number_literals_2x_exponent_forms_split_into_tokens() {
+        for (src, want) in [
+            ("1e-3", vec!["NUMBER:1", "IDENT:e", "MINUS:-", "NUMBER:3"]),
+            (
+                "2.5e+2",
+                vec!["NUMBER:2.5", "IDENT:e", "PLUS:+", "NUMBER:2"],
+            ),
+            ("1e", vec!["NUMBER:1", "IDENT:e"]),
+            ("1e+", vec!["NUMBER:1", "IDENT:e", "PLUS:+"]),
+            ("1E5", vec!["NUMBER:1", "IDENT:E5"]),
+            ("1.2.3", vec!["NUMBER:1.2", "NUMBER:.3"]),
+        ] {
+            let got: Vec<String> = lex(src)
+                .unwrap()
+                .iter()
+                .filter(|t| t.kind != TokenType::Eof)
+                .map(|t| format!("{}:{}", t.kind.to_js_string(), t.lexeme))
+                .collect();
+            assert_eq!(got, want, "{src:?}");
+        }
+    }
+
+    /// The split tokens keep accurate coordinates, so the parser's diagnostic
+    /// points at the character that declares the number malformed.
+    #[test]
+    fn number_literals_2x_split_tokens_keep_positions() {
+        let tokens = lex("foo(1e-3)").unwrap();
+        let got: Vec<(String, Option<f64>, Option<f64>)> = tokens
+            .iter()
+            .filter(|t| t.kind != TokenType::Eof)
+            .map(|t| (t.lexeme.clone(), t.line, t.col))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("foo".to_owned(), Some(1.0), Some(1.0)),
+                ("(".to_owned(), Some(1.0), Some(4.0)),
+                ("1".to_owned(), Some(1.0), Some(5.0)),
+                ("e".to_owned(), Some(1.0), Some(6.0)),
+                ("-".to_owned(), Some(1.0), Some(7.0)),
+                ("3".to_owned(), Some(1.0), Some(8.0)),
+                (")".to_owned(), Some(1.0), Some(9.0)),
+            ]
+        );
+        // Every NUMBER lexeme of a split literal is a plain decimal prefix
+        // that parses to a finite value: never NaN, never truncated.
+        for token in &tokens {
+            if token.kind == TokenType::Number {
+                let value = js::parse_float(&token.lexeme);
+                assert!(value.is_finite(), "{:?} -> {value}", token.lexeme);
+                assert_eq!(js::number_to_string(value), token.lexeme);
+            }
+        }
+    }
+
     #[test]
     fn inherited_keyword_lookups_follow_the_reference() {
         assert_eq!(

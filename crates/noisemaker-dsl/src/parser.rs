@@ -2842,6 +2842,97 @@ mod tests {
         );
     }
 
+    /// Float, leading-dot and negative literals reach the AST exactly.
+    #[test]
+    fn number_literals_2x_parse_floats_and_negatives() {
+        for (src, want) in [
+            ("search synth\nfoo(1.5)", r#""value":1.5"#),
+            ("search synth\nfoo(-2.5)", r#""value":-2.5"#),
+            ("search synth\nfoo(.25)", r#""value":0.25"#),
+            ("search synth\nfoo(0.5)", r#""value":0.5"#),
+        ] {
+            let json = parse_src(src).unwrap().to_json().unwrap();
+            assert!(json.contains(want), "{src:?}: {json}");
+            assert!(!json.contains("NaN"), "{src:?}: {json}");
+            assert_eq!(json.matches(r#""type":"Number""#).count(), 1, "{src:?}");
+        }
+    }
+
+    /// Scientific notation is not part of the 2.x literal grammar, so it must
+    /// fail closed at the token that follows the number instead of silently
+    /// truncating to `1` or producing NaN.
+    #[test]
+    fn number_literals_2x_reject_malformed_literals() {
+        for (src, code, message, line, column) in [
+            (
+                "search synth\nfoo(1e-3)",
+                "P002",
+                "Expect ')' at line 2 col 6",
+                2,
+                6,
+            ),
+            (
+                "search synth\nfoo(2.5e+2)",
+                "P002",
+                "Expect ')' at line 2 col 8",
+                2,
+                8,
+            ),
+            (
+                "search synth\nfoo(1e)",
+                "P002",
+                "Expect ')' at line 2 col 6",
+                2,
+                6,
+            ),
+            (
+                "search synth\nfoo(1e+)",
+                "P002",
+                "Expect ')' at line 2 col 6",
+                2,
+                6,
+            ),
+            (
+                "search synth\nfoo(1.2.3)",
+                "P002",
+                "Expect ')' at line 2 col 8",
+                2,
+                8,
+            ),
+            (
+                "search synth\nlet x = 1.2.3",
+                "P001",
+                "Expected identifier at line 2 col 12",
+                2,
+                12,
+            ),
+            (
+                "search synth\nlet x = 1e5",
+                "P001",
+                "Expect '(' at line 2 col 12",
+                2,
+                12,
+            ),
+            // The reported location follows the literal onto later lines.
+            (
+                "search synth\n// pad\nfoo(1e-3)",
+                "P002",
+                "Expect ')' at line 3 col 6",
+                3,
+                6,
+            ),
+            (
+                "search synth\n// pad\nfoo(1.2.3)",
+                "P002",
+                "Expect ')' at line 3 col 8",
+                3,
+                8,
+            ),
+        ] {
+            assert_parser_failure(src, code, message, line, column);
+        }
+    }
+
     #[test]
     fn expectation_diagnostics() {
         for (src, code, message, line, column) in [

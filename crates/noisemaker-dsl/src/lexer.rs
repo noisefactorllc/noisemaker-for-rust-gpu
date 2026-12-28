@@ -822,14 +822,17 @@ impl<'a> Lexer<'a> {
                 }
             }
 
-            // html hex color literal
+            // html hex color literal: `#` plus 3, 6 or 8 hex digits (4, 7 or 9
+            // code units with the `#`) that does not run on into an identifier
+            // character, so `#123g` and `#123_` are not colours.
             if ch == unit(b'#') {
                 let mut j = i + 1;
                 while j < len && is_hex_digit(src[j]) {
                     j += 1;
                 }
                 let hex_len = j - i;
-                if hex_len == 4 || hex_len == 7 || hex_len == 9 {
+                if (hex_len == 4 || hex_len == 7 || hex_len == 9) && !is_identifier_part(self.at(j))
+                {
                     let lexeme = utf16_string(&src[i..j]);
                     self.add(TokenType::Hex, lexeme, start_line, start_col, j);
                     self.col += hex_len;

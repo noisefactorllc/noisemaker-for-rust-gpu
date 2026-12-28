@@ -5758,6 +5758,42 @@ mod tests {
     }
 
     #[test]
+    fn mixed_positional_keyword_args_let_bound_positional_lands_on_a_held_keyword_slot() {
+        // `let` merge sets positionalsByIndex, so a call positional binds by
+        // parameter index and a slot already held by a keyword binds to nothing
+        // with no diagnostic.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(radiusX: 2)\nnoise().b(3).write(o0)"),
+            (2.0, 5.0)
+        );
+        assert!(diag_codes("let b = blur(radiusX: 2)\nnoise().b(3).write(o0)").is_empty());
+        // A held radiusY leaves index 0 free, so the positional fills radiusX.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(radiusY: 4)\nnoise().b(3).write(o0)"),
+            (3.0, 4.0)
+        );
+        assert!(diag_codes("let b = blur(radiusY: 4)\nnoise().b(3).write(o0)").is_empty());
+        // Both slots held: the positional binds to nothing, still no diagnostic.
+        assert_eq!(
+            mixed_args_blur_radii("let b = blur(radiusX: 2, radiusY: 4)\nnoise().b(3).write(o0)"),
+            (2.0, 4.0)
+        );
+        assert!(
+            diag_codes("let b = blur(radiusX: 2, radiusY: 4)\nnoise().b(3).write(o0)").is_empty()
+        );
+    }
+
+    #[test]
+    fn mixed_positional_keyword_args_call_positional_past_the_spec_is_s009() {
+        // Positionals bound by index consume no slot they do not occupy, so a
+        // third positional is past the two-parameter spec.
+        assert_eq!(
+            diag_codes("let b = blur(radiusX: 2)\nnoise().b(3, 4, 5).write(o0)"),
+            vec!["S009@3".to_owned()]
+        );
+    }
+
+    #[test]
     fn mixed_positional_keyword_args_let_a_call_keyword_override_a_held_slot() {
         // The call keyword replaces the held positional and keeps radiusY at 4.
         assert_eq!(

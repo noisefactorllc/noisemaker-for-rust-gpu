@@ -1591,6 +1591,67 @@ mod tests {
         );
     }
 
+    /// A single-line `/*...*/` comment between two tokens must not glue them:
+    /// the comment is its own COMMENT token, so the neighbours stay separate
+    /// identifiers/refs with positions that start after the comment.
+    #[test]
+    fn block_comment_token_sep_keeps_adjacent_tokens_apart() {
+        let tokens = lex("filter/*c*/feedback").unwrap();
+        let got: Vec<(String, String)> = tokens
+            .iter()
+            .map(|t| (t.kind.to_js_string(), t.lexeme.clone()))
+            .collect();
+        let want: Vec<(String, String)> = [
+            ("IDENT", "filter"),
+            ("COMMENT", "/*c*/"),
+            ("IDENT", "feedback"),
+            ("EOF", ""),
+        ]
+        .iter()
+        .map(|(k, l)| (k.to_string(), l.to_string()))
+        .collect();
+        assert_eq!(got, want);
+        // `feedback` starts at column 12, one past `filter/*c*/` (11 units).
+        assert_eq!(
+            tokens[2]
+                .position
+                .map(|p| (p.line, p.column, p.start, p.end)),
+            Some((1, 12, 11, 19))
+        );
+
+        // References, numbers and the reference prefixes separate too.
+        for (src, expected) in [
+            ("o1/*c*/o2", ["OUTPUT_REF", "COMMENT", "OUTPUT_REF", "EOF"]),
+            ("vol0/*c*/vol1", ["VOL_REF", "COMMENT", "VOL_REF", "EOF"]),
+            ("1/*c*/2", ["NUMBER", "COMMENT", "NUMBER", "EOF"]),
+            (
+                "rgba0/*c*/mesh1",
+                ["RGBA_REF", "COMMENT", "MESH_REF", "EOF"],
+            ),
+        ] {
+            let kinds: Vec<String> = lex(src)
+                .unwrap()
+                .iter()
+                .map(|t| t.kind.to_js_string())
+                .collect();
+            assert_eq!(kinds, expected, "{src:?}");
+        }
+
+        // No whitespace around the comment, and a multi-line body, still split.
+        let tokens = lex("filter/*a\nb*/feedback").unwrap();
+        assert_eq!(tokens[0].lexeme, "filter");
+        assert_eq!(tokens[1].kind, TokenType::Comment);
+        assert_eq!(tokens[1].lexeme, "/*a\nb*/");
+        assert_eq!(tokens[2].lexeme, "feedback");
+
+        // An unterminated block comment never turns into a swallowed token.
+        let err = lex_error("filter/*c");
+        assert_eq!(
+            err.error,
+            JsError::syntax("Unterminated comment at line 1 col 7")
+        );
+    }
+
     #[test]
     fn legacy_coordinates_drift_like_the_reference() {
         // A function token spanning lines inside parentheses does not advance the

@@ -234,3 +234,6 @@ mod reserved_identifier_isolation;
 
 #[cfg(test)]
 mod multi_output_clear_tests;
+
+#[cfg(test)]
+mod write_read_surface_refs_tests;

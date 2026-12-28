@@ -1652,6 +1652,79 @@ mod tests {
         );
     }
 
+    /// An unterminated `/*` block comment must fail deterministically at the
+    /// `/*` with a diagnostic that names the comment and carries the open
+    /// coordinates — never a hang, a panic, or a silently truncated token array.
+    #[test]
+    fn unterminated_block_comment_is_a_clean_error() {
+        // (source, line, column of the `/*`, UTF-16 offsets [start, end)).
+        let cases: [(&str, f64, f64, f64, f64); 5] = [
+            ("search dsl\nnoise() /* unclosed", 2.0, 9.0, 19.0, 30.0),
+            ("/* unclosed", 1.0, 1.0, 0.0, 11.0),
+            ("/* multi\nline", 1.0, 1.0, 0.0, 13.0),
+            ("/*", 1.0, 1.0, 0.0, 2.0),
+            ("search dsl\nnoise() /*", 2.0, 9.0, 19.0, 21.0),
+        ];
+        for (src, line, column, start, end) in cases {
+            let err = lex_error(src);
+            // The thrown SyntaxError repeats the diagnostic message unchanged.
+            assert_eq!(
+                err.error,
+                JsError::syntax(format!("Unterminated comment at line {line} col {column}")),
+                "{src:?}"
+            );
+            let diagnostic = *err.diagnostic.clone().expect("diagnostic attached");
+            assert_eq!(diagnostic.code, "L003", "{src:?}");
+            assert_eq!(diagnostic.stage, "lexer", "{src:?}");
+            assert_eq!(diagnostic.severity, "error", "{src:?}");
+            assert_eq!(
+                diagnostic.message,
+                format!("Unterminated comment at line {line} col {column}")
+            );
+            // Coordinates point at the opening `/*`, not at EOF.
+            assert_eq!(
+                diagnostic.location,
+                Some(Location { line, column }),
+                "{src:?}"
+            );
+            // The span covers the source from `/*` through EOF.
+            assert_eq!(diagnostic.span, Some(Span { start, end }), "{src:?}");
+            // No partial token array escapes, and the same input fails the same
+            // way on every run (no hang, no drift).
+            assert_eq!(lex_error(src), err, "{src:?}");
+            assert!(lex_with_diagnostics(src).is_err(), "{src:?}");
+        }
+    }
+
+    /// A closed block comment followed by valid code lexes normally: the
+    /// comment is a COMMENT token and the trailing source still tokenizes.
+    #[test]
+    fn closed_block_comment_recovers() {
+        let tokens = lex("/* ok */\nsearch synth\nnoise()").unwrap();
+        let got: Vec<(String, String)> = tokens
+            .iter()
+            .map(|t| (t.kind.to_js_string(), t.lexeme.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("COMMENT".to_owned(), "/* ok */".to_owned()),
+                ("SEARCH".to_owned(), "search".to_owned()),
+                ("IDENT".to_owned(), "synth".to_owned()),
+                ("IDENT".to_owned(), "noise".to_owned()),
+                ("LPAREN".to_owned(), "(".to_owned()),
+                ("RPAREN".to_owned(), ")".to_owned()),
+                ("EOF".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(tokens[1].line, Some(2.0));
+        assert_eq!(tokens[1].col, Some(1.0));
+
+        // The same source parses: a closed comment never becomes an error.
+        let parsed = crate::parser::parse(&tokens).expect("closed comment parses");
+        assert!(parsed.to_json().is_some());
+    }
+
     #[test]
     fn legacy_coordinates_drift_like_the_reference() {
         // A function token spanning lines inside parentheses does not advance the

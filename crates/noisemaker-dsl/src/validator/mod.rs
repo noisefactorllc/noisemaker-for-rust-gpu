@@ -5755,6 +5755,74 @@ mod tests {
                 .contains("Missing required 'search' directive")
         );
     }
+
+    /// `(code, identifier, message)` per diagnostic of `src`, in emitted order.
+    fn alias_cycle_diagnostics(src: &str) -> Vec<(String, String, String)> {
+        let reg = Registry::with_catalog();
+        let program = crate::compile(src, &reg).expect("a program carrying diagnostics");
+        program
+            .get("diagnostics")
+            .as_array()
+            .map(|list| list.to_vec())
+            .unwrap_or_default()
+            .iter()
+            .map(|d| {
+                (
+                    d.get("code").as_str().unwrap_or_default().to_owned(),
+                    d.get("identifier").as_str().unwrap_or_default().to_owned(),
+                    d.get("message").as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bare_alias_cycle_is_reported_on_the_first_closing_declaration() {
+        // `let a = noise` binds the bare name `noise`, so `let noise = a` closes
+        // the cycle at that declaration, not at the `noise()` call site.
+        let src = "search synth, mixer\nseed 7\n\
+                   let a = noise\nlet noise = a\nnoise().write(o0)\nrender(o0)\n";
+        let found = alias_cycle_diagnostics(src);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "S001");
+        assert_eq!(found[0].1, "noise");
+        assert_eq!(found[0].2, "Automation cycle detected: noise -> a -> noise");
+        // The diagnostic is keyed on the `Ident` node, which carries no `loc`.
+        let reg = Registry::with_catalog();
+        let program = crate::compile(src, &reg).expect("a program carrying diagnostics");
+        let list = program
+            .get("diagnostics")
+            .as_array()
+            .expect("diagnostics")
+            .to_vec();
+        assert!(list[0].get("location").is_nullish(), "{:?}", list[0]);
+        // Declaration-time, not call-site: dropping the `noise()` call leaves
+        // the same single diagnostic on the same closing declaration.
+        let decls_only = "search synth, mixer\nseed 7\nlet a = noise\nlet noise = a\nrender(o0)\n";
+        assert_eq!(alias_cycle_diagnostics(decls_only), found);
+        // Refused at validation: nothing downstream expands.
+        assert!(
+            crate::compiler::compile_graph(src, &reg, &Default::default()).is_err(),
+            "a refused program must not expand"
+        );
+
+        // Control: rebinding `b` to a copy of itself through `c` adds no cycle;
+        // every declaration resolves to one `synth.noise` partial.
+        let rebind = "search synth, mixer\nseed 7\n\
+                      let b = noise\nlet c = b\nlet b = c\nb().write(o0)\nrender(o0)\n";
+        assert_eq!(alias_cycle_diagnostics(rebind), Vec::new());
+        let graph = crate::compiler::compile_graph(rebind, &reg, &Default::default())
+            .unwrap_or_else(|err| panic!("expansion failed for {rebind:?}: {err}"));
+        let noise_passes = graph
+            .get("passes")
+            .as_array()
+            .map(|list| list.to_vec())
+            .unwrap_or_default()
+            .iter()
+            .filter(|pass| pass.get("effectKey").as_str() == Some("synth.noise"))
+            .count();
+        assert_eq!(noise_passes, 1, "{graph:?}");
+    }
 }
 
 #[cfg(test)]

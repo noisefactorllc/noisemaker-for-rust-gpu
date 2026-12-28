@@ -94,6 +94,9 @@ mod top_level_directive_tests;
 #[cfg(test)]
 mod volume_copy_atlas_preservation;
 
+#[cfg(test)]
+mod zero_dim_tests;
+
 pub use error::JsError;
 pub use registry::Registry;
 pub use value::{Object, Value};

@@ -52,6 +52,9 @@ pub mod unparser;
 pub mod validator;
 pub mod value;
 
+#[cfg(test)]
+mod color_precision_tests;
+
 pub use error::JsError;
 pub use registry::Registry;
 pub use value::{Object, Value};

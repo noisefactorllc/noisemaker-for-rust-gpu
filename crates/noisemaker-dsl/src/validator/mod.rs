@@ -182,6 +182,16 @@ fn is_written_mixed(call: &V) -> Result<bool, JsError> {
         && !object_keys(&kwargs)?.is_empty())
 }
 
+/// Unique identity for one `let` declaration, so a half-built producer and a
+/// finished sibling that happens to share its name stay distinct.
+static LET_DECL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// The saved producers currently being expanded, innermost last.
+    static ACTIVE_LET_DECLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn drop_marks(node: &V) {
     match node {
         V::Arr(items) => {
@@ -198,6 +208,7 @@ fn drop_marks(node: &V) {
                 obj.borrow_mut().remove("_letBody");
                 obj.borrow_mut().remove("_letName");
                 obj.borrow_mut().remove("_letCounted");
+                obj.borrow_mut().remove("_letDeclId");
             }
             obj.borrow_mut().remove("_letIdOrigin");
             for (_, value) in obj.borrow().entries() {
@@ -1264,6 +1275,7 @@ impl<'r> Validator<'r> {
                     "_letBody",
                     "_letName",
                     "_letCounted",
+                    "_letDeclId",
                 ] {
                     let value = val.get_opt(mark);
                     if !value.is_undefined() {
@@ -1479,6 +1491,7 @@ impl<'r> Validator<'r> {
             "_letBody",
             "_letName",
             "_letCounted",
+            "_letDeclId",
         ] {
             let value = c.get(key)?;
             if !value.is_undefined() && (key.starts_with("_let") || value.truthy()) {
@@ -1530,6 +1543,20 @@ impl<'r> Validator<'r> {
             random_let = true;
         }
         self.mark_let_ids(&expr)?;
+        // (GAP-838) Identity, not the name: a saved producer referenced from
+        // inside its own body is re-entered through the inlined chain argument.
+        {
+            let ty = expr.get_opt("type");
+            if ty.is_str("Call") || ty.is_str("Chain") {
+                let id = format!(
+                    "let#{}",
+                    LET_DECL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                let stamped = expr.spread();
+                stamped.define_hidden("_letDeclId", V::str(&id));
+                expr = stamped;
+            }
+        }
         // A chain saved into a `let` is a declaration, not a standalone
         // expression: it has no terminal write() of its own (it is consumed by
         // a later chain), so S006 does not apply here. Only statements report it.
@@ -3430,23 +3457,45 @@ impl<'r> Validator<'r> {
         result
     }
 
-    /// (GAP-838) Marks the let-held chain `call` as being expanded. A let-held
-    /// chain referenced from inside its own body (for example
+    /// (GAP-838) Marks the saved producer `call` as being expanded. A saved
+    /// producer referenced from inside its own body (for example
     /// `let c = blendMode(blendTex: noise().c())`) is re-entered through the
-    /// inlined argument chain; re-expanding it never terminates, so it is
-    /// reported as an illegal chain structure (S005) instead. Returns the
-    /// `_letKey` to release in [`Self::end_let_expansion`], or `None` when the
-    /// call was a cycle and the caller must stop.
+    /// inlined chain argument; re-expanding it never terminates, so it is
+    /// reported as an illegal chain structure (S005) instead.
+    ///
+    /// The identity used here is the declaration's `_letDeclId`, not its name:
+    /// a finished sibling that shares the name is a different producer and is
+    /// still legal. The `_letKey` mark is kept as the second line of defence.
+    /// Returns the marks to release in [`Self::end_let_expansion`], or `None`
+    /// when the call was a cycle and the caller must stop.
     fn begin_let_expansion(
         &mut self,
         original: &V,
         call: &V,
-    ) -> Result<Option<Option<String>>, JsError> {
+    ) -> Result<Option<(Option<String>, Option<String>)>, JsError> {
         let let_key = call
             .get_opt("_letKey")
             .as_str()
             .filter(|key| !key.is_empty())
             .map(str::to_owned);
+        let decl_id = call
+            .get_opt("_letDeclId")
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = &decl_id
+            && ACTIVE_LET_DECLS.with(|active| active.borrow().iter().any(|seen| seen == id))
+        {
+            self.push_diag(
+                "S005",
+                original,
+                Some(format!(
+                    "Illegal chain structure: '{}'",
+                    call.get("name")?.to_js_string()
+                )),
+            )?;
+            return Ok(None);
+        }
         if let Some(key) = &let_key
             && !self.expanding_let_chains.insert(key.clone())
         {
@@ -3460,13 +3509,25 @@ impl<'r> Validator<'r> {
             )?;
             return Ok(None);
         }
-        Ok(Some(let_key))
+        if let Some(id) = decl_id.clone() {
+            ACTIVE_LET_DECLS.with(|active| active.borrow_mut().push(id));
+        }
+        Ok(Some((let_key, decl_id)))
     }
 
-    /// Releases the expansion mark taken by [`Self::begin_let_expansion`].
-    fn end_let_expansion(&mut self, expansion: Option<String>) {
-        if let Some(key) = expansion {
+    /// Releases the expansion marks taken by [`Self::begin_let_expansion`].
+    fn end_let_expansion(&mut self, expansion: (Option<String>, Option<String>)) {
+        let (key, decl_id) = expansion;
+        if let Some(key) = key {
             self.expanding_let_chains.remove(&key);
+        }
+        if let Some(id) = decl_id {
+            ACTIVE_LET_DECLS.with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(pos) = active.iter().rposition(|seen| *seen == id) {
+                    active.remove(pos);
+                }
+            });
         }
     }
 
@@ -6262,5 +6323,87 @@ mod nonfinite_inline_array_tests {
             "cubeBasis",
             "[0.5,0,0,0,0.5,0,0,0,0.5]",
         );
+    }
+}
+
+/// (GAP-838) A saved producer re-entered from a chain argument after a
+/// generator must be refused with S005 instead of expanded forever.
+#[cfg(test)]
+mod saved_chain_recursion_s005 {
+    use super::*;
+    use crate::compile;
+
+    const HEAD: &str = "search synth, mixer\nseed 7\n";
+
+    /// A generator ahead of the saved producer, whose chain argument is itself
+    /// a generator chained into the producer still being expanded.
+    const NESTED_ARG: &str = "let g = noise()\nlet c = blendMode(blendTex: noise().c())\nnoise().c().write(o0)\nrender(o0)\n";
+
+    /// Two saved producers naming each other through their chain arguments.
+    const MUTUAL: &str = "let c = blendMode(blendTex: noise().d())\nlet d = blendMode(blendTex: noise().c())\nnoise().c().write(o0)\nrender(o0)\n";
+
+    /// The first `c` is a finished generator and the second only captures it,
+    /// so the two share a name but are different declarations.
+    const SIBLINGS: &str =
+        "let c = noise()\nlet c = blendMode(blendTex: c())\nnoise().c().write(o0)\nrender(o0)\n";
+
+    fn diags(src: &str) -> Vec<(String, Option<String>, Option<String>)> {
+        let program = compile(src, &Registry::with_catalog())
+            .unwrap_or_else(|err| panic!("compile failed for:\n{src}\n{err}"));
+        program
+            .get("diagnostics")
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .filter(|d| d.get("severity").as_str() == Some("error"))
+            .map(|d| {
+                (
+                    d.get("code").as_str().unwrap_or("").to_owned(),
+                    d.get("identifier").as_str().map(str::to_owned),
+                    d.get("message").as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn codes(src: &str) -> Vec<String> {
+        diags(src).into_iter().map(|d| d.0).collect()
+    }
+
+    /// The recursion happens while expanding the chain argument of the saved
+    /// producer, so this is the case the `_letDeclId` stack has to catch: the
+    /// declaration is still half-built when its own name is referenced.
+    #[test]
+    fn nested_chain_argument_after_generator_reports_s005() {
+        let src = format!("{HEAD}{NESTED_ARG}");
+        let found = diags(&src);
+        assert_eq!(
+            found.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+            vec!["S005"],
+            "{found:?}"
+        );
+        assert_eq!(found[0].1.as_deref(), Some("blendMode"), "{found:?}");
+        assert!(
+            found[0]
+                .2
+                .as_deref()
+                .is_some_and(|m| m.contains("Illegal chain structure")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn mutual_cycle_reports_s005() {
+        let src = format!("{HEAD}{MUTUAL}");
+        let found = codes(&src);
+        assert!(!found.is_empty(), "expected a cycle diagnostic:\n{src}");
+        assert!(found.iter().all(|c| c == "S005"), "{found:?}");
+    }
+
+    #[test]
+    fn same_name_siblings_are_not_conflated() {
+        let clean = format!("{HEAD}{SIBLINGS}");
+        let found = codes(&clean);
+        assert_eq!(found, Vec::<String>::new(), "expected no errors:\n{clean}");
     }
 }

@@ -3897,4 +3897,34 @@ mod tests {
         // Caller-built HEX tokens of other lengths leave r, g, b undefined.
         assert_eq!(color("#ff"), "[null,null,null,1]");
     }
+
+    /// The reference's argument-list rules: a positional after a keyword is a
+    /// `P007` SyntaxError at the positional token, a duplicated keyword is not
+    /// an error (last value wins, as in the reference's kwargs object), and a
+    /// positional-then-keyword call the reference allows keeps exact bindings.
+    #[test]
+    fn argument_list_diagnostics_match_the_reference() {
+        assert_parser_failure(
+            "search synth\nnoise(seed: 2, 4).write(o0)",
+            "P007",
+            "Cannot mix positional and keyword arguments at line 2 col 16",
+            2,
+            16,
+        );
+
+        let ast = parse_src("search synth\nnoise(seed: 2, seed: 3).write(o0)")
+            .unwrap_or_else(|e| panic!("duplicate keyword rejected: {e}"));
+        let call = ast.get("plans").at(0).get("chain").at(0);
+        assert_eq!(call.get("args").as_array().map(Vec::len), Some(0));
+        let kwargs = call.get("kwargs");
+        assert_eq!(kwargs.as_object().map(|m| m.len()), Some(1));
+        assert_eq!(kwargs.get("seed").get("value"), &Value::Number(3.0));
+
+        let ast = parse_src("search synth\nlet m = midi(1, mode: midiMode.gateNote)")
+            .unwrap_or_else(|e| panic!("positional-then-keyword rejected: {e}"));
+        let midi = ast.get("vars").at(0).get("expr");
+        assert_eq!(midi.get("type").as_str(), Some("Midi"));
+        assert_eq!(midi.get("channel").get("value"), &Value::Number(1.0));
+        assert_eq!(midi.get("mode").get("path").at(1).as_str(), Some("gateNote"));
+    }
 }

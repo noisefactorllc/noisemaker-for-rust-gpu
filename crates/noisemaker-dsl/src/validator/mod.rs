@@ -5848,6 +5848,44 @@ mod tests {
         }
     }
 
+    /// The validator diagnostic for an unknown keyword is `S001` at the
+    /// offending keyword's value, with the effect name in the message.
+    #[test]
+    fn unknown_keyword_reports_s001_at_the_argument() {
+        let reg = Registry::with_catalog();
+        let src = "search synth\nnoise(bogus: 2).write(o0)\nrender(o0)";
+        let value = match crate::compile(src, &reg) {
+            Ok(value) | Err(crate::JsError::Thrown(value)) => value,
+            Err(err) => panic!("compile failed: {err:?}"),
+        };
+        let diags = value.get("diagnostics").as_array().cloned().unwrap_or_default();
+        let found = diags.iter().find(|d| {
+            d.get("code").as_str() == Some("S001")
+                && d.get("message")
+                    .as_str()
+                    .is_some_and(|m| m == "Unknown argument 'bogus' for noise()")
+        });
+        let diag = found.unwrap_or_else(|| panic!("no S001 for a bogus keyword: {value:?}"));
+        assert_eq!(diag.get("location").get("line").as_f64(), Some(2.0));
+        assert_eq!(diag.get("location").get("column").as_f64(), Some(14.0));
+    }
+
+    /// A positional after a keyword is a parser `P007`, not a validator
+    /// diagnostic: the compiled program is a `{diagnostics}` error object.
+    #[test]
+    fn positional_after_keyword_is_the_parser_p007() {
+        let reg = Registry::with_catalog();
+        let src = "search synth\nnoise(seed: 2, 4).write(o0)\nrender(o0)";
+        let err = crate::compiler::compile_graph(src, &reg, &Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("positional after keyword compiled"));
+        assert!(
+            err.to_string()
+                .contains("Cannot mix positional and keyword arguments at line 2 col 16"),
+            "{err}"
+        );
+    }
+
     // ------------------------------------------------- audio()/midi() names
 
     /// `CODE@line` for every diagnostic of `body`, in order. A program the

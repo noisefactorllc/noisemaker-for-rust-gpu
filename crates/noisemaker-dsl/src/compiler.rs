@@ -711,4 +711,255 @@ process.stdout.write(JSON.stringify({{ hashes: sources.map(hashSource), formatte
             );
         }
     }
+
+    // A `feedback` step labelled `_id: "hero"` must read the same history
+    // surface it writes back even when another chain is inserted ahead of it
+    // (which shifts every later step index and node id), while an unlabelled
+    // `feedback()` is keyed by its own node id and therefore shifts, and a
+    // second label keeps its own independent, non-colliding key.
+
+    /// One labelled feedback step plus a trailing render.
+    fn labelled_source(label: &str, prefix: &str) -> String {
+        format!(
+            "search synth, filter\n\
+             {prefix}noise(seed: 3).feedback(_id: \"{label}\").write(o0)\n\
+             render(o0)\n"
+        )
+    }
+
+    /// The `selfTex` input and the writeback output of the node labelled
+    /// `label`. Equal values mean the step reads what its history pass writes.
+    fn labelled_surfaces(src: &str, label: &str) -> (String, String) {
+        let registry = Registry::with_catalog();
+        let graph = compile_graph(src, &registry, &CompileOptions::default())
+            .expect("the labelled feedback graph compiles");
+        let passes = graph
+            .get("passes")
+            .as_array()
+            .expect("the compiled graph has passes");
+        let key = crate::expander::element_state_key(label, "filter.feedback");
+        let owned: Vec<_> = passes
+            .iter()
+            .filter(|pass| pass.get("stateId").as_str() == Some(key.as_str()))
+            .collect();
+        assert_eq!(
+            owned.len(),
+            2,
+            "{label} owns a main pass and a history pass"
+        );
+        let main = owned
+            .iter()
+            .find(|pass| pass.get("name").as_str() == Some("main"))
+            .expect("the feedback step's main pass");
+        let history = owned
+            .iter()
+            .find(|pass| pass.get("name").as_str() == Some("feedback"))
+            .expect("the feedback step's history pass");
+        let read = main
+            .get("inputs")
+            .get("selfTex")
+            .as_str()
+            .expect("the main pass binds a selfTex input")
+            .to_owned();
+        let written = history
+            .get("outputs")
+            .get("fragColor")
+            .as_str()
+            .expect("the history pass writes its fragColor")
+            .to_owned();
+        (read, written)
+    }
+
+    /// The node id, `selfTex` input and writeback output of the only unlabelled
+    /// feedback step of `src` (matched on the absence of a `stateId`).
+    fn unlabelled_surfaces(src: &str) -> (String, String, String) {
+        let registry = Registry::with_catalog();
+        let graph = compile_graph(src, &registry, &CompileOptions::default())
+            .expect("the unlabelled feedback graph compiles");
+        let passes = graph
+            .get("passes")
+            .as_array()
+            .expect("the compiled graph has passes");
+        let owned: Vec<_> = passes
+            .iter()
+            .filter(|pass| {
+                pass.get("effectFunc").as_str() == Some("feedback")
+                    && pass.get("stateId").is_nullish()
+            })
+            .collect();
+        assert_eq!(
+            owned.len(),
+            2,
+            "the unlabelled feedback owns a main pass and a history pass"
+        );
+        let main = owned
+            .iter()
+            .find(|pass| pass.get("name").as_str() == Some("main"))
+            .expect("the unlabelled feedback's main pass");
+        let history = owned
+            .iter()
+            .find(|pass| pass.get("name").as_str() == Some("feedback"))
+            .expect("the unlabelled feedback's history pass");
+        let node_id = main
+            .get("nodeId")
+            .as_str()
+            .expect("the main pass records its node id")
+            .to_owned();
+        let read = main
+            .get("inputs")
+            .get("selfTex")
+            .as_str()
+            .expect("the main pass binds a selfTex input")
+            .to_owned();
+        let written = history
+            .get("outputs")
+            .get("fragColor")
+            .as_str()
+            .expect("the history pass writes its fragColor")
+            .to_owned();
+        (node_id, read, written)
+    }
+
+    /// One unlabelled feedback step plus a trailing render.
+    fn unlabelled_source(prefix: &str) -> String {
+        format!(
+            "search synth, filter\n\
+             {prefix}noise(seed: 3).feedback().write(o0)\n\
+             render(o0)\n"
+        )
+    }
+
+    #[test]
+    fn feedback_reorder_pins_the_labelled_key() {
+        const HERO: &str = "id_hero@filter.feedback__selfTex";
+        const OTHER: &str = "id_other@filter.feedback__selfTex";
+
+        // An extra `blur()` chain and a plain `noise().write(o1)` both shift
+        // every later node id and step index, so an index-keyed history surface
+        // would move and a label-keyed one would not.
+        let insertions = [
+            "noise(seed: 1).blur().write(o1)\n",
+            "noise(seed: 1).write(o1)\n",
+        ];
+
+        let hero_base = labelled_surfaces(&labelled_source("hero", ""), "hero");
+        assert_eq!(
+            hero_base,
+            (HERO.to_owned(), HERO.to_owned()),
+            "the labelled selfTex is keyed by its _id: hero"
+        );
+        let (plain_node_base, plain_read_base, plain_written_base) =
+            unlabelled_surfaces(&unlabelled_source(""));
+        assert_eq!(
+            plain_read_base, plain_written_base,
+            "the unlabelled base step round-trips"
+        );
+        assert_eq!(
+            plain_read_base,
+            format!("{plain_node_base}__selfTex"),
+            "an unlabelled feedback is keyed by its own node id"
+        );
+
+        for insertion in insertions {
+            let hero_after = labelled_surfaces(&labelled_source("hero", insertion), "hero");
+            let (plain_node_after, plain_read_after, plain_written_after) =
+                unlabelled_surfaces(&unlabelled_source(insertion));
+
+            assert_eq!(
+                hero_after, hero_base,
+                "inserting {insertion:?} must not rename the hero history surface"
+            );
+            assert_eq!(
+                hero_after.0, HERO,
+                "the labelled selfTex is still keyed by its _id: hero"
+            );
+
+            assert_eq!(
+                plain_read_after,
+                format!("{plain_node_after}__selfTex"),
+                "an unlabelled feedback keeps its node-id key after {insertion:?}"
+            );
+            assert_ne!(
+                plain_node_after, plain_node_base,
+                "inserting {insertion:?} moves the unlabelled step's node id"
+            );
+            assert_ne!(
+                plain_read_after, plain_read_base,
+                "an unlabelled feedback's history surface shifts with the node index"
+            );
+            assert_eq!(
+                plain_read_after, plain_written_after,
+                "the shifted unlabelled step still round-trips"
+            );
+            assert_ne!(
+                hero_after.0, plain_read_after,
+                "a label key and a node-index key never collide"
+            );
+            assert!(
+                !plain_read_after.contains("id_hero@"),
+                "an unlabelled feedback must not borrow the hero label key"
+            );
+        }
+
+        // A labelled and an unlabelled feedback in one graph: the label stays
+        // pinned and the unlabelled neighbour never takes the label's key.
+        let mixed = "search synth, filter\n\
+                     noise(seed: 5).feedback().write(o2)\n\
+                     noise(seed: 3).feedback(_id: \"hero\").write(o0)\n\
+                     render(o0)\n";
+        let (mixed_node, mixed_read, mixed_written) = unlabelled_surfaces(mixed);
+        assert_eq!(
+            mixed_read, mixed_written,
+            "the unlabelled neighbour round-trips"
+        );
+        assert_eq!(
+            mixed_read,
+            format!("{mixed_node}__selfTex"),
+            "the unlabelled neighbour keeps its node-id key"
+        );
+        assert_eq!(
+            labelled_surfaces(mixed, "hero"),
+            hero_base,
+            "hero keeps its labelled key beside an unlabelled feedback"
+        );
+        assert_ne!(
+            mixed_read, hero_base.0,
+            "an unlabelled feedback must not collide with the hero label key"
+        );
+
+        // A second label keeps its own independent key across the reorder.
+        let two_before = "search synth, filter\n\
+                          noise(seed: 3).feedback(_id: \"hero\").write(o0)\n\
+                          noise(seed: 4).feedback(_id: \"other\").write(o1)\n\
+                          render(o0)\n";
+        let two_after = "search synth, filter\n\
+                         noise(seed: 9).noise().write(o2)\n\
+                         noise(seed: 3).feedback(_id: \"hero\").write(o0)\n\
+                         noise(seed: 4).feedback(_id: \"other\").write(o1)\n\
+                         render(o0)\n";
+        let hero_before = labelled_surfaces(two_before, "hero");
+        let other_before = labelled_surfaces(two_before, "other");
+        let hero_after = labelled_surfaces(two_after, "hero");
+        let other_after = labelled_surfaces(two_after, "other");
+        assert_eq!(
+            hero_before,
+            (HERO.to_owned(), HERO.to_owned()),
+            "hero's key in the two-label graph"
+        );
+        assert_eq!(
+            other_before,
+            (OTHER.to_owned(), OTHER.to_owned()),
+            "other's key in the two-label graph"
+        );
+        assert_eq!(hero_after, hero_before, "hero's key survives the reorder");
+        assert_eq!(
+            other_after, other_before,
+            "other's key survives the reorder"
+        );
+        assert_eq!(
+            (hero_after.0.as_str(), other_after.0.as_str()),
+            (HERO, OTHER),
+            "each label keeps its own independent, non-colliding state key"
+        );
+    }
 }

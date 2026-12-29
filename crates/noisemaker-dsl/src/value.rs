@@ -385,8 +385,13 @@ impl Value {
     /// `JSON.parse(text)`. Numbers are correctly rounded, as `JSON.parse` rounds
     /// them (serde_json's default float parsing can be one unit in the last place
     /// off for 17-digit decimals such as `0.9372549019607843`).
+    ///
+    /// A leading byte-order mark (`U+FEFF`, as a file saved with a UTF-8 BOM
+    /// carries once decoded) is dropped, so the text parses as if the mark had
+    /// not been written. A mark anywhere else stays an error.
     pub fn from_json(text: &str) -> Result<Value, serde_json::Error> {
-        json_parse::parse(text).map_err(<serde_json::Error as de::Error>::custom)
+        json_parse::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+            .map_err(<serde_json::Error as de::Error>::custom)
     }
 }
 

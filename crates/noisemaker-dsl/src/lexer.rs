@@ -585,7 +585,9 @@ impl<'a> Lexer<'a> {
     fn source_location(&self, offset: usize) -> (usize, usize) {
         let mut line = 1usize;
         let mut column = 1usize;
-        for index in 0..offset {
+        // A leading byte-order mark is not part of the program, so it does not
+        // shift the column of a diagnostic that follows it.
+        for index in usize::from(self.src.first() == Some(&0xFEFF))..offset {
             if self.src.get(index) == Some(&NL) {
                 line += 1;
                 column = 1;
@@ -1147,15 +1149,20 @@ impl<'a> Lexer<'a> {
 /// `lex(src)` with the structured diagnostic of a failure.
 pub fn lex_with_diagnostics(src: &str) -> Result<Vec<Token>, DiagnosticError> {
     let units: Vec<u16> = src.encode_utf16().collect();
+    // A byte-order mark decoded into the text (a file saved with a UTF-8 BOM) is
+    // not part of the program: the scan starts after it and the mark occupies no
+    // column, so a marked source reports the coordinates of the unmarked one.
+    // Spans stay UTF-16 offsets into the text as given.
+    let skip = usize::from(units.first() == Some(&0xFEFF));
     Lexer {
         src: &units,
         tokens: Vec::new(),
-        i: 0,
+        i: skip,
         line: 1,
         col: 1,
         src_line: 1,
         src_col: 1,
-        anchor: 0,
+        anchor: skip,
     }
     .run()
 }

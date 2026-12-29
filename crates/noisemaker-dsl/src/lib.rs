@@ -276,3 +276,6 @@ mod subchain_argument_form_tests;
 
 #[cfg(test)]
 mod control_flow_2x_tests;
+
+#[cfg(test)]
+mod output_surface_range_2x_tests;

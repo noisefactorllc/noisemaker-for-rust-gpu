@@ -252,3 +252,6 @@ mod multi_output_clear_tests;
 
 #[cfg(test)]
 mod write_read_surface_refs_tests;
+
+#[cfg(test)]
+mod nested_delimiter_tests;

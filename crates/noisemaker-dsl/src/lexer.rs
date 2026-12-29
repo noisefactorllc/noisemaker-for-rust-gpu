@@ -867,9 +867,10 @@ impl<'a> Lexer<'a> {
                     // brackets, and stops at a separator at bracket depth 0.
                     // Comments and strings inside it are skipped whole, so a
                     // separator in one does not end the body early.
-                    let mut paren_depth = 0usize;
-                    let mut bracket_depth = 0usize;
-                    let mut brace_depth = 0usize;
+                    // The opener stack holds the closer each open bracket needs,
+                    // so a crossed pair is caught where it crosses rather than
+                    // when three separate counts happen to line back up.
+                    let mut delimiters: Vec<u16> = Vec::new();
                     let expr_start = j;
                     let arrow_location = |end| {
                         src[expr_start..end].iter().fold(
@@ -947,42 +948,60 @@ impl<'a> Lexer<'a> {
                             j += 1;
                             continue;
                         }
-                        if c == unit(b'(') {
-                            paren_depth += 1;
-                        } else if c == unit(b')') {
-                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-                                break;
+                        let closer = match c {
+                            0x28 => Some(0x29u16),
+                            0x5b => Some(0x5du16),
+                            0x7b => Some(0x7du16),
+                            _ => None,
+                        };
+                        if let Some(closer) = closer {
+                            delimiters.push(closer);
+                        } else if c == unit(b')') || c == unit(b']') || c == unit(b'}') {
+                            match delimiters.pop() {
+                                // No opener: the closer ends the body.
+                                None => break,
+                                Some(expected) if expected == c => {}
+                                // A closer that does not match the innermost
+                                // opener can never be body text: `([)]`.
+                                Some(_) => {
+                                    return Err(self.fail(
+                                        "L001",
+                                        "Unbalanced delimiter in arrow function body".to_owned(),
+                                        expr_start,
+                                        j + 1,
+                                    ));
+                                }
                             }
-                            if paren_depth > 0 {
-                                paren_depth -= 1;
-                            }
-                        } else if c == unit(b'[') {
-                            bracket_depth += 1;
-                        } else if c == unit(b']') {
-                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-                                break;
-                            }
-                            if bracket_depth > 0 {
-                                bracket_depth -= 1;
-                            }
-                        } else if c == unit(b'{') {
-                            brace_depth += 1;
-                        } else if c == unit(b'}') {
-                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-                                break;
-                            }
-                            if brace_depth > 0 {
-                                brace_depth -= 1;
-                            }
-                        } else if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                        } else if delimiters.is_empty() {
                             if c == unit(b',') || c == unit(b';') || c == NL {
                                 break;
                             }
                         }
                         j += 1;
                     }
-                    let expr = js::trim(&utf16_string(&src[expr_start..j])).to_owned();
-                    self.add(TokenType::Func, expr, start_line, start_col, j);
+                    // A body must be a non-empty expression whose own brackets
+                    // all close inside it: `() => ` and `() => (time + 1` are
+                    // L001, not a FUNC token with an empty or open body.
+                    let body = js::trim(&utf16_string(&src[expr_start..j])).to_owned();
+                    if body.is_empty() {
+                        return Err(self.fail(
+                            "L001",
+                            "Empty arrow function body".to_owned(),
+                            expr_start,
+                            j,
+                        ));
+                    }
+                    // An opener still on the stack never closed: `() => (time + 1`
+                    // is L001, not a FUNC token with an open body.
+                    if !delimiters.is_empty() {
+                        return Err(self.fail(
+                            "L001",
+                            "Unbalanced delimiter in arrow function body".to_owned(),
+                            expr_start,
+                            j,
+                        ));
+                    }
+                    self.add(TokenType::Func, body, start_line, start_col, j);
                     self.col += j - i;
                     self.i = j;
                     continue;
@@ -3036,5 +3055,162 @@ mod numeric_literal_boundaries_2x_tests {
                 );
             }
         }
+    }
+}
+
+// The 2.x arrow contract: a body is one `FUNC` token, non-empty, whose own
+// brackets all close inside it, and a string or block comment in it is skipped
+// whole so their separators stay body text.
+#[cfg(test)]
+mod arrow_function_lexing_2x_tests {
+    use super::*;
+
+    /// The `(TYPE, lexeme)` stream of `src`, `EOF` included.
+    fn scanned(src: &str) -> Vec<(TokenType, String)> {
+        lex(src)
+            .unwrap_or_else(|err| panic!("{src:?} lexes: {err:?}"))
+            .into_iter()
+            .map(|t| (t.kind, t.lexeme))
+            .collect()
+    }
+
+    /// The `(CODE, message)` of a rejected lex.
+    fn rejection(src: &str) -> (String, String) {
+        let err = lex_with_diagnostics(src).expect_err("lexing should reject");
+        let diagnostic = err.diagnostic.expect("diagnostic");
+        (diagnostic.code.to_owned(), diagnostic.message.clone())
+    }
+
+    #[test]
+    fn canonical_bodies_are_one_func_token_stopping_at_a_top_level_separator() {
+        // Nested parens inside a call: the body ends at the `)` closing
+        // `render(` and does not swallow it.
+        assert_eq!(
+            scanned("render(() => 1 + (2 * 3))"),
+            vec![
+                (TokenType::Render, "render".to_owned()),
+                (TokenType::LParen, "(".to_owned()),
+                (TokenType::Func, "1 + (2 * 3)".to_owned()),
+                (TokenType::RParen, ")".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+        // A call-bearing body keeps its parens, and its top-level comma ends it.
+        assert_eq!(
+            scanned("() => (time * 2 + Math.sin(time)), x"),
+            vec![
+                (TokenType::Func, "(time * 2 + Math.sin(time))".to_owned()),
+                (TokenType::Comma, ",".to_owned()),
+                (TokenType::Ident, "x".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+        // Indexing after an array literal: the `,` inside `[]` is body text and
+        // the newline after the body ends it.
+        assert_eq!(
+            scanned("() => [1, 2][0]\nnext"),
+            vec![
+                (TokenType::Func, "[1, 2][0]".to_owned()),
+                (TokenType::Ident, "next".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+        // `;` at depth 0 ends the body too.
+        assert_eq!(
+            scanned("() => (1) + [2]; y"),
+            vec![
+                (TokenType::Func, "(1) + [2]".to_owned()),
+                (TokenType::Semicolon, ";".to_owned()),
+                (TokenType::Ident, "y".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn string_and_block_comment_in_a_body_do_not_end_it_early() {
+        // The quoted `,` and `)` and the commented `)` are body text: the body
+        // runs on to the comma after the comment.
+        assert_eq!(
+            scanned("f(() => \"a,b)\" /* ) */, g)"),
+            vec![
+                (TokenType::Ident, "f".to_owned()),
+                (TokenType::LParen, "(".to_owned()),
+                (TokenType::Func, "\"a,b)\" /* ) */".to_owned()),
+                (TokenType::Comma, ",".to_owned()),
+                (TokenType::Ident, "g".to_owned()),
+                (TokenType::RParen, ")".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+        // A separator inside a string nested in the body's own brackets does
+        // not close them either.
+        assert_eq!(
+            scanned("() => (x + \"a)b\") * 2\nnext"),
+            vec![
+                (TokenType::Func, "(x + \"a)b\") * 2".to_owned()),
+                (TokenType::Ident, "next".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+        // `/*`/`*/` inside a string is string text, not a comment.
+        assert_eq!(
+            scanned("() => \"/*\" + `}` ; z"),
+            vec![
+                (TokenType::Func, "\"/*\" + `}`".to_owned()),
+                (TokenType::Semicolon, ";".to_owned()),
+                (TokenType::Ident, "z".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_body_is_l001() {
+        for src in ["() => ", "() => \nnext", "() =>,", "render(() => )"] {
+            let (code, message) = rejection(src);
+            assert_eq!(code, "L001", "{src:?}");
+            assert_eq!(message, "Empty arrow function body", "{src:?}");
+        }
+    }
+
+    #[test]
+    fn unclosed_or_mismatched_delimiters_in_a_body_are_l001() {
+        for src in [
+            "() => (1 + 2]",
+            "() => [1, 2)",
+            "() => (time + 1",
+            "() => {a: 1",
+            "() => ([1]",
+            // Crossed pairs balance by count but not by nesting: only a stack
+            // rejects them.
+            "() => ([)]",
+            "() => ({)}",
+            // The mismatch is inside a surrounding call, so the body's `[` is
+            // still open when `)` arrives.
+            "f(() => [1, 2), x)",
+        ] {
+            let (code, message) = rejection(src);
+            assert_eq!(code, "L001", "{src:?}");
+            assert_eq!(
+                message, "Unbalanced delimiter in arrow function body",
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_body_across_a_newline_still_lexes_as_one_token() {
+        // The multiline body is balanced and non-empty, so only the depth rule
+        // decides and it stays one `FUNC` token.
+        assert_eq!(
+            scanned("() => (a\n + \"b}\"), x"),
+            vec![
+                (TokenType::Func, "(a\n + \"b}\")".to_owned()),
+                (TokenType::Comma, ",".to_owned()),
+                (TokenType::Ident, "x".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
     }
 }

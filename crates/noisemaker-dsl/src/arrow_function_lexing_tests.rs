@@ -257,12 +257,17 @@ fn multiline_body_keeps_balanced_parens_across_newlines() {
 }
 
 #[test]
-fn malformed_unclosed_paren_runs_to_end_of_input() {
-    // An unclosed `(` leaves the depth positive, so no separator ends the body
-    // and the rest of the unit is body text.
+fn malformed_unclosed_paren_in_body_is_an_l001_rejection() {
+    // An unclosed `(` leaves the depth positive at the end of input. The 2.x
+    // contract rejects that body as L001 instead of lexing the rest of the
+    // unit as body text.
     let src = "() => (1 + 2; x";
-    assert_eq!(kinds(src), vec![TokenType::Func, TokenType::Eof], "{src:?}");
-    assert_eq!(func_body(src), "(1 + 2; x");
+    let (code, message) = lex_error(src);
+    assert_eq!(code, "L001", "{src:?}");
+    assert_eq!(
+        message, "Unbalanced delimiter in arrow function body",
+        "{src:?}"
+    );
 }
 
 #[test]

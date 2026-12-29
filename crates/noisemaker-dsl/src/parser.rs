@@ -1214,7 +1214,9 @@ impl<'a> Parser<'a> {
         if t.kind != TokenType::Ident || t.lexeme != "migration" {
             return false;
         }
-        let next = self.type_at(self.current + 1);
+        // The reference looks past comments here: `migration /*c*/(x)` is a call
+        // statement, not a directive.
+        let next = self.type_at(self.next_non_comment(self.current + 1));
         next != Some(TokenType::LParen) && next != Some(TokenType::Dot)
     }
 
@@ -1242,6 +1244,9 @@ impl<'a> Parser<'a> {
                 t,
             ));
         }
+        // A comment between `migration` and its revision is allowed:
+        // `migration /*c*/ 7` and `migration // c\n7` both read `7`.
+        self.skip_comments();
         let value_token = self.peek()?;
         let parsed = if value_token.kind == TokenType::Number
             && !value_token.lexeme.is_empty()

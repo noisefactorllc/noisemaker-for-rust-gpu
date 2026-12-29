@@ -98,6 +98,9 @@ mod top_level_directive_tests;
 mod header_directive_tests;
 
 #[cfg(test)]
+mod migration_directive_tests;
+
+#[cfg(test)]
 mod volume_copy_atlas_preservation;
 
 #[cfg(test)]

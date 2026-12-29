@@ -2507,6 +2507,12 @@ impl<'a> Parser<'a> {
             }
             let l = self.to_number(&node)?;
             let r = self.to_number(&right)?;
+            // A zero divisor defers to run time: `1 / 0` stays a Binary node
+            // rather than folding to Infinity/NaN at parse time.
+            if op == TokenType::Slash && r == 0.0 {
+                node = Self::binary(node, "/", right);
+                continue;
+            }
             node = Expr::plain(with_loc(
                 number_node(if op == TokenType::Star { l * r } else { l / r }),
                 node.node.get("loc").clone(),

@@ -359,6 +359,35 @@ fn iterate(value: &V, rendered: Option<&str>) -> Result<Vec<V>, JsError> {
     }
 }
 
+/// The numeric value of an array element: a `Number` literal as-is, or the
+/// folded value of a `Binary`/`Unary` node whose operands are constant numbers.
+/// Any operand that defers to run time leaves the element non-constant, so
+/// `None` keeps the `Array element must be a number` fallback for those.
+fn const_number(node: &V) -> Option<f64> {
+    match node.get_opt("type").as_str() {
+        Some("Number") => match node.get_opt("value") {
+            V::Num(n) => Some(n),
+            _ => None,
+        },
+        Some("Binary") => {
+            let l = const_number(&node.get_opt("left"))?;
+            let r = const_number(&node.get_opt("right"))?;
+            match node.get_opt("op").as_str() {
+                Some("+") => Some(l + r),
+                Some("-") => Some(l - r),
+                Some("*") => Some(l * r),
+                Some("/") => Some(l / r),
+                _ => None,
+            }
+        }
+        Some("Unary") => match node.get_opt("op").as_str() {
+            Some("-") => Some(-const_number(&node.get_opt("arg"))?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `value?.join(sep)`: `undefined` for a nullish value, the joined elements of
 /// an array; anything else has no `join` method.
 fn optional_join(value: &V, expr: &str, sep: &str) -> Result<V, JsError> {
@@ -4199,11 +4228,18 @@ impl<'r> Validator<'r> {
             let finite_required =
                 matches!(def.get("type").as_str(), Some("vec3" | "color" | "mat3"));
             let mut nonfinite = false;
+            // A value carried through a `let` is held in its portable form, where
+            // a non-finite number is `null`; a literal keeps its own value.
+            let via_let = node.get_opt("_varRef").truthy();
             let elements = iterate(&node.get("elements")?, Some("node.elements"))?;
             for el in elements {
-                if el.get("type")?.is_str("Number") {
-                    let item = el.get("value")?;
-                    if finite_required && !matches!(item, V::Num(n) if n.is_finite()) {
+                if let Some(number) = const_number(&el) {
+                    let item = if via_let && !el.get_opt("type").is_str("Number") {
+                        V::Null
+                    } else {
+                        V::num(number)
+                    };
+                    if finite_required && !number.is_finite() {
                         self.push_diag(
                             "S002",
                             &el,
@@ -4254,12 +4290,18 @@ impl<'r> Validator<'r> {
             {
                 let mut out = Vec::new();
                 let mut nonfinite = false;
+                // As in the `[...]` form above: a call held by a `let` carries a
+                // non-finite component as `null`, so a deferred element reports
+                // `null` there while a literal keeps its own value.
+                let via_let = node.get_opt("_varRef").truthy();
                 for arg in iterate(&call_args, Some("node.args"))? {
-                    if arg.get("type")?.is_str("Number") {
-                        let value = arg.get("value")?;
-                        if let V::Num(number) = value
-                            && number.is_finite()
-                        {
+                    if let Some(number) = const_number(&arg) {
+                        let value = if via_let && !arg.get_opt("type").is_str("Number") {
+                            V::Null
+                        } else {
+                            V::num(number)
+                        };
+                        if number.is_finite() {
                             out.push(value);
                         } else {
                             self.push_diag(
@@ -4997,13 +5039,21 @@ impl<'r> Validator<'r> {
         let is_int_type = def.get("type").as_str() == Some("int");
         let min_bound = def_min.as_f64();
         let max_bound = def_max.as_f64();
-        let value = if node.truthy() && (ntype.is_str("Number") || ntype.is_str("Boolean")) {
+        // A `Binary`/`Unary` node left unfolded by a deferred zero divisor is
+        // still a constant: read the value the parser would have folded so the
+        // int/numeric checks below see it as a plain number.
+        let constant = const_number(node);
+        let value = if node.truthy()
+            && (ntype.is_str("Number") || ntype.is_str("Boolean") || constant.is_some())
+        {
             let value = if ntype.is_str("Boolean") {
                 V::num(if node.get("value")?.truthy() {
                     1.0
                 } else {
                     0.0
                 })
+            } else if let Some(number) = constant {
+                V::num(number)
             } else {
                 node.get("value")?
             };

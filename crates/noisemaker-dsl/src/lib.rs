@@ -89,6 +89,9 @@ mod lexer_surface_ident_tests;
 mod number_literal_edge_tests;
 
 #[cfg(test)]
+mod operator_precedence_2x_tests;
+
+#[cfg(test)]
 mod array_literal_edge_tests;
 
 #[cfg(test)]

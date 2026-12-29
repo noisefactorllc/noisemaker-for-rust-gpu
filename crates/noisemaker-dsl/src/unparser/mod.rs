@@ -1018,6 +1018,12 @@ fn format_object(
     if is_type(value, "Audio") {
         return format_raw_audio_node(value);
     }
+    // A `let`-bound effect definition keeps the parser's raw `Func` node in its
+    // kwargs, without the `_ast` wrapper `format_value` looks for, so the node
+    // itself has to write as source here.
+    if is_type(value, "Func") {
+        return format_let_expr(value, options);
+    }
     if is_type(value, "Read") {
         let surface = get_opt(value, "surface");
         let name = to_string(&or(get_opt(&surface, "name"), || surface.clone()))?;
@@ -3445,5 +3451,126 @@ mod tests {
             out,
             "search synth, filter\n\nnoise(scale: 3)\n  .warp(\n    displacement: 0.5,\n    octaves: 3,\n    freq: 2\n  )\n  .write(o0)"
         );
+    }
+
+    /// Strip every `loc` member: unparsing reflows blank lines, so source
+    /// positions legitimately shift on re-parse.
+    fn without_loc(value: &Value) -> Value {
+        match value {
+            Value::Object(members) => {
+                let mut out = Object::new();
+                for (key, member) in members.iter() {
+                    if key != "loc" {
+                        out.insert(key.clone(), without_loc(member));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(without_loc).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// Compile `source`, unparse it, and re-compile the unparsed text. Each
+    /// compile gets its own registry so no state carries between the two
+    /// parses. Returns the unparsed source.
+    fn arrow_binding_round_trip(source: &str) -> String {
+        arrow_binding_round_trip_with(source, &UnparseOptions::default())
+    }
+
+    /// `arrow_binding_round_trip` with explicit unparse options.
+    fn arrow_binding_round_trip_with(source: &str, options: &UnparseOptions<'_>) -> String {
+        let compiled = crate::compile(source, &Registry::with_catalog()).unwrap();
+        let out = unparse(
+            &compiled,
+            &Value::Undefined,
+            options,
+            &Registry::with_catalog(),
+        )
+        .unwrap();
+        assert!(
+            !out.contains("[object Object]"),
+            "arrow function serialized as an object: {out}"
+        );
+        let reparsed = crate::compile(&out, &Registry::with_catalog()).unwrap();
+        // The reference compares the validator's whole output; here source
+        // positions are excluded because unparsing reflows blank lines.
+        assert_eq!(
+            without_loc(&reparsed.get("diagnostics").clone()),
+            without_loc(&compiled.get("diagnostics").clone()),
+            "diagnostics changed on re-parse of {out}"
+        );
+        assert_eq!(
+            without_loc(&reparsed.get("vars").clone()),
+            without_loc(&compiled.get("vars").clone()),
+            "vars changed on re-parse of {out}"
+        );
+        // `plans` are not compared here: a `let`-bound chain head is written
+        // out again in place of the bare call, exactly as for a plain-valued
+        // binding, so the step list legitimately differs from the authored one.
+        let again = unparse(
+            &reparsed,
+            &Value::Undefined,
+            options,
+            &Registry::with_catalog(),
+        )
+        .unwrap();
+        assert_eq!(again, out, "unparse is not a fixed point");
+        out
+    }
+
+    /// An inline arrow-function argument keeps its source text.
+    #[test]
+    fn unparser_arrow_binding_kwarg_keeps_source_form() {
+        let out = arrow_binding_round_trip(
+            "search synth\nnoise(seed: () => seed + 1).write(o0)\nrender(o0)\n",
+        );
+        assert!(out.contains("noise(seed: () => seed + 1)"), "{out}");
+        let out = arrow_binding_round_trip(
+            "search synth\nnoise(octaves: () => seed % 3 + 1).write(o0)\nrender(o0)\n",
+        );
+        assert!(out.contains("octaves: () => seed % 3 + 1"), "{out}");
+    }
+
+    /// A `let`-bound effect definition holds the parser's raw `Func` node, not
+    /// a `_varRef`; it must write as source instead of `[object Object]`.
+    #[test]
+    fn unparser_arrow_binding_let_bound_call_keeps_source_form() {
+        let out = arrow_binding_round_trip(
+            "search synth\nlet g = noise(seed: () => seed + 1)\ng().write(o0)\nrender(o0)\n",
+        );
+        assert!(out.contains("let g = noise(seed: () => seed + 1)"), "{out}");
+        assert!(out.contains("noise(seed: () => seed + 1)"), "{out}");
+    }
+
+    /// A `let`-bound effect with an explicit `_id` stays a named head, so the
+    /// re-parsed plan list matches the original as well.
+    #[test]
+    fn unparser_arrow_binding_let_bound_held_head_keeps_plan() {
+        let source = "search synth\nlet g = noise(_id: \"g\", seed: () => seed + 1)\ng().write(o0)\nrender(o0)\n";
+        let options = UnparseOptions {
+            keep_let_names: Some(true),
+            ..Default::default()
+        };
+        let out = arrow_binding_round_trip_with(source, &options);
+        assert!(out.contains("g()\n  .write(o0)"), "{out}");
+        let original = crate::compile(source, &Registry::with_catalog()).unwrap();
+        let reparsed = crate::compile(&out, &Registry::with_catalog()).unwrap();
+        assert_eq!(
+            without_loc(&reparsed.get("plans").clone()),
+            without_loc(&original.get("plans").clone()),
+            "plans changed on re-parse of {out}"
+        );
+    }
+
+    /// A `let`-bound arrow aliased into a later call keeps both the definition
+    /// and the reference.
+    #[test]
+    fn unparser_arrow_binding_let_alias_keeps_reference() {
+        let out = arrow_binding_round_trip(
+            "search synth\nlet f = () => seed + 1\nnoise(seed: f).write(o0)\nrender(o0)\n",
+        );
+        assert!(out.contains("let f = () => seed + 1"), "{out}");
+        assert!(out.contains("noise(seed: f)"), "{out}");
     }
 }

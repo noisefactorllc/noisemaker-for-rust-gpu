@@ -56,6 +56,9 @@ pub mod value;
 mod arg_comment_tests;
 
 #[cfg(test)]
+mod block_comment_surface_range_tests;
+
+#[cfg(test)]
 mod arrow_function_lexing_tests;
 
 #[cfg(test)]

@@ -733,8 +733,17 @@ impl<'a> Lexer<'a> {
                     } else {
                         TokenType::SourceRef
                     };
-                    let is_member_segment =
-                        self.tokens.last().map(|t| t.kind) == Some(TokenType::Dot);
+                    // The reference reads the previous token from the source, so
+                    // an intervening comment does not hide the `.` of a member
+                    // segment: `foo./*c*/o8` and `foo.o8` are both member
+                    // segments, and neither is range-checked.
+                    let is_member_segment = self
+                        .tokens
+                        .iter()
+                        .rev()
+                        .find(|t| t.kind != TokenType::Comment)
+                        .map(|t| t.kind)
+                        == Some(TokenType::Dot);
                     // /^o[0-7]$/
                     let in_range = j - i == 2 && (unit(b'0')..=unit(b'7')).contains(&src[i + 1]);
                     if token_type == TokenType::OutputRef && !is_member_segment && !in_range {

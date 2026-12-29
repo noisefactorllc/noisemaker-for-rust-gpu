@@ -533,6 +533,128 @@ mod tests {
         );
     }
 
+    /// The whole table expands, in table order, with `paletteMode` and
+    /// `paletteFreq` exactly as stored. Table entries that are not the default
+    /// `mode: 3` / `[1,1,1]` shape are the ones a copy slip would hide.
+    #[test]
+    fn every_entry_expands_with_table_mode_and_freq() {
+        let mut modes = std::collections::BTreeSet::new();
+        for (position, preset) in PALETTES.iter().enumerate() {
+            let index = position as f64 + 1.0;
+            modes.insert(preset.mode);
+            let expanded = expand_palette(index)
+                .unwrap()
+                .unwrap_or_else(|| panic!("entry {index} must expand"));
+            let mode = expanded
+                .get("paletteMode")
+                .expect("paletteMode")
+                .as_f64()
+                .unwrap();
+            assert_eq!(mode, preset.mode as f64, "entry {index} mode");
+            let freq = expanded.get("paletteFreq").expect("paletteFreq");
+            let Value::Array(components) = freq else {
+                panic!("entry {index}: paletteFreq is not an array");
+            };
+            assert_eq!(components.len(), 3, "entry {index} freq arity");
+            for (component, want) in components.iter().zip(preset.freq) {
+                assert_eq!(component.as_f64().unwrap().to_bits(), want.to_bits());
+            }
+            for key in ["paletteOffset", "paletteAmp", "palettePhase"] {
+                let Value::Array(components) = expanded.get(key).expect(key) else {
+                    panic!("entry {index}: {key} is not an array");
+                };
+                assert!(components.iter().all(|c| c.as_f64().is_some()));
+            }
+        }
+        // The table mixes all three classicNoisedeck modes; a regression that
+        // flattened it to one mode would still pass a per-entry self-comparison.
+        assert_eq!(modes.into_iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    /// Index bounds and non-integral spellings: only `1..=55` expands, `55` is
+    /// the last entry, and half steps, negative zero and huge values do not.
+    #[test]
+    fn index_bounds_are_inclusive_and_half_steps_do_not_expand() {
+        assert!(expand_palette(55.0).unwrap().is_some());
+        for index in [
+            0.5,
+            1.0000001,
+            2.0000001,
+            55.5,
+            55.9,
+            -0.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
+            assert_eq!(expand_palette(index), Ok(None), "index {index}");
+        }
+        // The bounds are the table's own length, not a duplicated literal.
+        assert_eq!(PALETTES.len(), 55);
+        assert!(expand_palette(PALETTES.len() as f64).unwrap().is_some());
+        assert_eq!(expand_palette((PALETTES.len() + 1) as f64), Ok(None));
+    }
+
+    /// Every entry is pinned bit for bit against its own table row, and each
+    /// entry's `mode` must agree with the colour space its table comment names.
+    /// A copy slip in any of the 14 rows whose shape differs from the
+    /// `mode: 3` / `[1,1,1]` majority (or a mode/space swap on `hsv` vs
+    /// `oklab`) passes every self-comparison above, so it is caught only here.
+    #[test]
+    fn non_default_rows_match_their_documented_shape_and_space() {
+        for (position, preset) in PALETTES.iter().enumerate() {
+            let index = position as f64 + 1.0;
+            let expanded = expand_palette(index).unwrap().unwrap();
+            for (key, want) in [
+                ("paletteOffset", preset.offset),
+                ("paletteAmp", preset.amp),
+                ("paletteFreq", preset.freq),
+                ("palettePhase", preset.phase),
+            ] {
+                let Value::Array(components) = expanded.get(key).expect(key) else {
+                    panic!("entry {index}: {key} is not an array");
+                };
+                assert_eq!(components.len(), 3, "entry {index} {key} arity");
+                for (component, want) in components.iter().zip(want) {
+                    assert_eq!(
+                        component.as_f64().unwrap().to_bits(),
+                        want.to_bits(),
+                        "entry {index} {key}"
+                    );
+                }
+            }
+            assert_eq!(
+                expanded.get("paletteMode").unwrap(),
+                &Value::Number(preset.mode as f64),
+                "entry {index} paletteMode"
+            );
+        }
+        // classicNoisedeck convention: hsv = 1, oklab = 2, rgb = 3.
+        for (position, preset) in PALETTES.iter().enumerate() {
+            let index = position as f64 + 1.0;
+            assert!(
+                matches!(preset.mode, 1..=3),
+                "entry {index} mode {} is outside 1..=3",
+                preset.mode
+            );
+        }
+        assert_eq!(PALETTES[11].mode, 1, "entry 12 darkSatin is hsv");
+        assert_eq!(PALETTES[15].mode, 1, "entry 16 ghostly is hsv");
+        assert_eq!(PALETTES[39].mode, 2, "entry 40 silvermane is oklab");
+        // No two rows are identical: such a row is an unreachable preset that
+        // only a positional check like this can rule out.
+        for (a, first) in PALETTES.iter().enumerate() {
+            for (b, second) in PALETTES.iter().enumerate().skip(a + 1) {
+                assert_ne!(
+                    first,
+                    second,
+                    "entries {} and {} are identical presets",
+                    a + 1,
+                    b + 1
+                );
+            }
+        }
+    }
+
     /// Every entry against the reference's own `expandPalette` (bit-identical
     /// doubles), plus the out-of-range and non-integral behavior. Runs when
     /// `NM_REFERENCE_ROOT` points at the reference checkout and `node` is on PATH.

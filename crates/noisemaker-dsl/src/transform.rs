@@ -1396,6 +1396,190 @@ mod tests {
     }
 
     #[test]
+    fn starter_position_requires_starter_and_inline_starter_follows_edition() {
+        let reg = registry();
+        // Step 0 opens its chain: only a starter may take its place.
+        let refused = replace_effect(
+            &program(),
+            &Value::Number(0.0),
+            &"bloom".into(),
+            &Value::Undefined,
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(refused.get("success"), &Value::Bool(false));
+        assert!(
+            refused
+                .get("error")
+                .as_str()
+                .unwrap()
+                .contains("must be a starting effect")
+        );
+        assert!(refused.get("program").is_undefined());
+
+        // A starter placed mid-chain is legal on 2.x and marked inline.
+        let inline = replace_effect(
+            &program(),
+            &Value::Number(1.0),
+            &"noise".into(),
+            &Value::from_json(r#"{"scale":7}"#).unwrap(),
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(inline.get("success"), &Value::Bool(true));
+        let step = inline.get("program").get("plans").at(0).get("chain").at(1);
+        assert_eq!(step.get("inlineStarter"), &Value::Bool(true));
+        assert_eq!(step.get("from"), &Value::Number(0.0));
+        assert_eq!(step.get("namespace").get("resolved"), &Value::from("synth"));
+
+        // The same move under a 1.x edition is refused.
+        let mut legacy = program();
+        legacy.set("shaders", Value::from(1));
+        let refused = replace_effect(
+            &legacy,
+            &Value::Number(1.0),
+            &"noise".into(),
+            &Value::Undefined,
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(refused.get("success"), &Value::Bool(false));
+        assert!(
+            refused
+                .get("error")
+                .as_str()
+                .unwrap()
+                .contains("only appear at the beginning")
+        );
+        assert!(refused.get("inlineStarter").is_undefined());
+    }
+
+    #[test]
+    fn step_lookup_skips_builtins_and_requires_a_numeric_index() {
+        let reg = registry();
+        // temp 2 is the `_write` node: builtin steps are not replaceable.
+        let builtin = replace_effect(
+            &program(),
+            &Value::Number(2.0),
+            &"bloom".into(),
+            &Value::Undefined,
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(
+            builtin.get("error"),
+            &Value::from("Step with index 2 not found")
+        );
+        // "1" is not 1: the index is matched strictly, as in the reference.
+        for index in [
+            Value::from("1"),
+            Value::Number(1.5),
+            Value::Bool(true),
+            Value::Null,
+        ] {
+            let result = replace_effect(
+                &program(),
+                &index,
+                &"bloom".into(),
+                &Value::Undefined,
+                &Value::Undefined,
+                &reg,
+            )
+            .unwrap();
+            assert_eq!(result.get("success"), &Value::Bool(false));
+            assert!(result.get("error").as_str().unwrap().contains("not found"));
+        }
+        // A malformed program object is reported, not panicked on.
+        let invalid = replace_effect(
+            &Value::from_json(r#"{"plans":null}"#).unwrap(),
+            &Value::Number(0.0),
+            &"bloom".into(),
+            &Value::Undefined,
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert!(
+            invalid
+                .get("error")
+                .as_str()
+                .unwrap()
+                .contains("missing plans")
+        );
+    }
+
+    #[test]
+    fn alias_and_provided_args_resolve_once_and_round_like_the_reference() {
+        let mut reg = registry();
+        reg.register_param_aliases("filter.bloom", vec![("amount".into(), "intensity".into())]);
+        // The canonical spelling wins over the legacy alias.
+        let both = replace_effect(
+            &program(),
+            &Value::Number(1.0),
+            &"filter.bloom".into(),
+            &Value::from_json(r#"{"amount":0.25,"intensity":0.9}"#).unwrap(),
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(both.get("success"), &Value::Bool(true));
+        assert_eq!(
+            both.get("program")
+                .get("plans")
+                .at(0)
+                .get("chain")
+                .at(1)
+                .get("args")
+                .get("intensity"),
+            &Value::Number(0.9)
+        );
+        // An alias-only value lands under the canonical name, rounded to 1e-3.
+        let aliased = replace_effect(
+            &program(),
+            &Value::Number(1.0),
+            &"filter.bloom".into(),
+            &Value::from_json(r#"{"amount":0.12345}"#).unwrap(),
+            &Value::Undefined,
+            &reg,
+        )
+        .unwrap();
+        let args = aliased
+            .get("program")
+            .get("plans")
+            .at(0)
+            .get("chain")
+            .at(1)
+            .get("args");
+        assert_eq!(args.get("intensity"), &Value::Number(0.123));
+        assert_eq!(args.get("amount"), &Value::Undefined);
+        // Integers keep their type and exact 3-decimal values stay put, while a
+        // value just past the boundary rounds toward it.
+        for (given, want) in [(2.0, 2.0), (0.125, 0.125), (0.1235, 0.124)] {
+            let result = replace_effect(
+                &program(),
+                &Value::Number(1.0),
+                &"filter.bloom".into(),
+                &Value::from_json(&format!(r#"{{"amount":{given}}}"#)).unwrap(),
+                &Value::Undefined,
+                &reg,
+            )
+            .unwrap();
+            let args = result
+                .get("program")
+                .get("plans")
+                .at(0)
+                .get("chain")
+                .at(1)
+                .get("args");
+            assert_eq!(args.get("intensity"), &Value::Number(want), "given {given}");
+        }
+    }
+
+    #[test]
     fn compatible_replacements_classify_ops() {
         let reg = registry();
         let result =

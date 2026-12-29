@@ -2230,3 +2230,267 @@ mod tests {
         assert_eq!(*subchain.get("id"), Value::from(r#"c\\d"#));
     }
 }
+
+#[cfg(test)]
+mod block_comment_separation_2x_tests {
+    use super::*;
+
+    /// `(type, lexeme, line, col, position)` of one non-EOF token.
+    type Shape = (String, String, Option<f64>, Option<f64>, Option<Position>);
+
+    /// Tokens as [`Shape`] tuples, EOF dropped.
+    fn shape(src: &str) -> Vec<Shape> {
+        lex(src)
+            .expect("source should lex")
+            .into_iter()
+            .filter(|t| t.kind != TokenType::Eof)
+            .map(|t| {
+                (
+                    t.kind.to_js_string(),
+                    t.lexeme.clone(),
+                    t.line,
+                    t.col,
+                    t.position,
+                )
+            })
+            .collect()
+    }
+
+    /// `a/*c*/b` is two identifiers, not one `ab`: the inline block comment is
+    /// its own COMMENT token and the neighbours keep source-derived positions
+    /// (canonical 2.x `lang/lexer.js`).
+    #[test]
+    fn inline_block_comment_separates_adjacent_identifiers() {
+        let tokens = shape("a/*c*/b");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(kind, lexeme, line, col, _)| (kind.as_str(), lexeme.as_str(), *line, *col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("IDENT", "a", Some(1.0), Some(1.0)),
+                ("COMMENT", "/*c*/", Some(1.0), Some(2.0)),
+                ("IDENT", "b", Some(1.0), Some(7.0)),
+            ]
+        );
+        assert_eq!(
+            tokens[0].4,
+            Some(Position {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 1
+            })
+        );
+        assert_eq!(
+            tokens[2].4,
+            Some(Position {
+                line: 1,
+                column: 7,
+                start: 6,
+                end: 7
+            })
+        );
+    }
+
+    /// `1/*c*/2` stays two NUMBER literals; a comment can never be absorbed
+    /// into a numeric lexeme.
+    #[test]
+    fn inline_block_comment_separates_adjacent_numbers() {
+        let tokens = shape("1/*c*/2");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(kind, lexeme, line, col, _)| (kind.as_str(), lexeme.as_str(), *line, *col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("NUMBER", "1", Some(1.0), Some(1.0)),
+                ("COMMENT", "/*c*/", Some(1.0), Some(2.0)),
+                ("NUMBER", "2", Some(1.0), Some(7.0)),
+            ]
+        );
+        assert_eq!(
+            tokens[2].4,
+            Some(Position {
+                line: 1,
+                column: 7,
+                start: 6,
+                end: 7
+            })
+        );
+    }
+
+    /// `o0/*c*/.write` keeps the output reference, the DOT and WRITE apart,
+    /// with the DOT at 1:8 and `write` at 1:9.
+    #[test]
+    fn inline_block_comment_keeps_output_reference_member_chain_apart() {
+        let tokens = shape("o0/*c*/.write");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(kind, lexeme, line, col, _)| (kind.as_str(), lexeme.as_str(), *line, *col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("OUTPUT_REF", "o0", Some(1.0), Some(1.0)),
+                ("COMMENT", "/*c*/", Some(1.0), Some(3.0)),
+                ("DOT", ".", Some(1.0), Some(8.0)),
+                ("WRITE", "write", Some(1.0), Some(9.0)),
+            ]
+        );
+        assert_eq!(
+            tokens[0].4,
+            Some(Position {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 2
+            })
+        );
+        assert_eq!(
+            tokens[2].4,
+            Some(Position {
+                line: 1,
+                column: 8,
+                start: 7,
+                end: 8
+            })
+        );
+        assert_eq!(
+            tokens[3].4,
+            Some(Position {
+                line: 1,
+                column: 9,
+                start: 8,
+                end: 13
+            })
+        );
+        // The comment between a call and its member segment does not break the
+        // chain: the parser still sees DOT then WRITE.
+        assert!(
+            crate::parser::parse(&lex("search synth\nread(o0)/*c*/.write(o1)").unwrap()).is_ok()
+        );
+    }
+
+    /// Block comments do not nest: `/* a /* b */` ends at the first `*/`, so
+    /// the trailing `c` is source outside the comment and lexes at 1:14.
+    #[test]
+    fn block_comments_do_not_nest() {
+        let tokens = shape("/* a /* b */ c");
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(kind, lexeme, line, col, _)| (kind.as_str(), lexeme.as_str(), *line, *col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("COMMENT", "/* a /* b */", Some(1.0), Some(1.0)),
+                ("IDENT", "c", Some(1.0), Some(14.0)),
+            ]
+        );
+        assert_eq!(
+            tokens[0].4,
+            Some(Position {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 12
+            })
+        );
+        assert_eq!(
+            tokens[1].4,
+            Some(Position {
+                line: 1,
+                column: 14,
+                start: 13,
+                end: 14
+            })
+        );
+    }
+
+    /// A block comment holding a line break advances line and column: `b` in
+    /// `a /* line1\nline2 */ b` sits at line 2 column 10, in both the legacy
+    /// fields and the source-derived position.
+    #[test]
+    fn multiline_block_comment_advances_line_and_column() {
+        let src = "a /* line1\nline2 */ b";
+        let tokens = shape(src);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(kind, lexeme, line, col, _)| (kind.as_str(), lexeme.as_str(), *line, *col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("IDENT", "a", Some(1.0), Some(1.0)),
+                ("COMMENT", "/* line1\nline2 */", Some(1.0), Some(3.0)),
+                ("IDENT", "b", Some(2.0), Some(10.0)),
+            ]
+        );
+        assert_eq!(
+            tokens[1].4,
+            Some(Position {
+                line: 1,
+                column: 3,
+                start: 2,
+                end: 19
+            })
+        );
+        assert_eq!(
+            tokens[2].4,
+            Some(Position {
+                line: 2,
+                column: 10,
+                start: 20,
+                end: 21
+            })
+        );
+    }
+
+    /// An unterminated block comment raises L003 anchored at the opening `/*`
+    /// and returns no token array.
+    #[test]
+    fn unterminated_block_comment_raises_l003_at_the_opening() {
+        let err = lex_with_diagnostics("/* unterminated").expect_err("must fail");
+        let diagnostic = err.diagnostic.as_ref().expect("diagnostic attached");
+        assert_eq!(diagnostic.code, "L003");
+        assert_eq!(diagnostic.stage, "lexer");
+        assert_eq!(diagnostic.message, "Unterminated comment at line 1 col 1");
+        assert_eq!(
+            err.error,
+            JsError::syntax("Unterminated comment at line 1 col 1")
+        );
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 1.0,
+                column: 1.0
+            })
+        );
+        // Anchored on the opening `/*`, spanning to end of input.
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 0.0,
+                end: 15.0
+            })
+        );
+
+        // The same failure when the comment follows real tokens: still anchored
+        // at its own opening, never at the token before it.
+        let err = lex_with_diagnostics("o0 /* unterminated").expect_err("must fail");
+        let diagnostic = err.diagnostic.as_ref().expect("diagnostic attached");
+        assert_eq!(diagnostic.code, "L003");
+        assert_eq!(
+            diagnostic.location,
+            Some(Location {
+                line: 1.0,
+                column: 4.0
+            })
+        );
+        assert_eq!(
+            diagnostic.span,
+            Some(Span {
+                start: 3.0,
+                end: 18.0
+            })
+        );
+    }
+}

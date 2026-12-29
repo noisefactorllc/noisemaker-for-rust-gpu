@@ -2501,3 +2501,288 @@ mod block_comment_separation_2x_tests {
         );
     }
 }
+
+/// Numeric literal boundaries of the 2.x grammar, verified against the live
+/// reference lexer (`noisemaker-2.x shaders/src/lang/lexer.js`).
+///
+/// The literal grammar is `digits ['.' digits]` with an optional leading dot and
+/// no exponent form. So `.5` is one NUMBER, `12.` is `NUMBER` + `DOT` (the
+/// trailing dot is a member access, never part of the number), a second dot
+/// starts a fresh number, and `e` never joins a number: `1e5` is `1` + `e5`.
+#[cfg(test)]
+mod numeric_literal_boundaries_2x_tests {
+    use super::*;
+    use crate::js;
+
+    /// `(type, lexeme, line, column, start, end)` per token, EOF excluded.
+    fn shape(src: &str) -> Vec<(String, String, f64, f64, usize, usize)> {
+        lex(src)
+            .unwrap_or_else(|e| panic!("{src:?} should lex: {e}"))
+            .into_iter()
+            .filter(|t| t.kind != TokenType::Eof)
+            .map(|t| {
+                let p = t.position.expect("lexer tokens carry a position");
+                (
+                    t.kind.to_js_string(),
+                    t.lexeme,
+                    t.line.expect("line"),
+                    t.col.expect("col"),
+                    p.start,
+                    p.end,
+                )
+            })
+            .collect()
+    }
+
+    fn kinds_and_positions(src: &str) -> Vec<(String, String, f64, f64)> {
+        shape(src)
+            .into_iter()
+            .map(|(k, l, line, col, _, _)| (k, l, line, col))
+            .collect()
+    }
+
+    fn names(src: &str) -> Vec<String> {
+        shape(src)
+            .into_iter()
+            .map(|(k, l, _, _, _, _)| format!("{k}:{l}"))
+            .collect()
+    }
+
+    /// `.5` is a single NUMBER literal anchored at its leading dot.
+    #[test]
+    fn leading_dot_is_one_number() {
+        assert_eq!(
+            kinds_and_positions(".5"),
+            vec![("NUMBER".to_owned(), ".5".to_owned(), 1.0, 1.0),]
+        );
+        assert_eq!(
+            shape(".5"),
+            vec![("NUMBER".to_owned(), ".5".to_owned(), 1.0, 1.0, 0, 2)]
+        );
+        // After a separator the leading-dot literal keeps its own column.
+        assert_eq!(
+            kinds_and_positions("let x = .5"),
+            vec![
+                ("LET".to_owned(), "let".to_owned(), 1.0, 1.0),
+                ("IDENT".to_owned(), "x".to_owned(), 1.0, 5.0),
+                ("EQUAL".to_owned(), "=".to_owned(), 1.0, 7.0),
+                ("NUMBER".to_owned(), ".5".to_owned(), 1.0, 9.0),
+            ]
+        );
+    }
+
+    /// `12.` is `NUMBER:12` then `DOT` at 1:3 — the dot is not absorbed.
+    #[test]
+    fn trailing_dot_splits_into_number_and_dot() {
+        assert_eq!(
+            kinds_and_positions("12."),
+            vec![
+                ("NUMBER".to_owned(), "12".to_owned(), 1.0, 1.0),
+                ("DOT".to_owned(), ".".to_owned(), 1.0, 3.0),
+            ]
+        );
+        assert_eq!(
+            shape("12."),
+            vec![
+                ("NUMBER".to_owned(), "12".to_owned(), 1.0, 1.0, 0, 2),
+                ("DOT".to_owned(), ".".to_owned(), 1.0, 3.0, 2, 3),
+            ]
+        );
+    }
+
+    /// `12.blur()` keeps the member call reachable: NUMBER, DOT, IDENT, LPAREN,
+    /// RPAREN at the reference columns.
+    #[test]
+    fn trailing_dot_before_member_call_keeps_the_chain() {
+        assert_eq!(
+            kinds_and_positions("12.blur()"),
+            vec![
+                ("NUMBER".to_owned(), "12".to_owned(), 1.0, 1.0),
+                ("DOT".to_owned(), ".".to_owned(), 1.0, 3.0),
+                ("IDENT".to_owned(), "blur".to_owned(), 1.0, 4.0),
+                ("LPAREN".to_owned(), "(".to_owned(), 1.0, 8.0),
+                ("RPAREN".to_owned(), ")".to_owned(), 1.0, 9.0),
+            ]
+        );
+        // Offsets cover the whole input without gaps or overlap.
+        let spans: Vec<(usize, usize)> =
+            shape("12.blur()").into_iter().map(|t| (t.4, t.5)).collect();
+        assert_eq!(spans, vec![(0, 2), (2, 3), (3, 7), (7, 8), (8, 9)]);
+    }
+
+    /// A second dot starts a new leading-dot NUMBER rather than extending the
+    /// first: `1.2.3` is `NUMBER:1.2` then `NUMBER:.3`.
+    #[test]
+    fn second_dot_starts_a_new_number() {
+        assert_eq!(
+            kinds_and_positions("1.2.3"),
+            vec![
+                ("NUMBER".to_owned(), "1.2".to_owned(), 1.0, 1.0),
+                ("NUMBER".to_owned(), ".3".to_owned(), 1.0, 4.0),
+            ]
+        );
+        assert_eq!(
+            shape("1.2.3"),
+            vec![
+                ("NUMBER".to_owned(), "1.2".to_owned(), 1.0, 1.0, 0, 3),
+                ("NUMBER".to_owned(), ".3".to_owned(), 1.0, 4.0, 3, 5),
+            ]
+        );
+    }
+
+    /// There is no exponent form: `e` and `E` begin identifiers, so `1e5` never
+    /// becomes one NUMBER (and never a NaN-producing literal).
+    #[test]
+    fn exponent_marker_never_joins_a_number() {
+        assert_eq!(
+            names("1e5"),
+            vec!["NUMBER:1".to_owned(), "IDENT:e5".to_owned()]
+        );
+        assert_eq!(
+            kinds_and_positions("1e5"),
+            vec![
+                ("NUMBER".to_owned(), "1".to_owned(), 1.0, 1.0),
+                ("IDENT".to_owned(), "e5".to_owned(), 1.0, 2.0),
+            ]
+        );
+        assert_eq!(
+            names("1e-3"),
+            vec![
+                "NUMBER:1".to_owned(),
+                "IDENT:e".to_owned(),
+                "MINUS:-".to_owned(),
+                "NUMBER:3".to_owned(),
+            ]
+        );
+        assert_eq!(
+            kinds_and_positions("1e-3"),
+            vec![
+                ("NUMBER".to_owned(), "1".to_owned(), 1.0, 1.0),
+                ("IDENT".to_owned(), "e".to_owned(), 1.0, 2.0),
+                ("MINUS".to_owned(), "-".to_owned(), 1.0, 3.0),
+                ("NUMBER".to_owned(), "3".to_owned(), 1.0, 4.0),
+            ]
+        );
+        assert_eq!(
+            names("1E5"),
+            vec!["NUMBER:1".to_owned(), "IDENT:E5".to_owned()]
+        );
+    }
+
+    /// The well-formed spellings stay a single NUMBER, so the boundary rules
+    /// above never leak into ordinary literals.
+    #[test]
+    fn interior_and_trailing_digits_stay_one_number() {
+        for (src, lexeme) in [
+            ("0.25", "0.25"),
+            ("0.5", "0.5"),
+            ("12.5", "12.5"),
+            ("12.0", "12.0"),
+        ] {
+            assert_eq!(
+                shape(src),
+                vec![(
+                    "NUMBER".to_owned(),
+                    lexeme.to_owned(),
+                    1.0,
+                    1.0,
+                    0,
+                    src.len()
+                )],
+                "{src:?}"
+            );
+        }
+    }
+
+    /// Every boundary token's source-derived position agrees with its legacy
+    /// `line`/`col` (all of these sources are single-line), its span is exactly
+    /// the lexeme's UTF-16 length, and consecutive spans are contiguous: a
+    /// one-column drift in either coordinate system fails here.
+    #[test]
+    fn boundary_token_positions_track_columns_and_spans() {
+        for src in [
+            ".5",
+            "12.",
+            "12.blur()",
+            "1.2.3",
+            "1e5",
+            "1e-3",
+            "0.25",
+            "12.5",
+        ] {
+            let tokens = lex(src).unwrap();
+            let mut expected_start = 0usize;
+            for t in &tokens {
+                if t.kind == TokenType::Eof {
+                    continue;
+                }
+                let p = t.position.unwrap_or_else(|| panic!("{src:?} {t:?}"));
+                assert_eq!(p.line as f64, t.line.expect("line"), "{src:?} {t:?}");
+                assert_eq!(p.column as f64, t.col.expect("col"), "{src:?} {t:?}");
+                assert_eq!(p.start, expected_start, "{src:?} {t:?}");
+                assert_eq!(
+                    p.end - p.start,
+                    t.lexeme.encode_utf16().count(),
+                    "{src:?} {t:?}"
+                );
+                expected_start = p.end;
+            }
+            assert_eq!(expected_start, src.encode_utf16().count(), "{src:?}");
+        }
+        // The DOT of `12.` is a one-column token at 1:3.
+        assert_eq!(
+            lex("12.").unwrap()[1].position,
+            Some(Position {
+                line: 1,
+                column: 3,
+                start: 2,
+                end: 3
+            })
+        );
+        // The leading-dot NUMBER of `.5` spans both characters from 1:1.
+        assert_eq!(
+            lex(".5").unwrap()[0].position,
+            Some(Position {
+                line: 1,
+                column: 1,
+                start: 0,
+                end: 2
+            })
+        );
+    }
+
+    /// Every NUMBER lexeme at these boundaries is a finite plain decimal that
+    /// round-trips through the reference's number formatting: the split forms
+    /// never yield `NaN` or a truncated literal.
+    #[test]
+    fn boundary_numbers_are_finite_and_round_trip() {
+        for src in [
+            ".5",
+            "12.",
+            "12.blur()",
+            "1.2.3",
+            "1e5",
+            "1e-3",
+            "0.25",
+            "12.5",
+        ] {
+            for token in lex(src).unwrap() {
+                if token.kind != TokenType::Number {
+                    continue;
+                }
+                let lexeme = &token.lexeme;
+                assert!(!lexeme.contains(['e', 'E']), "{src:?} {token:?}");
+                let value = js::parse_float(lexeme);
+                assert!(value.is_finite(), "{src:?} {token:?}");
+                // The reference's formatting of the value re-parses to the same
+                // value: no boundary lexeme is truncated or NaN-shaped. (`.5`
+                // formats as `0.5`, so the strings need not match literally.)
+                assert_eq!(
+                    js::parse_float(&js::number_to_string(value)),
+                    value,
+                    "{src:?}"
+                );
+            }
+        }
+    }
+}

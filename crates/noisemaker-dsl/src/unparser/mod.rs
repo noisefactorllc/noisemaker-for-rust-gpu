@@ -246,13 +246,14 @@ fn format_number_text(value: &Value) -> Result<String, JsError> {
 
 /// `quotedScanEndsAtClose(value, quote)`: true when the lexer scan of
 /// `"value"` or `'value'` stops at the closing quote. The scan stops at an
-/// unescaped quote or newline, and a backslash always takes the next
-/// character with it.
+/// unescaped quote, newline or carriage return — a bare CR ends an ordinary
+/// quoted literal with L002, exactly as a bare LF does — and a backslash
+/// always takes the next character with it.
 fn quoted_scan_ends_at_close(value: &str, quote: char) -> bool {
     let text: Vec<char> = value.chars().chain(std::iter::once(quote)).collect();
     let value_len = text.len() - 1;
     let mut i = 0usize;
-    while i < text.len() && text[i] != quote && text[i] != '\n' {
+    while i < text.len() && text[i] != quote && text[i] != '\n' && text[i] != '\r' {
         i += if text[i] == '\\' && i + 1 < text.len() {
             2
         } else {

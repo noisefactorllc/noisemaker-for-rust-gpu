@@ -6,10 +6,10 @@
 //! f64 each numeric token denotes and a malformed list fails at the character
 //! that breaks it.
 
-use crate::lexer::{lex, lex_with_diagnostics, TokenType};
-use crate::parser::{parse_with_options, ParseOptions};
-use crate::value::Value;
 use crate::Registry;
+use crate::lexer::{TokenType, lex, lex_with_diagnostics};
+use crate::parser::{ParseOptions, parse_with_options};
+use crate::value::Value;
 
 fn token_list(src: &str) -> Vec<String> {
     lex(src)

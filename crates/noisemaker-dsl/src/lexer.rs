@@ -915,17 +915,27 @@ impl<'a> Lexer<'a> {
                             let quote = c;
                             let string_start = j;
                             j += 1;
-                            while j < len
-                                && src[j] != quote
-                                && (quote == unit(b'`') || src[j] != NL)
-                            {
+                            // A quoted body takes the same rule as a top-level
+                            // literal: `\` + LF and `\` + CRLF are one line
+                            // continuation, and a bare LF, CR or CRLF ends it
+                            // with L002. Only a template literal may span
+                            // newlines.
+                            while j < len && src[j] != quote {
                                 if src[j] == unit(b'\\') && j + 1 < len {
-                                    j += 2;
+                                    if src[j + 1] == unit(b'\r') && self.is(j + 2, b'\n') {
+                                        j += 3;
+                                    } else {
+                                        j += 2;
+                                    }
+                                } else if quote != unit(b'`')
+                                    && (src[j] == NL || src[j] == unit(b'\r'))
+                                {
+                                    break;
                                 } else {
                                     j += 1;
                                 }
                             }
-                            if j >= len || (quote != unit(b'`') && src[j] == NL) {
+                            if j >= len || src[j] != quote {
                                 let (line, col) = arrow_location(string_start);
                                 return Err(self.fail(
                                     "L002",
@@ -1069,15 +1079,25 @@ impl<'a> Lexer<'a> {
             if ch == unit(b'"') || ch == unit(b'\'') {
                 let quote = ch;
                 let mut j = i + 1;
-                while j < len && src[j] != quote && src[j] != NL {
+                while j < len && src[j] != quote {
                     // Handle escape sequences
                     if src[j] == unit(b'\\') && j + 1 < len {
-                        j += 2;
+                        // An escaped CRLF is one line continuation: a CRLF is a
+                        // single LF break in this lexer, so consume both units
+                        // rather than leaving the LF bare.
+                        if src[j + 1] == unit(b'\r') && self.is(j + 2, b'\n') {
+                            j += 3;
+                        } else {
+                            j += 2;
+                        }
+                    } else if src[j] == NL || src[j] == unit(b'\r') {
+                        // A bare LF or CR ends the literal with L002.
+                        break;
                     } else {
                         j += 1;
                     }
                 }
-                if j >= len || src[j] == NL {
+                if j >= len || src[j] != quote {
                     let (line, col) = self.source_location(i);
                     return Err(self.fail(
                         "L002",
@@ -1176,6 +1196,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, JsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unparser::{UnparseOptions, format_value};
+    use crate::value::Value;
 
     fn lex_error(src: &str) -> DiagnosticError {
         lex_with_diagnostics(src).expect_err("lexing should fail")
@@ -1603,11 +1625,10 @@ mod tests {
         );
     }
 
-    /// A backslash escapes one code unit, so an escaped LF stays inside a
-    /// string while an escaped CRLF ends it (only the CR is escaped, the LF is
-    /// still a line break) — the reference's lexer strings behave identically.
-    /// A string literal that does span a CRLF consumes it as one LF break, so
-    /// later tokens and diagnostics keep their LF positions.
+    /// A backslash escapes a line break, so both an escaped LF and an escaped
+    /// CRLF continue the literal (`lexer.js:410-463` treats `\` + CRLF as one
+    /// continuation). A string literal that does span a CRLF consumes it as one
+    /// LF break, so later tokens and diagnostics keep their LF positions.
     #[test]
     fn dsl_line_endings_escaped_break_in_literals_keeps_positions() {
         // Escaped LF inside double quotes is part of the string.
@@ -1629,26 +1650,38 @@ mod tests {
             })
         );
 
-        // Escaped CRLF: the backslash escapes the CR, the LF terminates L002.
+        // Escaped CRLF: one line continuation, so the literal stays open, the
+        // CR/LF are kept verbatim in the lexeme, and the next line continues.
+        let tokens = lex("\"a\\\r\nb\" x").unwrap();
+        assert_eq!(
+            strings_of(&tokens),
+            vec!["a\\\r\nb".to_owned()],
+            "an escaped CRLF continues the literal"
+        );
+        let x = tokens
+            .iter()
+            .position(|t| t.lexeme == "x")
+            .map(|k| tokens[k].position.expect("position"))
+            .expect("token after the literal");
+        assert_eq!((x.line, x.column), (2, 4));
+        // The same source with a stray `@` fails after the literal, and the
+        // diagnostic points at the `@` on line 2 (the scanner's legacy
+        // line/col still reports line 1, as it does for the escaped LF above).
         let err = lex_error("\"a\\\r\nb\" @");
         let diagnostic = *err.diagnostic.expect("diagnostic");
-        assert_eq!(diagnostic.code, "L002");
-        assert_eq!(
-            err.error,
-            JsError::syntax("Unterminated string literal at line 1 col 1")
-        );
+        assert_eq!(diagnostic.code, "L001");
         assert_eq!(
             diagnostic.location,
             Some(Location {
-                line: 1.0,
-                column: 1.0
+                line: 2.0,
+                column: 4.0
             })
         );
         assert_eq!(
             diagnostic.span,
             Some(Span {
-                start: 0.0,
-                end: 4.0
+                start: 8.0,
+                end: 9.0
             })
         );
 
@@ -2146,6 +2179,63 @@ mod tests {
         }
     }
 
+    /// A value carrying a bare CR must round-trip through the unparser: a bare
+    /// CR ends an ordinary quoted literal exactly as a bare LF does (L002), so
+    /// the triple-quoted form — which keeps its content verbatim — is the only
+    /// form that lexes back to the value unchanged. No escaping and no
+    /// relaxation of the bare-CR rule.
+    #[test]
+    fn string_escapes_2x_bare_cr_values_round_trip() {
+        for text in ["a\rb", "a\r", "\r", "a\r\rb"] {
+            let literal = format_value(
+                &Value::from(text),
+                &Value::from("string"),
+                &UnparseOptions::default(),
+                &Value::Undefined,
+            )
+            .expect("format")
+            .as_str()
+            .expect("literal")
+            .to_owned();
+            assert!(
+                literal.starts_with("\"\"\"") && literal.ends_with("\"\"\""),
+                "a bare-CR value takes the triple-quoted form: {literal:?}"
+            );
+            // The content is kept as written, with no inserted escape.
+            assert!(literal.contains(text), "content kept verbatim: {literal:?}");
+            let tokens = lex(&literal).unwrap_or_else(|e| {
+                panic!("the emitted literal lexes ({literal:?} for {text:?}): {e:?}")
+            });
+            assert_eq!(strings_of(&tokens), vec![text.to_owned()], "{literal:?}");
+        }
+        // An ordinary LF value keeps the same triple-quoted form.
+        assert_eq!(
+            format_value(
+                &Value::from("a\nb"),
+                &Value::from("string"),
+                &UnparseOptions::default(),
+                &Value::Undefined,
+            )
+            .expect("format")
+            .as_str()
+            .expect("literal"),
+            "\"\"\"a\nb\"\"\""
+        );
+        // A value with no break stays an ordinary double-quoted literal.
+        assert_eq!(
+            format_value(
+                &Value::from("a b"),
+                &Value::from("string"),
+                &UnparseOptions::default(),
+                &Value::Undefined,
+            )
+            .expect("format")
+            .as_str()
+            .expect("literal"),
+            "\"a b\""
+        );
+    }
+
     #[test]
     fn string_escapes_2x_unterminated_reports_accurate_location() {
         // EOF: the literal opened at line 2 col 9 is reported there, and the
@@ -2225,6 +2315,168 @@ mod tests {
                 column: 9.0
             })
         );
+    }
+
+    /// Triple quotes are matched before the single/double quote branch, hold
+    /// their inner content verbatim across newlines, and advance line/col so
+    /// the tokens after the literal keep their real coordinates.
+    #[test]
+    fn string_escapes_2x_triple_quoted_matches_before_single_quotes() {
+        // `""` is the empty string, not the start of a triple quote.
+        assert_eq!(strings_of(&lex("\"\"").unwrap()), vec![String::new()]);
+        assert_eq!(strings_of(&lex("''").unwrap()), vec![String::new()]);
+        // `"""x"""` is one STRING, never `""` followed by `x` etc.
+        let tokens = lex("\"\"\"x\"\"\"").unwrap();
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|t| (t.kind.to_js_string(), t.lexeme.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("STRING".to_owned(), "x".to_owned()),
+                ("EOF".to_owned(), String::new())
+            ]
+        );
+        // Quotes inside the body only close when three line up together.
+        assert_eq!(
+            strings_of(&lex("f(\"\"\"a\"b\n\"\"c\"\"\")").unwrap()),
+            vec!["a\"b\n\"\"c".to_owned()]
+        );
+        // Raw lexeme: no escape handling, so `\"` and `\n` stay two units.
+        assert_eq!(
+            strings_of(&lex("\"\"\"a\\\"b\\\\c\\n\"\"\"").unwrap()),
+            vec!["a\\\"b\\\\c\\n".to_owned()]
+        );
+    }
+
+    /// A triple-quoted literal spanning newlines shifts the following token by
+    /// exactly the lines it consumed, and the closing delimiter's column.
+    #[test]
+    fn string_escapes_2x_triple_quoted_advances_positions() {
+        let tokens = lex("x = \"\"\"a\nb\nc\"\"\" y").unwrap();
+        let strings: Vec<_> = tokens
+            .iter()
+            .filter(|t| t.kind == TokenType::String)
+            .map(|t| (t.lexeme.clone(), t.position))
+            .collect();
+        assert_eq!(strings.len(), 1);
+        assert_eq!(strings[0].0, "a\nb\nc");
+        assert_eq!(
+            strings[0].1.map(|p| (p.line, p.column, p.start, p.end)),
+            Some((1, 5, 4, 15))
+        );
+        let y = tokens
+            .iter()
+            .find(|t| t.lexeme == "y")
+            .and_then(|t| t.position)
+            .expect("token after the literal");
+        assert_eq!((y.line, y.column), (3, 6));
+        // The offset counts the three lines the literal consumed verbatim.
+        assert_eq!(y.start, 16);
+    }
+
+    /// An unclosed triple-quoted literal reports L002 at its opening quotes
+    /// with a span to end of input, on the line the literal was reported from.
+    #[test]
+    fn string_escapes_2x_triple_quoted_unterminated_reports_l002() {
+        for (src, message, (line, column), (start, end)) in [
+            (
+                "let x = \"\"\"abc",
+                "Unterminated triple-quoted string at line 1 col 9",
+                (1.0, 9.0),
+                (8.0, 14.0),
+            ),
+            (
+                "let x = 1\nlet y = \"\"\"a\nb",
+                "Unterminated triple-quoted string at line 2 col 9",
+                (2.0, 9.0),
+                (18.0, 24.0),
+            ),
+            // Two closing quotes are not a delimiter.
+            (
+                "\"\"\"a\"\"",
+                "Unterminated triple-quoted string at line 1 col 1",
+                (1.0, 1.0),
+                (0.0, 6.0),
+            ),
+        ] {
+            let err = lex_error(src);
+            let diag = *err.diagnostic.expect("diagnostic");
+            assert_eq!(diag.code, "L002", "{src:?}");
+            assert_eq!(diag.stage, "lexer", "{src:?}");
+            assert_eq!(diag.message, message, "{src:?}");
+            assert_eq!(err.error, JsError::syntax(message), "{src:?}");
+            assert_eq!(diag.location, Some(Location { line, column }), "{src:?}");
+            assert_eq!(diag.span, Some(Span { start, end }), "{src:?}");
+        }
+    }
+
+    /// Both single and double quotes take the same escape contract: `\"`,
+    /// `\'` and `\\` advance one unit past the backslash, an escaped LF and an
+    /// escaped CRLF continue the literal, and the lexeme keeps the raw body.
+    #[test]
+    fn string_escapes_2x_quoted_escapes_and_continuations() {
+        for (src, want) in [
+            ("\"a\\\"b\"", "a\\\"b"),
+            ("'a\\\'b'", "a\\\'b"),
+            ("\"a\\\\b\"", "a\\\\b"),
+            ("'a\\\\b'", "a\\\\b"),
+            ("\"a\\\nb\"", "a\\\nb"),
+            ("'a\\\nb'", "a\\\nb"),
+            ("\"a\\\r\nb\"", "a\\\r\nb"),
+            ("'a\\\r\nb'", "a\\\r\nb"),
+        ] {
+            let tokens = lex(src).unwrap_or_else(|e| panic!("{src:?}: {e:?}"));
+            assert_eq!(strings_of(&tokens), vec![want.to_owned()], "{src:?}");
+            // A continued literal resumes on the line after the break.
+            let next = tokens
+                .iter()
+                .find(|t| t.lexeme == "z")
+                .and_then(|t| t.position);
+            assert_eq!(next, None, "{src:?} has no extra token");
+        }
+        // The token after an escaped break sits on the continuation line.
+        let tokens = lex("\"a\\\r\nb\" z").unwrap();
+        let z = tokens
+            .iter()
+            .find(|t| t.lexeme == "z")
+            .and_then(|t| t.position)
+            .expect("token after the literal");
+        assert_eq!((z.line, z.column, z.start), (2, 4, 8));
+    }
+
+    /// A bare LF, a bare CR or EOF before the closing quote is L002 at the
+    /// opening quote, with the span stopping at the offending unit.
+    #[test]
+    fn string_escapes_2x_bare_breaks_and_eof_report_l002() {
+        for (src, (line, column), (start, end)) in [
+            ("let x = \"ab\ncd\"", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = 'ab\ncd'", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = \"ab\rcd\"", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = 'ab\rcd'", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = \"ab", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = 'ab", (1.0, 9.0), (8.0, 11.0)),
+            ("let x = \"ab\\", (1.0, 9.0), (8.0, 12.0)),
+            ("let x = 'ab\\", (1.0, 9.0), (8.0, 12.0)),
+            ("\"ab\ncd\"", (1.0, 1.0), (0.0, 3.0)),
+            ("'ab\ncd'", (1.0, 1.0), (0.0, 3.0)),
+            ("\"ab\rcd\"", (1.0, 1.0), (0.0, 3.0)),
+            ("'ab\rcd'", (1.0, 1.0), (0.0, 3.0)),
+        ] {
+            let err = lex_error(src);
+            let diag = *err.diagnostic.expect("diagnostic");
+            assert_eq!(diag.code, "L002", "{src:?}");
+            assert_eq!(diag.stage, "lexer", "{src:?}");
+            assert_eq!(diag.location, Some(Location { line, column }), "{src:?}");
+            assert_eq!(diag.span, Some(Span { start, end }), "{src:?}");
+            assert_eq!(
+                err.error,
+                JsError::syntax(format!(
+                    "Unterminated string literal at line {line} col {column}"
+                )),
+                "{src:?}"
+            );
+        }
     }
 
     #[test]

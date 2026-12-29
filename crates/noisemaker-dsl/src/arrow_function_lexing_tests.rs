@@ -280,6 +280,97 @@ fn malformed_unclosed_string_in_body_is_an_unterminated_string_error() {
 }
 
 #[test]
+fn quoted_strings_in_body_reject_bare_breaks_like_top_level_literals() {
+    // The body scanner takes the same rule as the top-level literal branch: a
+    // bare LF, CR or CRLF inside an ordinary quote ends the literal (L002).
+    // The verdict must not depend on whether the literal sits at top level or
+    // in an arrow body.
+    for literal in [
+        "\"a\rb\"",
+        "'a\rb'",
+        "\"a\r\"",
+        "'a\r'",
+        "\"a\nb\"",
+        "'a\nb'",
+        "\"a\r\nb\"",
+        "'a\r\nb'",
+        "\"a\r\rb\"",
+    ] {
+        // Top level: L002 at the opening quote, line 1 col 1.
+        let top = lex_error(literal);
+        assert_eq!(top.0, "L002", "{literal:?} at top level");
+        assert_eq!(
+            top.1, "Unterminated string literal at line 1 col 1",
+            "{literal:?} at top level"
+        );
+        // Arrow body: the same code, reported at the body's quote (col 7 —
+        // `() => ` is six characters).
+        let body = lex_error(&format!("() => {literal}, x"));
+        assert_eq!(body.0, "L002", "{literal:?} in an arrow body");
+        assert_eq!(
+            body.1, "Unterminated string literal at line 1 col 7",
+            "{literal:?} in an arrow body"
+        );
+    }
+}
+
+#[test]
+fn escaped_breaks_in_body_strings_are_line_continuations() {
+    // An escaped LF and an escaped CRLF continue the literal, and the raw
+    // content stays in the FUNC lexeme — exactly as at top level.
+    for (src, body) in [
+        ("() => \"a\\\nb\", x", "\"a\\\nb\""),
+        ("() => 'a\\\nb', x", "'a\\\nb'"),
+        ("() => \"a\\\r\nb\", x", "\"a\\\r\nb\""),
+        ("() => 'a\\\r\nb', x", "'a\\\r\nb'"),
+    ] {
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenType::Func,
+                TokenType::Comma,
+                TokenType::Ident,
+                TokenType::Eof,
+            ],
+            "{src:?}"
+        );
+        assert_eq!(func_body(src), body, "{src:?}");
+    }
+    // A continued literal resumes on the line after the break: line 2 is
+    // `b", x`, so the closing paren, comma and `x` keep their real columns.
+    let tokens = lex("() => \"a\\\r\nb\", x").unwrap();
+    let comma = tokens
+        .iter()
+        .find(|t| t.kind == TokenType::Comma)
+        .and_then(|t| t.position)
+        .expect("comma position");
+    assert_eq!((comma.line, comma.column), (2, 3));
+    let x = tokens
+        .iter()
+        .find(|t| t.lexeme == "x")
+        .and_then(|t| t.position)
+        .expect("x position");
+    assert_eq!((x.line, x.column), (2, 5));
+}
+
+#[test]
+fn template_literal_in_body_still_spans_newlines() {
+    // Only ordinary quotes reject breaks; a template literal keeps its LF.
+    let src = "() => `a\rb`, x";
+    assert_eq!(
+        kinds(src),
+        vec![
+            TokenType::Func,
+            TokenType::Comma,
+            TokenType::Ident,
+            TokenType::Eof,
+        ],
+        "{src:?}"
+    );
+    assert_eq!(func_body(src), "`a\rb`");
+}
+
+#[test]
 fn malformed_unclosed_block_comment_in_body_is_an_unterminated_comment_error() {
     let (code, message) = lex_error("() => /* a, b");
     assert_eq!(code, "L003");

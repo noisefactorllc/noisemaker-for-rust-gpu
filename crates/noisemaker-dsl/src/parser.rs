@@ -2870,6 +2870,16 @@ mod tests {
         parse_with_options(&tokens, &registry(), &ParseOptions::default())
     }
 
+    /// The `expr` node of the first `let` in a `search synth` program.
+    fn expr_value(src: &str) -> Value {
+        parse_src(&format!("search synth\nlet x = {src}"))
+            .unwrap()
+            .get("vars")
+            .at(0)
+            .get("expr")
+            .clone()
+    }
+
     fn parse_strict(src: &str) -> Result<Value, DiagnosticError> {
         let tokens = lex_with_diagnostics(src)?;
         parse_with_options(
@@ -3883,6 +3893,169 @@ mod tests {
         );
         // The node itself carries legacy coordinates as given: absent here.
         assert_eq!(subchain.get("loc").to_json().unwrap(), "{}");
+    }
+
+    /// A sign is a separate token, so `-0.5` must not mis-tokenize as a signed
+    /// number and must fold to the same value as a negated positive literal.
+    #[test]
+    fn unary_nested_signs_fold_to_signed_numbers() {
+        let kinds: Vec<TokenType> = lex("search synth\nlet x = -0.5")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.kind)
+            .collect();
+        assert!(
+            kinds
+                .windows(2)
+                .any(|w| w == [TokenType::Minus, TokenType::Number]),
+            "sign and literal stay separate tokens: {kinds:?}"
+        );
+
+        let number = |src: &str| expr_value(src).get("value").clone();
+
+        // Negative, positive, double and triple negation.
+        assert_eq!(number("-0.5"), Value::Number(-0.5));
+        assert_eq!(number("+2.0"), Value::Number(2.0));
+        assert_eq!(number("--1"), Value::Number(1.0));
+        assert_eq!(number("---1"), Value::Number(-1.0));
+        assert_eq!(number("-(-1)"), Value::Number(1.0));
+        assert_eq!(number("-0"), Value::Number(-0.0));
+        assert!(
+            number("-0").as_f64().unwrap().is_sign_negative(),
+            "-0 keeps its sign"
+        );
+
+        // Parenthesised and spaced nesting folds to the same signed value.
+        assert_eq!(number("(((-0.5)))"), Value::Number(-0.5));
+        assert_eq!(number("- ( 0.5 )"), Value::Number(-0.5));
+        assert_eq!(number("+((2.0))"), Value::Number(2.0));
+        assert_eq!(number("1 - -2"), Value::Number(3.0));
+        assert_eq!(number("1 + +2"), Value::Number(3.0));
+        assert_eq!(number("2 * -1.5"), Value::Number(-3.0));
+        assert_eq!(number("-.5"), Value::Number(-0.5));
+    }
+
+    /// Signed numeric arguments, including negative vector components and
+    /// keyword arguments, keep their sign through nested call argument parsing.
+    #[test]
+    fn unary_nested_call_arguments_keep_signs() {
+        let arg_values = |src: &str| -> Vec<f64> {
+            let call = expr_value(src);
+            call.get("args")
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.get("value").as_f64().unwrap())
+                .collect()
+        };
+        assert_eq!(arg_values("vec2(-1, -0.5)"), [-1.0, -0.5]);
+        assert_eq!(arg_values("vec2(- 1, - 0.5)"), [-1.0, -0.5]);
+        assert_eq!(arg_values("vec3(-0.5, +0.5, -1)"), [-0.5, 0.5, -1.0]);
+        assert_eq!(arg_values("vec3(-1, -0.5, +2.0)"), [-1.0, -0.5, 2.0]);
+        assert_eq!(arg_values("vec2((-1), (-(0.5)))"), [-1.0, -0.5]);
+        assert_eq!(arg_values("vec2(-(-1), --2)"), [1.0, 2.0]);
+        assert_eq!(arg_values("clamp(-1, 0, 1)"), [-1.0, 0.0, 1.0]);
+
+        // Nested calls pass signed arguments down a level.
+        let nested = expr_value("vec2(clamp(-1, 0, 1), -0.5)");
+        let inner = nested.get("args").as_array().unwrap()[0].clone();
+        assert_eq!(
+            inner
+                .get("args")
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.get("value").as_f64().unwrap())
+                .collect::<Vec<f64>>(),
+            [-1.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            nested.get("args").as_array().unwrap()[1].get("value"),
+            &Value::Number(-0.5)
+        );
+
+        // Keyword arguments accept both signs too.
+        let call = expr_value("noise(octaves: -1, lacunarity: +2.0)");
+        let kwargs = call.get("kwargs");
+        assert_eq!(kwargs.get("octaves").get("value"), &Value::Number(-1.0));
+        assert_eq!(kwargs.get("lacunarity").get("value"), &Value::Number(2.0));
+    }
+
+    /// A sign applies to numbers only. `Math.PI` folds, but negating a boolean
+    /// keyword is a located syntax error rather than a silent value.
+    #[test]
+    fn unary_nested_sign_reaches_numbers_but_not_keywords() {
+        let number = |src: &str| expr_value(src).get("value").clone();
+        assert!(
+            (number("-Math.PI").as_f64().unwrap() + std::f64::consts::PI).abs() < 1e-12,
+            "Math.PI folds under a sign"
+        );
+        let double = number("-(-Math.PI)").as_f64().unwrap();
+        assert!(
+            (double - std::f64::consts::PI).abs() < 1e-12,
+            "double negation restores Math.PI"
+        );
+
+        for src in ["-true", "-false"] {
+            let err = parse_src(&format!("search synth\nlet x = {src}")).unwrap_err();
+            assert_eq!(
+                (
+                    err.diagnostic.as_ref().map(|d| d.code),
+                    err.error.to_string()
+                ),
+                (Some("P001"), "SyntaxError: Expected number".to_owned()),
+                "{src}"
+            );
+        }
+
+        // A boolean argument nested in a call reports against the keyword.
+        let err = parse_src("search synth\nlet x = vec2(-true, 1)").unwrap_err();
+        assert_eq!(
+            (
+                err.diagnostic.as_ref().map(|d| d.code),
+                err.error.to_string()
+            ),
+            (Some("P001"), "SyntaxError: Expected number".to_owned())
+        );
+    }
+
+    /// Exponents are outside the number grammar: `1e-3` lexes as three tokens,
+    /// so a signed exponent form is a syntax error rather than one number.
+    #[test]
+    fn unary_nested_rejects_exponent_forms() {
+        let exp: Vec<TokenType> = lex("search synth\nlet x = -1e-3")
+            .unwrap()
+            .iter()
+            .map(|t| t.kind)
+            .collect();
+        assert!(
+            exp.windows(4).any(|w| {
+                w == [
+                    TokenType::Number,
+                    TokenType::Ident,
+                    TokenType::Minus,
+                    TokenType::Number,
+                ]
+            }),
+            "exponent form does not lex as one number: {exp:?}"
+        );
+        let err = parse_src("search synth\nlet x = -1e-3").unwrap_err();
+        assert_eq!(
+            (
+                err.diagnostic.as_ref().map(|d| d.code),
+                err.error.to_string()
+            ),
+            (
+                Some("P001"),
+                "SyntaxError: Expect '(' at line 2 col 12".to_owned()
+            )
+        );
+        for src in ["vec2(-1e-3, 1)", "vec4(-1, -0.5, 0.5e-1, --2)"] {
+            assert!(
+                parse_src(&format!("search synth\nlet x = {src}")).is_err(),
+                "{src} is rejected as a syntax error"
+            );
+        }
     }
 
     #[test]

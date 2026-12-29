@@ -2329,8 +2329,13 @@ impl<'a> Parser<'a> {
                     keyword = true;
                     self.parse_kwarg(&mut kwargs)?;
                 } else {
+                    // EOF is not an argument, so it must not be blamed for
+                    // mixing forms: an unclosed list has to report the missing
+                    // argument (P001 `Unexpected token EOF`) at the EOF
+                    // position, exactly like the positional form does.
                     if keyword
                         && !allow_mixed
+                        && self.peek()?.kind != TokenType::Eof
                         && kwargs
                             .keys()
                             .any(|key| !matches!(key.as_str(), "_id" | "_seed"))

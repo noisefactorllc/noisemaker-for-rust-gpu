@@ -1332,7 +1332,12 @@ pub fn expand(
             // Builtin read: sets the current input.
             if builtin && is_str(op, "_read") {
                 let tex = opt_member(member(step, "args")?, "tex");
-                if tex.is_truthy() && is_str(member(tex, "kind")?, "output") {
+                // `none` names no surface: keep the input unbound instead of
+                // binding the non-existent texture `global_none`.
+                if tex.is_truthy()
+                    && is_str(member(tex, "kind")?, "output")
+                    && !is_str(member(tex, "name")?, "none")
+                {
                     lanes.input =
                         Value::String(format!("global_{}", js_string(member(tex, "name")?)));
                 }

@@ -77,6 +77,9 @@ mod object_literal_tests;
 mod surface_diagnostics_tests;
 
 #[cfg(test)]
+mod surface_target_validation_tests;
+
+#[cfg(test)]
 mod gap064_partial_call_blend_tex;
 
 #[cfg(test)]

@@ -83,6 +83,9 @@ mod gap064_partial_call_blend_tex;
 mod hex_color_literal_tests;
 
 #[cfg(test)]
+mod hex_color_vec_tests;
+
+#[cfg(test)]
 mod let_non_effect_shadowing;
 
 #[cfg(test)]

@@ -1426,7 +1426,7 @@ impl<'a> Parser<'a> {
             {
                 self.advance();
                 let name = self.advance().lexeme.clone();
-                let body = self.parse_body(true)?.0;
+                let body = self.parse_body(true, Vec::new())?.0;
                 node(vec![
                     ("type", "PartDecl".into()),
                     ("name", name.into()),
@@ -1541,17 +1541,26 @@ impl<'a> Parser<'a> {
     ///
     /// Returns the statements and the comments before the block's `'}'`.
     /// The comments have no statement to attach to.
-    fn parse_block(&mut self) -> PResult<(Vec<Value>, Vec<String>)> {
-        self.parse_body(false)
+    fn parse_block(&mut self, header_comments: Vec<String>) -> PResult<(Vec<Value>, Vec<String>)> {
+        self.parse_body(false, header_comments)
     }
 
-    fn parse_body(&mut self, part: bool) -> PResult<(Vec<Value>, Vec<String>)> {
+    fn parse_body(
+        &mut self,
+        part: bool,
+        header_comments: Vec<String>,
+    ) -> PResult<(Vec<Value>, Vec<String>)> {
+        // The comments of the enclosing header (between `if (...)`/`elif (...)`/
+        // `else` and the `'}'`) ride on the block's first statement, as in the
+        // reference, where they are collected rather than discarded.
+        let mut pending = header_comments;
         self.expect(TokenType::LBrace, "Expect '{'")?;
         let mut body = Vec::new();
         let trailing;
         loop {
             // Comments attach to the next statement, as at top level
-            let leading_comments = self.collect_comments();
+            let mut leading_comments = std::mem::take(&mut pending);
+            leading_comments.extend(self.collect_comments());
             if self.peek()?.kind == TokenType::RBrace {
                 trailing = leading_comments;
                 break;
@@ -1617,17 +1626,31 @@ impl<'a> Parser<'a> {
         match self.peek()?.kind {
             TokenType::If => {
                 self.advance();
+                // The reference collects the header's comments instead of
+                // discarding them: they become the `leadingComments` of the
+                // block's first statement.
+                let mut header = self.collect_comments();
                 self.expect(TokenType::LParen, "Expect '('")?;
+                header.extend(self.collect_comments());
                 let condition = self.parse_additive()?.node;
+                header.extend(self.collect_comments());
                 self.expect(TokenType::RParen, "Expect ')'")?;
-                let (then, then_trailing) = self.parse_block()?;
+                header.extend(self.collect_comments());
+                let (then, then_trailing) = self.parse_block(header)?;
                 let mut elif = Vec::new();
-                while self.peek()?.kind == TokenType::Elif {
+                while self.type_at(self.next_non_comment(self.current)) == Some(TokenType::Elif) {
+                    // Only collected once an `elif` is known to follow, so a
+                    // comment with no `elif`/`else` behind it is not stolen.
+                    let mut elif_header = self.collect_comments();
                     self.advance();
+                    elif_header.extend(self.collect_comments());
                     self.expect(TokenType::LParen, "Expect '('")?;
+                    elif_header.extend(self.collect_comments());
                     let ec = self.parse_additive()?.node;
+                    elif_header.extend(self.collect_comments());
                     self.expect(TokenType::RParen, "Expect ')'")?;
-                    let (body, body_trailing) = self.parse_block()?;
+                    elif_header.extend(self.collect_comments());
+                    let (body, body_trailing) = self.parse_block(elif_header)?;
                     let mut entry = node(vec![("condition", ec), ("then", Value::Array(body))]);
                     if !body_trailing.is_empty() {
                         // The comments before the elif body's '}' ride on the
@@ -1642,9 +1665,11 @@ impl<'a> Parser<'a> {
                 }
                 let mut else_branch = Value::Null;
                 let mut else_trailing: Vec<String> = Vec::new();
-                if self.peek()?.kind == TokenType::Else {
+                if self.type_at(self.next_non_comment(self.current)) == Some(TokenType::Else) {
+                    let mut else_header = self.collect_comments();
                     self.advance();
-                    let (body, body_trailing) = self.parse_block()?;
+                    else_header.extend(self.collect_comments());
+                    let (body, body_trailing) = self.parse_block(else_header)?;
                     else_trailing = body_trailing;
                     else_branch = Value::Array(body);
                 }
@@ -1763,7 +1788,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenType::RBrace, "Expect '}'")?;
             ("MaybeTail", body)
         } else {
-            ("MaybeStmt", self.parse_block()?.0)
+            ("MaybeStmt", self.parse_block(Vec::new())?.0)
         };
         Ok(node(vec![
             ("type", kind.into()),

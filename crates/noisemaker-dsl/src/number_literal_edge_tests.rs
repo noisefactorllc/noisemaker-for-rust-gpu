@@ -19,6 +19,27 @@ fn tokens(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// `TYPE:lexeme@line:col` for every non-EOF token of `src`.
+fn located(src: &str) -> Vec<String> {
+    lex(src)
+        .unwrap_or_else(|e| panic!("lexing {src:?} failed: {e:?}"))
+        .iter()
+        .filter(|t| t.kind != TokenType::Eof)
+        .map(|t| {
+            let line = t.line.expect("lexer sets line");
+            let col = t.col.expect("lexer sets col");
+            assert!(line >= 1.0 && col >= 1.0, "{src:?}: {line}:{col}");
+            format!(
+                "{}:{}@{}:{}",
+                t.kind.to_js_string(),
+                t.lexeme,
+                line as u32,
+                col as u32
+            )
+        })
+        .collect()
+}
+
 /// The numeric value of the single NUMBER token of `src`, as JS prints it.
 fn value(src: &str) -> String {
     let tokens = lex(src).unwrap_or_else(|e| panic!("lexing {src:?} failed: {e:?}"));
@@ -97,6 +118,50 @@ fn exponent_letters_stay_out_of_numbers() {
     );
     assert_eq!(tokens("1.5e2"), vec!["NUMBER:1.5", "IDENT:e2"]);
     assert_eq!(tokens(".5e2"), vec!["NUMBER:.5", "IDENT:e2"]);
+}
+
+#[test]
+fn canonical_contract_literals_split_as_specified() {
+    // Integers, decimals, and leading-dot floats are one NUMBER token.
+    assert_eq!(tokens("0"), vec!["NUMBER:0"]);
+    assert_eq!(tokens("42"), vec!["NUMBER:42"]);
+    assert_eq!(tokens("0.5"), vec!["NUMBER:0.5"]);
+    assert_eq!(tokens("12.34"), vec!["NUMBER:12.34"]);
+    assert_eq!(tokens(".5"), vec!["NUMBER:.5"]);
+    assert_eq!(tokens(".25"), vec!["NUMBER:.25"]);
+    // A trailing dot never joins the number.
+    assert_eq!(tokens("12."), vec!["NUMBER:12", "DOT:."]);
+    assert_eq!(tokens("12.foo"), vec!["NUMBER:12", "DOT:.", "IDENT:foo"]);
+    // At most one fractional part.
+    assert_eq!(tokens("1.2.3"), vec!["NUMBER:1.2", "NUMBER:.3"]);
+    // No exponent suffix: `e` always starts an IDENT.
+    assert_eq!(tokens("1e5"), vec!["NUMBER:1", "IDENT:e5"]);
+    assert_eq!(
+        tokens("1.5e-3"),
+        vec!["NUMBER:1.5", "IDENT:e", "MINUS:-", "NUMBER:3"]
+    );
+}
+
+#[test]
+fn number_tokens_carry_line_and_column() {
+    assert_eq!(located(".5"), vec!["NUMBER:.5@1:1"]);
+    assert_eq!(located("12."), vec!["NUMBER:12@1:1", "DOT:.@1:3"]);
+    assert_eq!(located("1.2.3"), vec!["NUMBER:1.2@1:1", "NUMBER:.3@1:4"]);
+    assert_eq!(
+        located("1.5e-3"),
+        vec![
+            "NUMBER:1.5@1:1",
+            "IDENT:e@1:4",
+            "MINUS:-@1:5",
+            "NUMBER:3@1:6"
+        ]
+    );
+    // Coordinates survive across a newline.
+    assert_eq!(
+        located("a\n  1e5"),
+        vec!["IDENT:a@1:1", "NUMBER:1@2:3", "IDENT:e5@2:4"]
+    );
+    assert_eq!(located("a\n  .25"), vec!["IDENT:a@1:1", "NUMBER:.25@2:3"]);
 }
 
 #[test]

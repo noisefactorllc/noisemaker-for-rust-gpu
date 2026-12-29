@@ -4,11 +4,11 @@
 //! for a program that repeats one top-level directive (`search`, `seed`,
 //! `render`, plus the other pragmas) or places one after chain statements.
 //!
-//! A program ends at its `render(...)` directive, so anything after it — a
-//! second `render(...)` included — is trailing text and reports
-//! "Expected end of input", not a duplicate-directive diagnostic. `shaders` is
-//! the one exception: it is still recognised after `render(...)` and reports
-//! the misordering rule (see [`directives_after_render_report_end_of_input`]).
+//! A program ends at its `render(...)` directive, so anything after it — other
+//! directives included — is trailing text and reports "Expected end of input",
+//! except a second `render(...)`, which is a duplicate directive (P005), and
+//! `shaders`, which is still recognised after `render(...)` and reports the
+//! misordering rule (see [`directives_after_render_report_end_of_input`]).
 
 use crate::Registry;
 use crate::lexer::{DiagnosticError, Location, lex_with_diagnostics};
@@ -100,7 +100,7 @@ fn duplicate_seed_directive_is_rejected_at_the_second_seed() {
 }
 
 #[test]
-fn duplicate_render_call_reports_end_of_input_after_the_first_render() {
+fn duplicate_render_directive_is_rejected_with_p005() {
     for (src, line, column) in [
         (
             "search synth\nnoise().write(o0)\nrender(o0)\nrender(o0)\n",
@@ -117,8 +117,8 @@ fn duplicate_render_call_reports_end_of_input_after_the_first_render() {
             2,
         ),
     ] {
-        let message = format!("Expected end of input at line {line} col {column}");
-        assert_failure(src, "P001", &message, line, column);
+        let message = format!("Duplicate render() directive at line {line} col {column}");
+        assert_failure(src, "P005", &message, line, column);
     }
 }
 
@@ -197,6 +197,73 @@ fn directives_after_render_report_end_of_input() {
         4,
         1,
     );
+}
+
+/// Without a `search` directive the program is refused at end of input
+/// (`parseProgram`'s `programSearchOrder` check), so the anchor is the EOF
+/// token: line 1 col 1 for an empty program, the last line for a comment-only
+/// one, and the line past the last statement otherwise.
+#[test]
+fn missing_search_directive_is_rejected_with_p004_at_end_of_input() {
+    let message = "Missing required 'search' directive. Every program must start with 'search <namespace>, ...' to specify namespace search order.";
+    for (src, line) in [
+        ("", 1),
+        ("\n\n", 3),
+        ("// only a comment\n", 2),
+        ("noise().write(o0)\nrender(o0)\n", 3),
+    ] {
+        assert_failure(src, "P004", message, line, 1);
+    }
+}
+
+/// `seed` before `search`, and `seed` after a chain statement, both report
+/// P011 at the `seed` token rather than at the offset one.
+#[test]
+fn misordered_seed_directive_is_rejected_with_p011_at_the_seed_token() {
+    assert_failure(
+        "seed 5\nsearch synth\nnoise().write(o0)\nrender(o0)\n",
+        "P011",
+        "'seed' directive must follow the search directive at line 1 col 1",
+        1,
+        1,
+    );
+    let err = parse_err("search synth\nnoise().write(o0)\nseed 5\nrender(o0)\n");
+    let diagnostic = err.diagnostic.as_deref().expect("diagnostic attached");
+    assert_eq!(diagnostic.code, "P011");
+    assert_eq!(
+        diagnostic.message,
+        "'seed' directive must appear before other statements at line 3 col 1"
+    );
+    assert_eq!(
+        diagnostic.location,
+        Some(Location {
+            line: 3.0,
+            column: 1.0,
+        })
+    );
+}
+
+/// One `search`, one `seed` and one `render(o0)` parse without diagnostics.
+#[test]
+fn single_search_seed_and_render_program_parses_cleanly() {
+    for src in [
+        "search synth\nseed 7\nnoise(seed: 1).write(o0)\nrender(o0)\n",
+        "search synth, mixer\nseed 0\nnoise(seed: 1).write(o0)\nrender(o0)\n",
+        "search synth, mixer\nseed 4294967295\nnoise(seed: 1).write(o0)\nrender(o0)\n",
+    ] {
+        let tokens = lex_with_diagnostics(src).expect("lex");
+        let program = parse_with_options(&tokens, &Registry::new(), &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{src:?}: {e}"));
+        assert_eq!(
+            program.get("render").get("name").as_str(),
+            Some("o0"),
+            "{src:?}"
+        );
+        assert!(
+            program.get("seed").is_truthy(),
+            "seed directive is recorded: {src:?}"
+        );
+    }
 }
 
 /// The same repeated-directive programs fail identically on every run.

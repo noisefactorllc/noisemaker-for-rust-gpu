@@ -1416,6 +1416,11 @@ impl<'a> Parser<'a> {
                 // Collect any trailing comments after render
                 let trailing = self.collect_comments();
                 trailing_comments.extend(trailing);
+                // A second render() is a duplicate directive (P005), not
+                // trailing text.
+                if self.peek()?.kind == TokenType::Render {
+                    self.consume_render(&mut render)?;
+                }
                 break;
             }
             let t = self.peek()?;

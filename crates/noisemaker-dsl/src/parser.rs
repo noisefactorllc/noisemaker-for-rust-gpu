@@ -2317,7 +2317,7 @@ impl<'a> Parser<'a> {
                 {
                     if positional
                         && !allow_mixed
-                        && !matches!(self.peek()?.lexeme.as_str(), "_id" | "_seed")
+                        && !matches!(self.peek()?.lexeme.as_str(), "_id" | "_seed" | "_drawOp")
                     {
                         let t = self.peek()?;
                         return Err(self.error_at(
@@ -2338,7 +2338,7 @@ impl<'a> Parser<'a> {
                         && self.peek()?.kind != TokenType::Eof
                         && kwargs
                             .keys()
-                            .any(|key| !matches!(key.as_str(), "_id" | "_seed"))
+                            .any(|key| !matches!(key.as_str(), "_id" | "_seed" | "_drawOp"))
                     {
                         let t = self.peek()?;
                         return Err(self.error_at(

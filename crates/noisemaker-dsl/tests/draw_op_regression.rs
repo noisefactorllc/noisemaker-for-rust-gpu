@@ -417,3 +417,45 @@ fn noises(src: &str) -> Vec<(Option<f64>, Option<String>)> {
         })
         .collect()
 }
+
+/// The mixed form the pinned engine's migration writes: positionals plus the
+/// `_drawOp:` directive. `_drawOp` is a call-site directive, not a keyword
+/// argument, so it must be admitted beside positionals exactly as `_seed` and
+/// `_id` are. Without that the program is refused as P007 `Cannot mix
+/// positional and keyword arguments` and no graph is produced.
+#[test]
+fn draw_op_beside_positional_arguments_is_not_a_mixed_call() {
+    let pairs = [
+        (
+            "noise(2, _drawOp: \"synth.noise\").write(o0)\nrender(o0)\n",
+            "noise(2).write(o0)\nrender(o0)\n",
+        ),
+        (
+            "noise(_drawOp: \"synth.noise\", 2).write(o0)\nrender(o0)\n",
+            "noise(2).write(o0)\nrender(o0)\n",
+        ),
+        (
+            "let f = noise(2)\nf(_drawOp: \"synth.noise\").write(o0)\nrender(o0)\n",
+            "let f = noise(2)\nf().write(o0)\nrender(o0)\n",
+        ),
+    ];
+    for (with_draw_op, without) in pairs {
+        let src = format!("{HEAD}{with_draw_op}");
+        let plain = format!("{HEAD}{without}");
+        assert_accepted(&src);
+        assert_eq!(all_passes(&src), all_passes(&plain), "for:\n{src}");
+        assert_no_draw_op(&src);
+    }
+    // The directive exemption must not widen into general keyword mixing: a
+    // real keyword beside a positional is still the reference's P007, which
+    // the parser throws rather than reporting as a diagnostic
+    // (`parity/stable-contracts.json`, `lang.mixedArguments`).
+    let mixed = format!("{HEAD}noise(2, octaves: 3).write(o0)\nrender(o0)\n");
+    let err = compile(&mixed, &registry())
+        .err()
+        .unwrap_or_else(|| panic!("mixed args compiled:\n{mixed}"));
+    assert_eq!(
+        err.to_string(),
+        "SyntaxError: Cannot mix positional and keyword arguments at line 3 col 10"
+    );
+}

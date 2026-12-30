@@ -461,3 +461,522 @@ fn subchain_arguments_allow_a_trailing_comma_and_report_one_duplicate_each() {
         .collect();
     assert_eq!(columns, [36.0, 47.0]);
 }
+
+/// An argument list is the DSL's object literal: `name: value` properties inside
+/// a call's `(...)`. These pin what such a literal accepts and what it cannot.
+#[test]
+fn argument_lists_carry_object_literal_values() {
+    // Empty: a call with no properties at all.
+    let ast = parse_src(&program("noise().write(o0)\n")).expect("an empty argument list parses");
+    let call = first_plan(&ast).get("chain").at(0).clone();
+    assert_eq!(call.get("type").as_str(), Some("Call"));
+    assert_eq!(len_of(&call, "args"), 0);
+    assert!(
+        call.get("kwargs").is_undefined(),
+        "an empty literal has no kwargs member at all"
+    );
+
+    // Single property, then several kinds of value in one list.
+    let ast = parse_src(&program("noise(seed: 4).write(o0)\n")).expect("one property parses");
+    assert_eq!(
+        number_of(
+            first_plan(&ast)
+                .get("chain")
+                .at(0)
+                .get("kwargs")
+                .get("seed")
+        ),
+        Some(4.0)
+    );
+
+    let ast = parse_src(&program(
+        "noise(seed: 1 + 2 * 3, scale: [1, 2], wrap: \"mirror\").write(o0)\n",
+    ))
+    .expect("arithmetic, array and string values parse");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    let keys: Vec<&str> = kwargs
+        .as_object()
+        .expect("kwargs is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["seed", "scale", "wrap"], "source order is kept");
+    assert_eq!(number_of(kwargs.get("seed")), Some(7.0), "folded");
+    assert_eq!(
+        kwargs.get("scale").get("type").as_str(),
+        Some("ArrayLiteral")
+    );
+    assert_eq!(len_of(kwargs.get("scale"), "elements"), 2);
+    assert_eq!(kwargs.get("wrap").get("value").as_str(), Some("mirror"));
+}
+
+#[test]
+fn nested_calls_are_nested_literals() {
+    let ast = parse_src(&program(
+        "noise(seed: noise(seed: 2, scale: [3]), wrap: noise()).write(o0)\n",
+    ))
+    .expect("a call as a value is a nested literal");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    let inner = kwargs.get("seed").clone();
+    assert_eq!(inner.get("type").as_str(), Some("Call"));
+    assert_eq!(number_of(inner.get("kwargs").get("seed")), Some(2.0));
+    assert_eq!(len_of(inner.get("kwargs").get("scale"), "elements"), 1);
+    let empty = kwargs.get("wrap").clone();
+    assert_eq!(empty.get("type").as_str(), Some("Call"));
+    assert_eq!(len_of(&empty, "args"), 0);
+    assert!(empty.get("kwargs").is_undefined(), "a nested empty literal");
+}
+
+#[test]
+fn object_literal_trailing_comma_and_its_limits() {
+    // One trailing comma: accepted, and it adds no property.
+    let ast = parse_src(&program("noise(seed: 1, scale: 2,).write(o0)\n"))
+        .expect("a trailing comma parses");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    assert_eq!(kwargs.as_object().map(|m| m.len()), Some(2));
+    assert_eq!(number_of(kwargs.get("scale")), Some(2.0));
+
+    // A nested literal takes one at either level.
+    let ast = parse_src(&program("noise(seed: noise(scale: 2,),).write(o0)\n"))
+        .expect("nested trailing commas parse");
+    let inner = first_plan(&ast)
+        .get("chain")
+        .at(0)
+        .get("kwargs")
+        .get("seed")
+        .clone();
+    assert_eq!(number_of(inner.get("kwargs").get("scale")), Some(2.0));
+
+    // Two in a row is an empty slot, not a trailing comma.
+    assert_eq!(
+        failure(&program("noise(seed: 1,,).write(o0)\n")),
+        (
+            "P001".to_owned(),
+            "Unexpected token COMMA at line 2 col 15".to_owned(),
+            Some(2.0),
+            Some(15.0)
+        )
+    );
+}
+
+#[test]
+fn prototype_and_dunder_keys_are_plain_own_properties() {
+    // Every `Object.prototype` member parses as an ordinary property and stays
+    // an own, enumerable key: `__proto__` does not become a prototype.
+    for key in [
+        "__proto__",
+        "constructor",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "prototype",
+    ] {
+        let src = program(&format!("noise({key}: 5).write(o0)\n"));
+        let ast = parse_src(&src).unwrap_or_else(|e| panic!("{key} should parse: {e:?}"));
+        let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+        assert_eq!(
+            kwargs
+                .as_object()
+                .expect("kwargs is an object")
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [key],
+            "{key} is stored as its own key"
+        );
+        assert_eq!(
+            number_of(kwargs.get(key)),
+            Some(5.0),
+            "{key} keeps its value"
+        );
+    }
+
+    // Last value wins, and a repeated key is stored once, in first-seen order.
+    let ast = parse_src(&program(
+        "noise(__proto__: 1, toString: 2, toString: 3, __proto__: 4).write(o0)\n",
+    ))
+    .expect("duplicate dunder keys parse");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    assert_eq!(
+        kwargs
+            .as_object()
+            .expect("kwargs is an object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["__proto__", "toString"]
+    );
+    assert_eq!(number_of(kwargs.get("__proto__")), Some(4.0));
+    assert_eq!(number_of(kwargs.get("toString")), Some(3.0));
+    // No inherited read: a key the literal never names is `undefined`.
+    assert!(kwargs.get("nope").is_undefined());
+    assert!(kwargs.get("constructor").is_undefined());
+}
+
+#[test]
+fn object_literal_brace_shape_errors_are_p001() {
+    // A brace where a property value belongs, and a brace inside an array
+    // element, leave the key without a value.
+    for (body, message, column) in [
+        (
+            "noise(seed: {a: 1}).write(o0)\n",
+            "Expected expression after '=' at line 2 col 13",
+            13.0,
+        ),
+        (
+            "noise(seed: {}).write(o0)\n",
+            "Expected expression after '=' at line 2 col 13",
+            13.0,
+        ),
+        (
+            "noise(seed: [{}]).write(o0)\n",
+            "Unexpected token LBRACE at line 2 col 14",
+            14.0,
+        ),
+        (
+            "let opts = {}\n",
+            "Expected expression after '=' at line 2 col 12",
+            12.0,
+        ),
+        (
+            "let opts = {a: 1}\n",
+            "Expected expression after '=' at line 2 col 12",
+            12.0,
+        ),
+        (
+            "let opts = {a: 1, b: {c: 2},}\n",
+            "Expected expression after '=' at line 2 col 12",
+            12.0,
+        ),
+    ] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P001".to_owned(),
+                message.to_owned(),
+                Some(2.0),
+                Some(column)
+            ),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn object_literal_name_and_separator_errors_are_p002_not_p001() {
+    // A non-IDENT property name and a missing `:` never enter the keyword
+    // branch, so the list stops right after `(`.
+    for (body, message, column) in [
+        ("noise(1: 2).write(o0)\n", "Expect ')' at line 2 col 8", 8.0),
+        (
+            "noise(\"s\": 1).write(o0)\n",
+            "Expect ')' at line 2 col 10",
+            10.0,
+        ),
+        (
+            "noise(seed 1).write(o0)\n",
+            "Expect ')' at line 2 col 12",
+            12.0,
+        ),
+    ] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P002".to_owned(),
+                message.to_owned(),
+                Some(2.0),
+                Some(column)
+            ),
+            "{body:?}"
+        );
+    }
+
+    // An unclosed `{` runs past the `)`, so the missing token is reported at the
+    // next line's first column; the brace itself is P001 first.
+    assert_eq!(
+        failure(&program("noise(seed: {a: 1).write(o0)\n")).0,
+        "P001",
+        "the brace is reported before the unbalanced paren"
+    );
+    assert_eq!(
+        failure(&program("noise(seed: 1\nnoise(scale: 2).write(o0)\n")),
+        (
+            "P002".to_owned(),
+            "Expect ')' at line 3 col 1".to_owned(),
+            Some(3.0),
+            Some(1.0)
+        )
+    );
+
+    // A duplicate key is never a shape error in the default mode.
+    let ast =
+        parse_src(&program("noise(seed: 1, seed: 2).write(o0)\n")).expect("a duplicate key parses");
+    assert_eq!(
+        number_of(
+            first_plan(&ast)
+                .get("chain")
+                .at(0)
+                .get("kwargs")
+                .get("seed")
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        failure(&program("noise(seed: 1, seed 2).write(o0)\n")).1,
+        "Cannot mix positional and keyword arguments at line 2 col 16"
+    );
+}
+
+#[test]
+fn object_literal_value_slot_errors_are_p001() {
+    // A colon where the property name belongs, a separator with no value, and
+    // a comma with no slot before it all fail inside the list, so they are P001
+    // at the offending token rather than the closing-parenthesis P002.
+    for (body, message, column) in [
+        ("noise(: 2).write(o0)\n", "Unexpected token COLON", 7.0),
+        ("noise(,seed: 1).write(o0)\n", "Unexpected token COMMA", 7.0),
+        (
+            "noise(seed: ).write(o0)\n",
+            "Expected expression after '='",
+            13.0,
+        ),
+    ] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P001".to_owned(),
+                format!("{message} at line 2 col {column}"),
+                Some(2.0),
+                Some(column)
+            ),
+            "{body:?}"
+        );
+    }
+
+    // An unclosed `{` in the value slot is reported at the brace, before the
+    // list's missing `)` is noticed, and the same holds at EOF.
+    for body in ["noise(seed: {a: 1).write(o0)\n", "noise(seed: {\n"] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P001".to_owned(),
+                "Expected expression after '=' at line 2 col 13".to_owned(),
+                Some(2.0),
+                Some(13.0)
+            ),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn object_literals_accept_comments_and_trailing_commas_around_repeats() {
+    // A trailing comma after a repeated key: the repeat still folds, and the
+    // comma adds no slot of its own.
+    let ast = parse_src(&program("noise(scale: 2, seed: 1, seed: 3,).write(o0)\n"))
+        .expect("a trailing comma after a repeat parses");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    assert_eq!(
+        kwargs
+            .as_object()
+            .expect("kwargs is an object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["scale", "seed"],
+        "the repeat keeps its first-seen slot"
+    );
+    assert_eq!(number_of(kwargs.get("seed")), Some(3.0));
+
+    // An array value keeps its own trailing comma, and the list adds one after.
+    let ast = parse_src(&program("noise(seed: [1, 2,],).write(o0)\n"))
+        .expect("trailing commas at both levels parse");
+    let seed = first_plan(&ast)
+        .get("chain")
+        .at(0)
+        .get("kwargs")
+        .get("seed")
+        .clone();
+    assert_eq!(len_of(&seed, "elements"), 2);
+
+    // A comment is whitespace on either side of the `:` and before `)`.
+    for (body, checks) in [
+        ("noise(seed: 1, /*c*/ ).write(o0)\n", 1usize),
+        ("noise(seed /*c*/: 1).write(o0)\n", 1usize),
+    ] {
+        let ast = parse_src(&program(body)).unwrap_or_else(|e| panic!("{body:?}: {e:?}"));
+        let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+        assert_eq!(
+            kwargs.as_object().map(|m| m.len()),
+            Some(checks),
+            "{body:?}"
+        );
+        assert_eq!(number_of(kwargs.get("seed")), Some(1.0), "{body:?}");
+    }
+}
+
+/// A property name must be an `IDENT` token followed by `:`. Words the lexer
+/// leaves as identifiers are legal keys even when they read like keywords;
+/// a dedicated keyword token is not, and is reported as P001.
+#[test]
+fn object_literal_property_names_are_identifier_tokens() {
+    for key in [
+        "while", "null", "type", "part", "maybe", "synth", "func", "_",
+    ] {
+        let src = program(&format!("noise({key}: 1).write(o0)\n"));
+        let ast = parse_src(&src).unwrap_or_else(|e| panic!("{key} should be a key: {e:?}"));
+        let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+        assert_eq!(
+            kwargs
+                .as_object()
+                .expect("kwargs is an object")
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [key],
+            "{key} is a property key"
+        );
+        assert_eq!(
+            number_of(kwargs.get(key)),
+            Some(1.0),
+            "{key} keeps its value"
+        );
+    }
+
+    // Each of these lexes to its own keyword token, so the list never opens a
+    // property and the keyword itself is the unexpected token.
+    for (key, token) in [
+        ("search", "SEARCH"),
+        ("render", "RENDER"),
+        ("elif", "ELIF"),
+        ("else", "ELSE"),
+        ("let", "LET"),
+        ("if", "IF"),
+    ] {
+        assert_eq!(
+            failure(&program(&format!("noise({key}: 1).write(o0)\n"))),
+            (
+                "P001".to_owned(),
+                format!("Unexpected token {token} at line 2 col 7"),
+                Some(2.0),
+                Some(7.0)
+            ),
+            "{key} is not an IDENT property name"
+        );
+    }
+
+    // `true` is a value token rather than an identifier: it is read as a
+    // positional argument and the list stops at the `:`.
+    assert_eq!(
+        failure(&program("noise(true: 1).write(o0)\n")),
+        (
+            "P002".to_owned(),
+            "Expect ')' at line 2 col 11".to_owned(),
+            Some(2.0),
+            Some(11.0)
+        )
+    );
+
+    // Nor is a number or a string a property name.
+    for (body, column) in [
+        ("noise(1: 2).write(o0)\n", 8.0),
+        ("noise(\"s\": 1).write(o0)\n", 10.0),
+    ] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P002".to_owned(),
+                format!("Expect ')' at line 2 col {}", column as i64),
+                Some(2.0),
+                Some(column)
+            ),
+            "{body:?}"
+        );
+    }
+}
+
+/// A `{` that opens a body and is never closed reports P001 at the EOF that
+/// stands where the body's next statement belongs.
+#[test]
+fn unclosed_object_brace_is_p001() {
+    for body in ["if (1) {\n", "part p {\n", "maybe(1) { noise(seed: 1,)\n"] {
+        assert_eq!(
+            failure(&program(body)),
+            (
+                "P001".to_owned(),
+                "Expected identifier at line 4 col 1".to_owned(),
+                Some(4.0),
+                Some(1.0)
+            ),
+            "{body:?}"
+        );
+    }
+
+    // In a value slot the brace is rejected before the body is read, so an
+    // unclosed one is still reported at the brace itself.
+    assert_eq!(
+        failure(&program("noise(seed: {a: 1\n")),
+        (
+            "P001".to_owned(),
+            "Expected expression after '=' at line 2 col 13".to_owned(),
+            Some(2.0),
+            Some(13.0)
+        )
+    );
+}
+
+/// A key with no `:` and a `:` with no value fail differently: the first never
+/// opens a property, the second opens one that has no value.
+#[test]
+fn object_literal_separator_and_value_slots_are_required() {
+    assert_eq!(
+        failure(&program("noise(seed 1).write(o0)\n")),
+        (
+            "P002".to_owned(),
+            "Expect ')' at line 2 col 12".to_owned(),
+            Some(2.0),
+            Some(12.0)
+        ),
+        "no `:` leaves a positional argument and a stray token"
+    );
+    assert_eq!(
+        failure(&program("noise(seed: ).write(o0)\n")),
+        (
+            "P001".to_owned(),
+            "Expected expression after '=' at line 2 col 13".to_owned(),
+            Some(2.0),
+            Some(13.0)
+        )
+    );
+    assert_eq!(
+        failure(&program("noise(seed: 1\n")),
+        (
+            "P002".to_owned(),
+            "Expect ')' at line 3 col 1".to_owned(),
+            Some(3.0),
+            Some(1.0)
+        ),
+        "an unclosed list is blamed on the next line's first column"
+    );
+}
+
+/// A comment is whitespace at every seam of a property, and a property needs
+/// no whitespace at all.
+#[test]
+fn object_literal_properties_tolerate_comments_and_tight_spacing() {
+    let ast = parse_src(&program("noise(/*a*/seed/*b*/:/*c*/1/*d*/).write(o0)\n"))
+        .expect("comments around a property parse");
+    let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+    assert_eq!(number_of(kwargs.get("seed")), Some(1.0));
+
+    for body in [
+        "noise(seed:1,scale:2).write(o0)\n",
+        "noise(seed:1,scale:2,).write(o0)\n",
+    ] {
+        let ast = parse_src(&program(body)).unwrap_or_else(|e| panic!("{body:?}: {e:?}"));
+        let kwargs = first_plan(&ast).get("chain").at(0).get("kwargs").clone();
+        assert_eq!(number_of(kwargs.get("seed")), Some(1.0), "{body:?}");
+        assert_eq!(number_of(kwargs.get("scale")), Some(2.0), "{body:?}");
+        assert_eq!(kwargs.as_object().map(|m| m.len()), Some(2), "{body:?}");
+    }
+}

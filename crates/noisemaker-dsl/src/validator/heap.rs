@@ -596,4 +596,257 @@ mod tests {
         );
         assert_eq!(utf16_prefix("ab😀", 3), "ab\u{FFFD}");
     }
+
+    #[test]
+    fn set_property_errors_match_v8() {
+        let err = V::Num(5.0).set("x", V::Num(1.0)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot create property 'x' on number '5'"
+        );
+        let err = V::str("").set("x", V::Num(1.0)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot create property 'x' on string ''"
+        );
+        let err = V::Null.set("x", V::Num(1.0)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot set properties of null (setting 'x')"
+        );
+        let err = V::Undefined.set("x", V::Num(1.0)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot set properties of undefined (setting 'x')"
+        );
+        assert!(V::Bool(true).set("x", V::Num(1.0)).is_err());
+        // Strict-mode assignment to a primitive fails; to a function is ignored.
+        assert!(V::Func(Rc::from("f")).set("x", V::Num(1.0)).is_ok());
+    }
+
+    #[test]
+    fn property_order_follows_js() {
+        let o = V::new_object();
+        for k in ["2", "0", "10", "1", "01"] {
+            o.set(k, V::Num(1.0)).unwrap();
+        }
+        assert_eq!(
+            o.to_value().to_json().unwrap(),
+            r#"{"0":1,"1":1,"2":1,"10":1,"01":1}"#
+        );
+        // `delete o["0"]; o["0"] = 2` re-inserts it in index order, not at the end.
+        if let V::Obj(inner) = &o {
+            inner.borrow_mut().remove("0");
+        }
+        o.set("0", V::Num(2.0)).unwrap();
+        assert_eq!(
+            o.to_value().to_json().unwrap(),
+            r#"{"0":2,"1":1,"2":1,"10":1,"01":1}"#
+        );
+        // Array-index keys precede string keys even when inserted last.
+        o.set("b", V::Num(3.0)).unwrap();
+        o.set("3", V::Num(4.0)).unwrap();
+        assert_eq!(
+            o.to_value().to_json().unwrap(),
+            r#"{"0":2,"1":1,"2":1,"3":4,"10":1,"01":1,"b":3}"#
+        );
+    }
+
+    #[test]
+    fn array_index_boundary() {
+        // The largest canonical index is u32::MAX - 1; u32::MAX itself is not one.
+        assert!(is_array_index("4294967294"));
+        assert!(!is_array_index("4294967295"));
+        assert!(!is_array_index("9999999999"));
+        assert!(!is_array_index("01"));
+        assert!(!is_array_index(""));
+
+        let a = V::array_from(vec![V::Num(1.0)]);
+        a.set("2", V::str("x")).unwrap();
+        assert!(a.has_own("0"));
+        // The `Vec` cannot tell a hole from an element holding `undefined`, so an
+        // in-range index answers as an own property (V8: `false` for a hole).
+        assert!(a.has_own("1"));
+        assert!(!a.has_own("3"), "an index at the length is not own");
+        assert_eq!(a.get("length").unwrap().to_number(), 3.0);
+        assert!(a.get("1").unwrap().is_undefined());
+        // A hole serializes as `null`, as `JSON.stringify` does for sparsely
+        // assigned elements.
+        assert_eq!(a.to_value().to_json().unwrap(), r#"[1,null,"x"]"#);
+        // `length` and any other non-index key never serialize.
+        a.set("length", V::Num(0.0)).unwrap();
+        a.set("extra", V::Num(9.0)).unwrap();
+        assert_eq!(a.get("length").unwrap().to_number(), 3.0);
+        assert_eq!(a.to_value().to_json().unwrap(), r#"[1,null,"x"]"#);
+        // The maximum index is not an index: setting it neither grows nor allocates.
+        a.set("4294967295", V::Num(1.0)).unwrap();
+        assert_eq!(a.get("length").unwrap().to_number(), 3.0);
+        // Reading past the end is `undefined`, not an error.
+        assert!(a.get("4294967295").unwrap().is_undefined());
+    }
+
+    #[test]
+    fn string_conversion_boundaries() {
+        let arr = V::array_from(vec![
+            V::Null,
+            V::Num(1.0),
+            V::array_from(vec![V::Num(2.0), V::Num(3.0)]),
+        ]);
+        assert_eq!(arr.to_js_string(), ",1,2,3");
+        assert_eq!(V::array_from(vec![V::Num(5.0)]).to_number(), 5.0);
+        assert_eq!(V::array_from(vec![]).to_number(), 0.0);
+        assert_eq!(V::new_object().to_js_string(), "[object Object]");
+        assert!(V::new_object().to_number().is_nan());
+        assert_eq!(V::Num(f64::NAN).to_js_string(), "NaN");
+        assert_eq!(V::Num(-0.0).to_js_string(), "0");
+        assert_eq!(V::Num(f64::INFINITY).to_js_string(), "Infinity");
+        assert_eq!(V::Null.to_number(), 0.0);
+        assert_eq!(V::Bool(true).to_number(), 1.0);
+        assert!(V::Undefined.to_number().is_nan());
+        assert_eq!(V::str(" 0x1f ").to_number(), 31.0);
+        assert_eq!(V::str("").to_number(), 0.0);
+    }
+
+    #[test]
+    fn strict_equality_boundaries() {
+        assert!(V::Num(0.0).strict_equals(&V::Num(-0.0)));
+        assert!(!V::Num(f64::NAN).strict_equals(&V::Num(f64::NAN)));
+        assert!(!V::Num(1.0).strict_equals(&V::str("1")));
+        assert!(!V::Null.strict_equals(&V::Undefined));
+        assert!(!V::Null.strict_equals(&V::Num(0.0)));
+        let o = V::new_object();
+        assert!(o.strict_equals(&o.clone()));
+        assert!(!o.strict_equals(&V::new_object()));
+        assert!(V::str("a").strict_equals(&V::str("a")));
+        assert!(!V::Bool(false).strict_equals(&V::Num(0.0)));
+    }
+
+    #[test]
+    fn truthiness_and_relational_boundaries() {
+        assert!(!V::Num(0.0).truthy());
+        assert!(!V::Num(-0.0).truthy());
+        assert!(!V::Num(f64::NAN).truthy());
+        assert!(!V::str("").truthy());
+        assert!(V::array_from(vec![]).truthy());
+        assert!(V::new_object().truthy());
+        // NaN compares false against every bound.
+        assert!(!less_than(&V::Num(f64::NAN), f64::INFINITY));
+        assert!(!greater_than(&V::Num(f64::NAN), f64::NEG_INFINITY));
+        assert!(less_than(&V::Null, 1.0));
+        assert!(!greater_than(&V::Null, 0.0));
+    }
+
+    #[test]
+    fn slice_boundaries() {
+        let s = V::str("ab😀");
+        assert_eq!(s.slice("s", Some(0)).unwrap().to_js_string(), "");
+        assert_eq!(s.slice("s", Some(2)).unwrap().to_js_string(), "ab");
+        assert_eq!(s.slice("s", Some(3)).unwrap().to_js_string(), "ab\u{FFFD}");
+        // An end past the length is clamped, as `String.prototype.slice` does.
+        assert_eq!(s.slice("s", Some(99)).unwrap().to_js_string(), "ab😀");
+        assert_eq!(s.slice("s", None).unwrap().to_js_string(), "ab😀");
+
+        let a = V::array_from(vec![V::Num(1.0), V::Num(2.0)]);
+        assert_eq!(
+            a.slice("a", Some(9)).unwrap().to_value().to_json().unwrap(),
+            "[1,2]"
+        );
+        assert_eq!(
+            a.slice("a", Some(1)).unwrap().to_value().to_json().unwrap(),
+            "[1]"
+        );
+        assert_eq!(
+            a.slice("a", None).unwrap().to_value().to_json().unwrap(),
+            "[1,2]"
+        );
+
+        let err = V::Num(5.0).slice("5", Some(0)).unwrap_err();
+        assert_eq!(err.to_string(), "TypeError: 5.slice is not a function");
+        let err = V::Undefined.slice("x", None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot read properties of undefined (reading 'slice')"
+        );
+        let err = V::Null.slice("x", Some(1)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TypeError: Cannot read properties of null (reading 'slice')"
+        );
+    }
+
+    #[test]
+    fn utf16_addressing_edges() {
+        let s = V::str("😀a");
+        assert_eq!(utf16_len("😀a"), 3);
+        // An index inside a surrogate pair reads a lone surrogate, which a Rust
+        // string cannot hold; the replacement character stands in for it.
+        assert_eq!(s.get("1").unwrap().to_js_string(), "\u{FFFD}");
+        assert_eq!(s.get("2").unwrap().to_js_string(), "a");
+        assert!(s.get("3").unwrap().is_undefined());
+        assert!(s.has_own("2"));
+        assert!(!s.has_own("3"));
+        assert!(V::new_object().get("4294967295").unwrap().is_undefined());
+    }
+
+    #[test]
+    fn json_clone_drops_functions_and_hidden_members() {
+        let inner = V::object_from(vec![("keep", V::Num(1.0))]);
+        let top = V::object_from(vec![
+            ("fn", V::Func(Rc::from("f"))),
+            (
+                "arr",
+                V::array_from(vec![V::Func(Rc::from("g")), V::Num(1.0)]),
+            ),
+            ("obj", inner.clone()),
+        ]);
+        top.define_hidden("h", V::Num(7.0));
+        let c = top.json_clone();
+        assert_eq!(
+            c.to_value().to_json().unwrap(),
+            r#"{"arr":[null,1],"obj":{"keep":1}}"#
+        );
+        assert!(!c.has_own("fn"));
+        assert!(!c.has_own("h"), "non-enumerable members are not cloned");
+        // The clone is a fresh graph: the original keeps the hidden member.
+        assert!(top.has_own("h"));
+        assert!(V::Undefined.json_clone().is_undefined());
+    }
+
+    #[test]
+    fn hidden_members_read_but_do_not_enumerate() {
+        let o = V::object_from(vec![("a", V::Num(1.0))]);
+        o.define_hidden("h", V::Num(2.0));
+        assert!(o.has_own("h"));
+        assert_eq!(o.get("h").unwrap().to_number(), 2.0);
+        assert!(!o.spread().has_own("h"));
+        assert_eq!(o.to_value().to_json().unwrap(), r#"{"a":1}"#);
+        // A later assignment updates the hidden slot in place and keeps it hidden.
+        o.set("h", V::Num(3.0)).unwrap();
+        assert!(o.has_own("h"));
+        assert_eq!(o.get("h").unwrap().to_number(), 3.0);
+        assert_eq!(o.to_value().to_json().unwrap(), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn spread_and_get_opt_boundaries() {
+        let spread = V::array_from(vec![V::Num(1.0), V::Undefined]).spread();
+        // `undefined` stays a member (`{...}` keeps it) and serialization drops it,
+        // as V8 gives `{"0":1}` for `JSON.stringify({...[1, undefined]})`.
+        assert!(spread.has_own("1"));
+        assert_eq!(spread.to_value().to_json().unwrap(), r#"{"0":1}"#);
+        assert_eq!(
+            V::str("ab").spread().to_value().to_json().unwrap(),
+            r#"{"0":"a","1":"b"}"#
+        );
+        assert_eq!(V::Num(1.0).spread().to_value().to_json().unwrap(), "{}");
+        assert!(V::Null.get_opt("x").is_undefined());
+        assert!(V::Undefined.get_opt("x").is_undefined());
+        assert!(V::new_object().get_opt("missing").is_undefined());
+        assert_eq!(
+            V::new_object().get("__proto__").unwrap().type_of(),
+            "object"
+        );
+        assert_eq!(V::Null.type_of(), "object");
+        assert_eq!(V::Undefined.type_of(), "undefined");
+    }
 }

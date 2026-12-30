@@ -1383,4 +1383,171 @@ process.stdout.write(JSON.stringify({{ hashes: sources.map(hashSource), formatte
             "the authored `_seed: 4` draw {authored} moved with the program seed: {after:?}"
         );
     }
+
+    // ---- edge cases and boundaries -------------------------------------------
+
+    /// `hashSource` counts UTF-16 code units and truncates to a signed 32-bit
+    /// integer: an astral character contributes its surrogate pair, and a
+    /// NUL-only source hashes to `"0"` exactly like the empty one.
+    #[test]
+    fn hash_source_counts_utf16_units_and_wraps_signed() {
+        assert_eq!(hash_source("\u{0}"), "0");
+        assert_eq!(hash_source("\u{FFFF}\u{10000}"), "12jt4v");
+        assert_eq!(hash_source("\u{1F600}"), "11zz7");
+        assert_eq!(hash_source("a"), "2p");
+        assert_eq!(hash_source("A"), "1t");
+        assert_eq!(hash_source(&"x".repeat(1000)), "-sdbd34");
+    }
+
+    /// `formatError` on falsy, empty and non-string payloads: every branch has
+    /// a fallback, and none of them panics on a missing member.
+    #[test]
+    fn format_error_handles_falsy_and_non_string_payloads() {
+        assert_eq!(format_error(&JsError::Thrown(Value::Null)), "null");
+        assert_eq!(
+            format_error(&JsError::Thrown(Value::Undefined)),
+            "undefined"
+        );
+        let warnings = crate::js!({
+            "code": "ERR_COMPILATION_FAILED",
+            "diagnostics": [{"severity": "warning", "message": "w"}]
+        });
+        assert_eq!(
+            format_error(&JsError::Thrown(warnings)),
+            "Unknown compilation error"
+        );
+        let located = crate::js!({
+            "code": "ERR_COMPILATION_FAILED",
+            "diagnostics": [{"severity": "error", "location": {"line": 0, "column": 0}}]
+        });
+        assert_eq!(
+            format_error(&JsError::Thrown(located)),
+            "Unknown error (line 0, col 0)"
+        );
+        let empty = crate::js!({"code": "ERR_EXPANSION_FAILED", "errors": []});
+        assert_eq!(format_error(&JsError::Thrown(empty)), "");
+        let missing = crate::js!({"code": "ERR_SHADER_COMPILE"});
+        assert_eq!(
+            format_error(&JsError::Thrown(missing)),
+            "Shader compile error"
+        );
+        assert_eq!(
+            format_error(&JsError::Error {
+                name: "Error".into(),
+                message: String::new(),
+            }),
+            "{}"
+        );
+    }
+
+    /// `normalizeGraph` drops `compiledAt` and the four shader source members of
+    /// each program, and tolerates a missing, string or scalar `programs`.
+    #[test]
+    fn normalize_graph_keeps_only_non_shader_program_members() {
+        let graph = crate::js!({
+            "compiledAt": 7,
+            "programs": {
+                "p": {"glsl": "g", "wgsl": "w", "vertex": "v", "fragment": "f", "stage": "main"}
+            }
+        });
+        assert_eq!(
+            normalize_graph(&graph).to_json().unwrap(),
+            r#"{"programs":{"p":{"stage":"main"}}}"#
+        );
+        assert_eq!(
+            normalize_graph(&Value::Null).to_json().unwrap(),
+            r#"{"programs":{}}"#
+        );
+        let text = crate::js!({"programs": "ab"});
+        assert_eq!(
+            normalize_graph(&text).to_json().unwrap(),
+            r#"{"programs":{"0":{"0":"a"},"1":{"0":"b"}}}"#
+        );
+        let scalar = crate::js!({"programs": {"p": 5}});
+        assert_eq!(
+            normalize_graph(&scalar).to_json().unwrap(),
+            r#"{"programs":{"p":{}}}"#
+        );
+    }
+
+    /// `extractTextureSpecs`: falsy dimensions fall back to `'screen'`, a 3D
+    /// spec takes its depth from `depth` then `width` then 64, and the 2D
+    /// `mipmaps`/`persistent` policies survive `false` while a 3D spec drops
+    /// them.
+    #[test]
+    fn texture_specs_default_falsy_dimensions_and_3d_depth() {
+        let declared = crate::js!({
+            "flat": {"width": 0, "height": "", "format": null},
+            "cube": {"is3D": true, "width": 128},
+            "cube_undimensioned": {"is3D": true},
+            "pinned": {"mipmaps": false, "persistent": false, "filter": "linear"}
+        });
+        let declared = declared.as_object().cloned().expect("object");
+        let specs = extract_texture_specs(&[], &CompileOptions::default(), &declared).unwrap();
+        let json = |k: &str| specs.get_or_undefined(k).to_json().unwrap();
+        assert_eq!(
+            json("flat"),
+            r#"{"width":"screen","height":"screen","format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}"#
+        );
+        assert_eq!(
+            json("cube"),
+            r#"{"width":128,"height":"screen","format":"rgba16f","usage":["storage","sample","copySrc","copyDst"],"depth":128,"is3D":true}"#
+        );
+        assert_eq!(
+            json("cube_undimensioned"),
+            r#"{"width":"screen","height":"screen","format":"rgba16f","usage":["storage","sample","copySrc","copyDst"],"depth":64,"is3D":true}"#
+        );
+        assert_eq!(
+            json("pinned"),
+            r#"{"width":"screen","height":"screen","format":"rgba16f","usage":["render","sample","copySrc","copyDst"],"mipmaps":false,"persistent":false}"#
+        );
+    }
+
+    /// `extractTextureSpecs` over pass outputs and storage targets: declared
+    /// specs win, `global_` surfaces and non-string ids are skipped, and a
+    /// storage target joins an existing `usage` exactly once.
+    #[test]
+    fn texture_specs_scan_pass_outputs_and_storage_targets() {
+        let declared = crate::js!({"declared": {"width": 32}});
+        let declared = declared.as_object().cloned().expect("object");
+        let passes = vec![
+            crate::js!({"outputs": ["o0", "global_x", "declared", 7]}),
+            crate::js!({"storageTextures": ["o0", "o0", "s1", "global_y"], "outputs": ["o0"]}),
+        ];
+        let specs = extract_texture_specs(&passes, &CompileOptions::default(), &declared).unwrap();
+        assert_eq!(
+            specs.get_or_undefined("declared").to_json().unwrap(),
+            r#"{"width":32,"height":"screen","format":"rgba16f","usage":["render","sample","copySrc","copyDst"]}"#
+        );
+        assert_eq!(
+            specs.get_or_undefined("o0").to_json().unwrap(),
+            r#"{"width":"screen","height":"screen","format":"rgba16f","usage":["render","sample","copySrc","copyDst","storage"]}"#
+        );
+        assert_eq!(
+            specs.get_or_undefined("s1").to_json().unwrap(),
+            r#"{"width":"screen","height":"screen","format":"rgba16f","usage":["render","sample","storage","copySrc","copyDst"]}"#
+        );
+        assert!(!specs.contains_key("global_x"));
+        assert!(!specs.contains_key("global_y"));
+        assert_eq!(specs.keys().collect::<Vec<_>>(), ["declared", "o0", "s1"]);
+    }
+
+    /// `compileGraph` rejects a whitespace-only source with the same missing
+    /// `search` diagnostic as the empty one, and pins its id to `hashSource`.
+    #[test]
+    fn compile_graph_requires_search_directive_and_hashes_its_source() {
+        let registry = Registry::with_catalog();
+        for src in ["", "   \n\n\t"] {
+            let err = compile_graph(src, &registry, &CompileOptions::default()).unwrap_err();
+            let message = format!("{err:?}");
+            assert!(
+                message.contains("Missing required 'search' directive"),
+                "{src:?} gave {message}"
+            );
+        }
+        let src = "search synth\nnoise(seed: 1).write(o0)\nrender(o0)\n";
+        let graph = compile_graph(src, &registry, &CompileOptions::default()).unwrap();
+        assert_eq!(graph.get("id").as_str(), Some(hash_source(src).as_str()));
+        assert_eq!(graph.get("source").as_str(), Some(src));
+    }
 }

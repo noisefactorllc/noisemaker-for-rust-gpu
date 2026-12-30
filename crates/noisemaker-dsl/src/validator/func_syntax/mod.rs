@@ -4979,6 +4979,11 @@ mod tests {
         )
     }
 
+    /// The body itself, in statement position (no `return` wrapper).
+    fn valid_stmts(src: &str) -> bool {
+        matches!(check_function_body("state", src), FuncSyntax::Valid)
+    }
+
     #[test]
     fn expressions() {
         assert!(valid("time * 4"));
@@ -5018,6 +5023,198 @@ mod tests {
         assert!(!valid(&format!("(({})=>1)", params(65526))));
         // A parenthesized sequence has no such limit.
         assert!(valid(&format!("({})", args(70000))));
+    }
+
+    #[test]
+    fn duplicate_parameters_depend_on_sloppiness_and_simplicity() {
+        // Sloppy, simple parameter lists may repeat a name.
+        assert!(valid("(function(a,a){})"));
+        assert!(valid("(function(a,a){ var a })"));
+        assert!(!valid("(function(a,a){\"use strict\"})"));
+        assert!(!valid("(function(a,a){ \"use strict\" })"));
+        // An arrow or a non-simple list never allows a repeat.
+        assert!(!valid("((a,a)=>1)"));
+        assert!(!valid("((a,a)=>{})"));
+        assert!(!valid("(function(a=1,a){})"));
+        assert!(!valid("(function({a},a){})"));
+        assert!(!valid("(function(a,a=1){})"));
+        assert!(!valid("(function(a,a,...b){})"));
+        assert!(valid("(function(a,...b){})"));
+        assert!(!valid("(function(...a,b){})"));
+        // `use strict` after a non-simple parameter list is an error of its own.
+        assert!(!valid("(function(a=1){\"use strict\"})"));
+        assert!(!valid("(function(...a){\"use strict\"})"));
+        assert!(!valid("(function([a]){\"use strict\"})"));
+        // Strict-mode reserved words are only binding errors once strict.
+        assert!(valid("(function(eval){})"));
+        assert!(valid("(function(arguments){})"));
+    }
+
+    #[test]
+    fn strict_only_binding_errors() {
+        for name in ["eval", "arguments", "yield", "static", "let", "implements"] {
+            assert!(valid(&format!("(function({name}){{}})")), "{name}");
+            assert!(
+                !valid(&format!("(function({name}){{\"use strict\"}})")),
+                "{name}"
+            );
+        }
+        // A `\u`-escaped spelling is the same binding.
+        assert!(!valid("(function(\\u0065val){\"use strict\"})"));
+        assert!(!valid("(function(e\\u0076al){\"use strict\"})"));
+        // An arrow body without braces takes no directive.
+        assert!(valid("((eval)=>\"use strict\")"));
+    }
+
+    #[test]
+    fn directive_prologue_rules() {
+        assert!(!valid_stmts("\"use strict\"; with(x){}"));
+        assert!(!valid_stmts("\"a\"; \"use strict\"; with(x){}"));
+        // An escaped spelling is not the directive.
+        assert!(valid_stmts("\"use\\x20strict\"; with(x){}"));
+        // A parenthesised string is not a directive.
+        assert!(valid_stmts("(\"use strict\"); with(x){}"));
+        assert!(!valid_stmts("\"\\01\"; \"use strict\";"));
+        assert!(!valid_stmts("\"use strict\"; \"\\01\";"));
+        // Strictness does not leak in or out of a nested function body.
+        assert!(!valid_stmts("\"use strict\"; (function(){ with(x){} })"));
+        assert!(valid_stmts("(function(){ \"use strict\"; }) ; with(x){}"));
+    }
+
+    #[test]
+    fn method_arity_and_class_elements() {
+        assert!(!valid("class C { get x(a){} }"));
+        assert!(!valid("class C { set x(){} }"));
+        assert!(!valid("class C { set x(a,b){} }"));
+        assert!(!valid("class C { set x(...a){} }"));
+        assert!(valid("class C { get x(){} set x(v){} }"));
+        assert!(!valid("class C { m(a,a){} }"));
+        assert!(!valid("class C { constructor(a,a){} }"));
+        assert!(!valid("({ m(a,a){} })"));
+        assert!(!valid("({ get x(a){} })"));
+        assert!(valid("({ get a(){}, set a(v){} })"));
+        assert!(valid("({ get a(){}, get a(){} })"));
+        // Duplicate keys are allowed; duplicate `__proto__` data properties are not.
+        assert!(valid("({a:1,a:2})"));
+        assert!(!valid("({__proto__:1,__proto__:2})"));
+        assert!(!valid("({__proto__:1,\"__proto__\":2})"));
+        assert!(valid("({__proto__(){},__proto__:1})"));
+    }
+
+    #[test]
+    fn class_initializer_and_super_rules() {
+        assert!(valid("class C { static { } }"));
+        assert!(!valid("class C { static { return } }"));
+        assert!(!valid("class C { static { await } }"));
+        assert!(valid("class C { x = 1; static { return } }"));
+        assert!(!valid("class C { static { #a; } }"));
+        assert!(valid("class C { #a; m(){ return this.#a } }"));
+        assert!(!valid("class C { m(){ return this.#b } }"));
+        assert!(valid("class C extends D { constructor(){ super() } }"));
+        assert!(!valid("class C { constructor(){ super() } }"));
+        assert!(!valid("class C { m(){ super() } }"));
+        assert!(valid("class C { static m(){ super.x } }"));
+        assert!(!valid("super.x"));
+        assert!(valid("new.target"));
+    }
+
+    #[test]
+    fn statement_and_scope_errors() {
+        // Annex B allows a bare function declaration as an if/else body.
+        assert!(valid_stmts("label: function f(){}"));
+        assert!(valid_stmts("if (1) function f(){}"));
+        assert!(!valid_stmts("while(0) function f(){}"));
+        assert!(!valid_stmts("while(1) let x = 1"));
+        assert!(valid_stmts("while(1) ;"));
+        assert!(!valid_stmts("break"));
+        assert!(!valid_stmts("continue"));
+        assert!(!valid_stmts("break x"));
+        assert!(valid_stmts("x: while(0) break x"));
+        assert!(valid_stmts("x: while(0) continue x"));
+        assert!(!valid_stmts("try{}"));
+        assert!(valid_stmts("try{}catch{}"));
+        assert!(valid_stmts("try{}finally{}"));
+        assert!(valid_stmts("try{}catch{}finally{}"));
+        assert!(valid_stmts("try{}catch([a,b]){}"));
+        assert!(!valid_stmts("try{}catch({a} = 1){}"));
+        assert!(!valid_stmts("let x; let x;"));
+        assert!(valid_stmts("var x; var x;"));
+        assert!(!valid_stmts("let x; var x;"));
+        assert!(!valid_stmts("function f(){} let f"));
+        assert!(valid_stmts("return 1"));
+        assert!(!valid_stmts("throw"));
+        assert!(valid_stmts("do ; while(0) 1"));
+        assert!(!valid_stmts("const x"));
+        assert!(valid_stmts("using x = y"));
+        assert!(!valid_stmts("await using x = y"));
+        assert!(valid_stmts("for (using x of y) ;"));
+        assert!(!valid_stmts("for (x.async of y) ;"));
+        assert!(!valid_stmts("async function f(){ await }"));
+        assert!(!valid_stmts("() => await 1"));
+        assert!(valid_stmts("async () => await 1"));
+        assert!(!valid_stmts("() => {} ? a : b"));
+        assert!(valid_stmts("c ? a : () => {} ? b : d"));
+    }
+
+    #[test]
+    fn malformed_lexical_input() {
+        assert!(!valid("\"abc"));
+        assert!(!valid("/* unterminated"));
+        assert!(!valid("`abc"));
+        assert!(!valid("/re"));
+        assert!(!valid("/a/gg"));
+        assert!(!valid("/a(/u"));
+        assert!(!valid("#x"));
+        assert!(!valid("#!/usr/bin/env node"));
+        assert!(!valid("\\u{1F600} = 1"));
+        assert!(valid_stmts("let\n[a] = 1"));
+        assert!(!valid("async\n() => 1"));
+        assert!(valid("continu"));
+        // Numeric literal boundaries.
+        assert!(valid("1_0"));
+        assert!(!valid("1_"));
+        assert!(!valid("0x_1"));
+        assert!(valid("08"));
+        assert!(!valid("0_1"));
+        assert!(!valid("1.0e"));
+        assert!(!valid("1e"));
+        assert!(valid(".5"));
+        assert!(valid("5."));
+        assert!(valid("1n"));
+        assert!(!valid("1.5n"));
+        assert!(!valid("0b12"));
+        assert!(!valid("0o8"));
+        // A bad escape is fatal only in an untagged template.
+        assert!(valid("f`\\u{`"));
+        assert!(!valid("`\\u{`"));
+        assert!(!valid("`\\8`"));
+        assert!(valid("f`\\ud800`"));
+        assert!(valid("`\\ud800`")); // lone surrogate escape is fine
+    }
+
+    #[test]
+    fn depth_boundaries_are_exact() {
+        // Each construct's decided/undecided boundary, measured unit by unit.
+        let paren = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        assert!(matches!(verdict(&paren(81)), FuncSyntax::Valid));
+        assert!(matches!(verdict(&paren(82)), FuncSyntax::Undecidable(_)));
+        let member = |n: usize| format!("a{}", ".b".repeat(n));
+        assert!(matches!(verdict(&member(244)), FuncSyntax::Valid));
+        assert!(matches!(verdict(&member(245)), FuncSyntax::Undecidable(_)));
+        let block = |n: usize| format!("{}{}", "{".repeat(n), "}".repeat(n));
+        assert!(valid_stmts(&block(250)));
+        assert!(!matches!(
+            check_function_body("state", &block(251)),
+            FuncSyntax::Valid
+        ));
+        let arrow = |n: usize| format!("{}a{}", "()=>(".repeat(n), ")".repeat(n));
+        assert!(matches!(verdict(&arrow(40)), FuncSyntax::Valid));
+        assert!(matches!(verdict(&arrow(41)), FuncSyntax::Undecidable(_)));
+        // A run of one n-ary operator never nests, however long.
+        assert!(matches!(
+            verdict(&format!("{}a", "a+".repeat(MAX_DEPTH as usize + 10))),
+            FuncSyntax::Valid
+        ));
     }
 
     #[test]

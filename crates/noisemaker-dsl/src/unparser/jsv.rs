@@ -855,4 +855,279 @@ mod tests {
         assert_eq!(repeat(" ", 2.7).unwrap(), "  ");
         assert!(repeat(" ", 1e10).is_err());
     }
+
+    /// Hex output must stay exact for values whose fraction resumes after
+    /// leading zero nibbles (`0.1` → `0.1999999999999a`), which a float-rounding
+    /// loop gets wrong. Expected strings come from `Number.prototype.toString(16)`.
+    #[test]
+    fn hex_fractional_and_extreme_magnitudes() {
+        for (x, s) in [
+            (0.1, "0.1999999999999a"),
+            (0.1 + 0.2, "0.4cccccccccccd"),
+            (0.09375, "0.18"),
+            (2f64.powi(-10), "0.004"),
+            (2f64.powi(-20), "0.00001"),
+            (1e21, "3635c9adc5dea00000"),
+        ] {
+            assert_eq!(number_to_hex(x), s, "{x:e}");
+        }
+        // Subnormals keep their full expanded hex form (271 chars for 5e-324).
+        let min = number_to_hex(5e-324);
+        assert_eq!(min.len(), 271, "{min}");
+        assert!(min.starts_with("0.") && min.ends_with('4'), "{min}");
+        let big = number_to_hex(1e300);
+        assert_eq!(big.len(), 250, "{big}");
+        assert!(big.starts_with("17e4") && big.ends_with("000"), "{big}");
+    }
+
+    /// `QuoteJSONString` uses the seven two-character escapes, `\u00XX` for the
+    /// remaining code points below 0x20, and leaves `/`, DEL and non-ASCII raw.
+    #[test]
+    fn json_quoting_control_and_non_ascii() {
+        assert_eq!(
+            quote_json_string("a\u{0}\u{1}\u{7}\u{b}\u{1f}\u{7f}\"\\/\u{e9}\u{1f600}"),
+            "\"a\\u0000\\u0001\\u0007\\u000b\\u001f\u{7f}\\\"\\\\/\u{e9}\u{1f600}\""
+        );
+        assert_eq!(quote_json_string("\u{8}\t\n\u{c}\r"), r#""\b\t\n\f\r""#);
+        assert_eq!(quote_json_string(""), "\"\"");
+        // Uppercase and lowercase hex input decode to the same code unit.
+        assert_eq!(
+            json_parse_string_body(&utf16(r"\u00E9")).map(|u| String::from_utf16(&u).unwrap()),
+            Some("\u{e9}".into())
+        );
+        // A surrogate pair split across two escapes is re-joined by the encoder.
+        let units = vec![0xd83d, 0xde00];
+        assert_eq!(quote_json_utf16(&units), "\"\u{1f600}\"");
+        assert_eq!(quote_json_utf16(&utf16("a\u{e9}")), "\"a\u{e9}\"");
+    }
+
+    #[test]
+    fn json_parse_body_rejects_and_round_trips() {
+        assert_eq!(
+            json_parse_string_body(&utf16(r"a\u0000b")),
+            Some(vec![0x61, 0x00, 0x62])
+        );
+        assert_eq!(json_parse_string_body(&utf16(r"\/")), Some(vec![0x2f]));
+        for bad in [r"\u12", r"\uZZZZ", r"\x41", "\\"] {
+            assert!(json_parse_string_body(&utf16(bad)).is_none(), "{bad:?}");
+        }
+        // A `\u` escape truncated by the end of input is not a valid escape.
+        for truncated in [r"\u", r"\u2", r"\u20"] {
+            assert!(
+                json_parse_string_body(&utf16(truncated)).is_none(),
+                "{truncated:?}"
+            );
+        }
+        assert!(json_parse_string_body(&utf16("\u{1f}")).is_none());
+        // `\uXXXX` accepts every four-digit run, including unpaired surrogates
+        // and U+FFFF (which `JSON.parse` keeps as one code unit).
+        assert_eq!(
+            json_parse_string_body(&utf16(r"\uffff")),
+            Some(vec![0xffff])
+        );
+        assert_eq!(
+            json_parse_string_body(&utf16(r"\ud800")),
+            Some(vec![0xd800])
+        );
+        // Round trip: quoting a control-heavy string and parsing the body back
+        // yields the original code units.
+        let original = "q\"\\\u{1f}\u{e9}\u{1f600}";
+        let quoted = quote_json_string(original);
+        let body = &quoted.as_bytes()[1..quoted.len() - 1];
+        let decoded = json_parse_string_body(&utf16(
+            std::str::from_utf8(body).expect("quoted body is UTF-8"),
+        ))
+        .expect("quoted body parses");
+        assert_eq!(String::from_utf16(&decoded).unwrap(), original);
+    }
+
+    /// `JSON.stringify` elides `undefined`/functions from objects but renders
+    /// them as `null` inside arrays; non-finite numbers become `null`.
+    #[test]
+    fn json_stringify_nesting_and_holes() {
+        assert_eq!(json_stringify(&js!([[[[]]]])).unwrap(), "[[[[]]]]");
+        assert_eq!(json_stringify(&js!([])).unwrap(), "[]");
+        assert_eq!(
+            json_stringify(&Value::Array(vec![
+                Value::Array(vec![Value::Undefined, Value::Function("f".into())]),
+                Value::Null,
+            ]))
+            .unwrap(),
+            "[[null,null],null]"
+        );
+        assert_eq!(json_stringify(&js!({})).unwrap(), "{}");
+        assert_eq!(
+            json_stringify(&Value::Array(vec![
+                Value::Number(-0.0),
+                Value::Number(f64::NAN),
+                Value::Number(f64::INFINITY),
+                Value::Number(1e21),
+                Value::Number(9007199254740991.0),
+            ]))
+            .unwrap(),
+            "[0,null,null,1e+21,9007199254740991]"
+        );
+        // A function value at the root has no JSON form at all.
+        assert_eq!(json_stringify(&Value::Function("x".into())), None);
+        // Exponent form switches below 1e-6 and at 1e21; subnormals keep theirs.
+        assert_eq!(
+            json_stringify(&Value::Array(vec![
+                Value::Number(1e-6),
+                Value::Number(1e-7),
+                Value::Number(5e-324),
+                Value::Number(2f64.powi(53)),
+            ]))
+            .unwrap(),
+            "[0.000001,1e-7,5e-324,9007199254740992]"
+        );
+        // Index-like object keys sort numerically before string keys.
+        let mut o = crate::value::Object::new();
+        o.insert("b", Value::from(1.0));
+        o.insert("2", Value::from(2.0));
+        o.insert("a", Value::from(3.0));
+        assert_eq!(
+            json_stringify(&Value::Object(o)).unwrap(),
+            r#"{"2":2,"b":1,"a":3}"#
+        );
+    }
+
+    /// `Array.prototype.join` recursion: nested arrays flatten through
+    /// `ToString`, empty arrays vanish, and nullish elements leave a gap.
+    #[test]
+    fn to_string_join_boundaries() {
+        assert_eq!(
+            to_string(&Value::Array(vec![Value::Array(Vec::new())])).unwrap(),
+            ""
+        );
+        assert_eq!(
+            to_string(&Value::Array(vec![Value::Null, Value::Undefined])).unwrap(),
+            ","
+        );
+        assert_eq!(to_string(&js!([1, [2, [3]]])).unwrap(), "1,2,3");
+        assert_eq!(to_string(&Value::Number(-0.0)).unwrap(), "0");
+        assert_eq!(
+            to_string(&Value::Number(0.1 + 0.2)).unwrap(),
+            "0.30000000000000004"
+        );
+        assert_eq!(join(&[], ",").unwrap(), "");
+        // An own `valueOf` alone does not rescue a non-callable `toString`.
+        assert!(to_string(&js!({"toString": null, "valueOf": "x"})).is_err());
+        assert_eq!(
+            to_string(&js!({"toString": 5, "valueOf": "x"})).unwrap_err(),
+            JsError::type_error("Cannot convert object to primitive value")
+        );
+    }
+
+    /// Non-enumerable members answer `in`/reads but stay out of `entries`,
+    /// `keys` and serialization.
+    #[test]
+    fn entries_skip_hidden_members() {
+        let mut o = crate::value::Object::new();
+        o.insert("a", Value::from(1.0));
+        o.define_hidden("meta", Value::from("x"));
+        let v = Value::Object(o);
+        assert_eq!(keys(&v), ["a"]);
+        assert_eq!(values(&v), [Value::from(1.0)]);
+        assert!(has_property(&v, "meta"));
+        assert!(in_operator(&Value::from("meta"), &v).unwrap());
+        assert_eq!(json_stringify(&v).unwrap(), r#"{"a":1}"#);
+        // Strings enumerate by UTF-16 code unit, lone surrogates included.
+        assert_eq!(
+            entries(&Value::from("a\u{1f600}"))
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>(),
+            ["0", "1", "2"]
+        );
+        assert!(entries(&Value::from(5.0)).is_empty());
+        assert!(entries_strict(&Value::Null).is_err());
+    }
+
+    /// `in` reports the key it tried to look up after `ToPropertyKey`, and names
+    /// the primitive right operand with `ToString`. An array key stringifies
+    /// through `Array.prototype.join` (an empty array is `''`), while V8 would
+    /// print `'[object Array]'` here; the joined form is what this port produces.
+    #[test]
+    fn in_operator_key_coercion() {
+        assert!(in_operator(&Value::from("0"), &js!([1])).unwrap());
+        assert!(!in_operator(&Value::from("1"), &js!([1])).unwrap());
+        assert!(in_operator(&Value::from("length"), &js!([1])).unwrap());
+        // The key operand runs through `ToString` before the error is built.
+        assert_eq!(
+            in_operator(&Value::Array(Vec::new()), &Value::from(5.0)).unwrap_err(),
+            JsError::type_error("Cannot use 'in' operator to search for '' in 5")
+        );
+        // A string key is quoted verbatim in the message.
+        assert_eq!(
+            in_operator(&Value::from("x"), &Value::from(5.0)).unwrap_err(),
+            JsError::type_error("Cannot use 'in' operator to search for 'x' in 5")
+        );
+        // A numeric key is stringified; the operand is named with `ToString` too.
+        assert_eq!(
+            in_operator(&Value::from(5.0), &Value::from(0.0)).unwrap_err(),
+            JsError::type_error("Cannot use 'in' operator to search for '5' in 0")
+        );
+        assert_eq!(
+            in_operator(&Value::from("a"), &Value::Null).unwrap_err(),
+            JsError::type_error("Cannot use 'in' operator to search for 'a' in null")
+        );
+        assert!(in_operator(&Value::from("a"), &Value::from("abc")).is_err());
+    }
+
+    /// `repeat` clamps NaN to zero and rejects a non-positive or infinite count
+    /// with V8's `RangeError` messages.
+    #[test]
+    fn repeat_boundaries() {
+        assert_eq!(repeat("x", f64::NAN).unwrap(), "");
+        assert_eq!(repeat("x", -0.0).unwrap(), "");
+        assert_eq!(repeat("x", -0.9).unwrap(), "");
+        assert_eq!(
+            repeat("x", -1.0).unwrap_err(),
+            JsError::range_error("Invalid count value: -1")
+        );
+        assert_eq!(
+            repeat("x", f64::INFINITY).unwrap_err(),
+            JsError::range_error("Invalid count value: Infinity")
+        );
+        assert_eq!(
+            repeat("x", 1e10).unwrap_err(),
+            JsError::range_error("Invalid string length")
+        );
+        assert_eq!(MAX_STRING_LENGTH, 536_870_888);
+        assert_eq!(
+            repeat("x", MAX_STRING_LENGTH as f64).unwrap().len(),
+            MAX_STRING_LENGTH
+        );
+    }
+
+    /// `padStart` counts `s` in code units. The fill is repeated `width - len`
+    /// times as whole `char`s, so it matches V8 only for one-code-unit fills; an
+    /// astral fill overshoots (`pad_start("a", 5, '😀')` gives 4 fills + `a`,
+    /// where V8 yields `"😀😀a"`).
+    #[test]
+    fn pad_start_counts_code_units() {
+        assert_eq!(pad_start("abc", 2, '0'), "abc");
+        assert_eq!(pad_start("abc", 3, '0'), "abc");
+        assert_eq!(pad_start("abc", 5, '0'), "00abc");
+        assert_eq!(pad_start("", 1, '0'), "0");
+        assert_eq!(pad_start("a", 3, '\u{e9}'), "\u{e9}\u{e9}a");
+        assert_eq!(pad_start("abc", 4, '\u{0}'), "\u{0}abc");
+        // An astral fill is one `char` but two code units: the current behaviour
+        // pads by whole chars, so this documents the overshoot rather than V8's
+        // width-clamped result.
+        assert_eq!(pad_start("a", 5, '\u{1f600}').chars().count(), 5);
+        assert_eq!(pad_start("a", 5, '\u{1f600}').encode_utf16().count(), 9);
+    }
+
+    /// `DepthGuard` gives up beyond its budget and relaxes once the guard drops.
+    #[test]
+    fn depth_guard_releases_its_state() {
+        {
+            let _guard = DepthGuard::enter().expect("first guard enters");
+            assert!(DepthGuard::enter().is_ok());
+        }
+        // Nested guards returned independently must not leak the depth count.
+        assert!(DepthGuard::enter().is_ok());
+        assert_eq!(STACK_BUDGET, 1 << 20);
+    }
 }

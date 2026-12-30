@@ -280,4 +280,198 @@ mod tests {
         e.emit(&mut (), "x", &Value::Null);
         assert_eq!(*log.borrow(), ["new:null"]);
     }
+
+    /// A handler that unsubscribes itself mid-emit is already absent from the
+    /// table when it runs, so it fires exactly once and its neighbours still
+    /// see the emission.
+    #[test]
+    fn self_off_runs_once_and_keeps_neighbours() {
+        let log: Log = Rc::default();
+        let e: Rc<Emitter<()>> = Rc::new(Emitter::new());
+        let slot: Rc<RefCell<Option<Listener<()>>>> = Rc::default();
+        let suicide: Listener<()> = {
+            let (e, slot, log) = (Rc::downgrade(&e), slot.clone(), log.clone());
+            listener(move |_, _| {
+                log.borrow_mut().push("suicide".into());
+                let e = e.upgrade().unwrap();
+                e.off("x", slot.borrow().as_ref().unwrap());
+                Ok(())
+            })
+        };
+        *slot.borrow_mut() = Some(suicide.clone());
+        e.on("x", suicide);
+        e.on("x", recorder(&log, "kept"));
+        e.emit(&mut (), "x", &Value::Null);
+        assert_eq!(*log.borrow(), ["suicide", "kept:null"]);
+        assert_eq!(e.listener_count("x"), 1);
+        e.emit(&mut (), "x", &Value::Null);
+        assert_eq!(*log.borrow(), ["suicide", "kept:null", "kept:null"]);
+    }
+
+    /// Clearing an event from inside a handler cancels the rest of that
+    /// emission — even when the handler immediately re-subscribes the *same*
+    /// `Rc`: the snapshot's remaining entries are matched against the new set,
+    /// so the stale ones never fire.
+    #[test]
+    fn clear_then_resubscribe_same_rc_still_skips() {
+        let log: Log = Rc::default();
+        let e: Rc<Emitter<()>> = Rc::new(Emitter::new());
+        let later = recorder(&log, "later");
+        let wiper: Listener<()> = {
+            let (e, later, log) = (Rc::downgrade(&e), later.clone(), log.clone());
+            listener(move |_, _| {
+                let e = e.upgrade().unwrap();
+                log.borrow_mut().push("wiper".into());
+                e.remove_all_listeners(Some("x"));
+                e.on("x", later.clone());
+                e.on("x", recorder(&log, "reborn"));
+                Ok(())
+            })
+        };
+        e.on("x", wiper);
+        e.on("x", later.clone());
+        e.emit(&mut (), "x", &Value::Null);
+        assert_eq!(*log.borrow(), ["wiper"]);
+        assert_eq!(e.listener_count("x"), 2);
+        e.emit(&mut (), "x", &Value::Null);
+        assert_eq!(*log.borrow(), ["wiper", "later:null", "reborn:null"]);
+    }
+
+    /// `once` twice with the same callback installs two independent wrappers;
+    /// `off` with the original callback cancels every pending wrapper of it.
+    #[test]
+    fn once_multiple_wrappers_share_one_original() {
+        let log: Log = Rc::default();
+        let e: Emitter<()> = Emitter::new();
+        let cb = recorder(&log, "once");
+        e.once("x", cb.clone());
+        e.once("x", cb.clone());
+        assert_eq!(e.listener_count("x"), 2);
+        e.off("x", &cb);
+        assert_eq!(e.listener_count("x"), 0);
+        e.emit(&mut (), "x", &Value::Null);
+        assert!(log.borrow().is_empty());
+
+        // Unguarded: both wrappers fire once each, then the set is empty.
+        e.once("y", cb.clone());
+        e.once("y", cb.clone());
+        e.emit(&mut (), "y", &Value::Null);
+        e.emit(&mut (), "y", &Value::Null);
+        assert_eq!(*log.borrow(), ["once:null", "once:null"]);
+        assert_eq!(e.listener_count("y"), 0);
+    }
+
+    /// A `once` wrapper detaches itself *before* the callback body runs, and
+    /// the wrapper handle `once` returns is itself a valid `off` argument.
+    #[test]
+    fn once_detaches_before_callback_and_off_by_wrapper() {
+        let e: Rc<Emitter<()>> = Rc::new(Emitter::new());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let probe: Listener<()> = {
+            let (e, seen) = (Rc::downgrade(&e), seen.clone());
+            listener(move |_, _| {
+                seen.borrow_mut()
+                    .push(e.upgrade().unwrap().listener_count("x"));
+                Ok(())
+            })
+        };
+        e.once("x", probe);
+        e.emit(&mut (), "x", &Value::Null);
+        assert_eq!(*seen.borrow(), [0]);
+
+        let log: Log = Rc::default();
+        let wrapper = e.once("y", recorder(&log, "never"));
+        assert_eq!(e.listener_count("y"), 1);
+        e.off("y", &wrapper);
+        assert_eq!(e.listener_count("y"), 0);
+        e.emit(&mut (), "y", &Value::Null);
+        assert!(log.borrow().is_empty());
+    }
+
+    /// A re-entrant emission is an independent snapshot: the inner emit sees
+    /// the live table, and removals it makes apply to the outer loop too.
+    #[test]
+    fn nested_emit_uses_live_table() {
+        let log: Log = Rc::default();
+        let e: Rc<Emitter<()>> = Rc::new(Emitter::new());
+        let inner_hits = Rc::new(RefCell::new(0usize));
+        e.on("inner", {
+            let inner_hits = inner_hits.clone();
+            listener(move |_, _| {
+                *inner_hits.borrow_mut() += 1;
+                Ok(())
+            })
+        });
+        let tail = recorder(&log, "tail");
+        let trigger: Listener<()> = {
+            let (e, tail) = (Rc::downgrade(&e), tail.clone());
+            listener(move |_, _| {
+                let e = e.upgrade().unwrap();
+                e.emit(&mut (), "inner", &Value::Null);
+                e.off("outer", &tail);
+                Ok(())
+            })
+        };
+        e.on("outer", trigger);
+        e.on("outer", tail);
+        e.emit(&mut (), "outer", &Value::Null);
+        assert_eq!(*inner_hits.borrow(), 1);
+        assert!(
+            log.borrow().is_empty(),
+            "inner emit cancelled the outer tail"
+        );
+        assert_eq!(e.listener_count("outer"), 1);
+    }
+
+    /// Boundary cases: unknown events, an unknown `off`, the empty event name,
+    /// and counts that never materialise an empty set.
+    #[test]
+    fn empty_and_unknown_events_are_inert() {
+        let log: Log = Rc::default();
+        let e: Emitter<()> = Emitter::new();
+        let cb = recorder(&log, "cb");
+        e.off("missing", &cb);
+        e.remove_all_listeners(Some("missing"));
+        e.emit(&mut (), "missing", &Value::Null);
+        assert_eq!(e.listener_count("missing"), 0);
+        assert!(log.borrow().is_empty());
+
+        e.on("", cb.clone());
+        assert_eq!(e.listener_count(""), 1);
+        e.emit(&mut (), "", &Value::Null);
+        assert_eq!(*log.borrow(), ["cb:null"]);
+
+        e.remove_all_listeners(None);
+        assert_eq!(e.listener_count(""), 0);
+        assert_eq!(format!("{e:?}"), "{}");
+    }
+
+    /// State wiring: listeners receive the emitting `ProgramState` and can call
+    /// back into it (the reason `emit` dispatches through `share()`), and
+    /// subscriptions made from a handler land in the same table.
+    #[test]
+    fn program_state_listeners_reenter_the_state() {
+        use crate::program_state::ProgramState;
+        use crate::registry::Registry;
+
+        type State = ProgramState<Box<dyn crate::program_state::ProgramHost>>;
+        let mut state: State = ProgramState::new(Rc::new(Registry::new()));
+        let log: Log = Rc::default();
+        let outer = {
+            let log = log.clone();
+            listener(move |s: &mut State, data: &Value| {
+                log.borrow_mut()
+                    .push(format!("seen:{}", data.to_json().unwrap_or_default()));
+                s.on("echo", listener(|_: &mut State, _| Ok(())));
+                Ok(())
+            })
+        };
+        state.on("x", outer.clone());
+        assert_eq!(state.emitter().listener_count("x"), 1);
+        state.emit("x", &Value::from(2.0));
+        assert_eq!(*log.borrow(), ["seen:2"]);
+        assert_eq!(state.emitter().listener_count("echo"), 1);
+        state.off("x", &outer);
+        assert_eq!(state.emitter().listener_count("x"), 0);
+    }
 }

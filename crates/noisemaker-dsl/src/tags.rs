@@ -424,6 +424,282 @@ mod tests {
     }
 
     #[test]
+    fn tag_table_is_unique_and_well_formed() {
+        // Boundary: no duplicate ids, no empty ids or descriptions, and
+        // lookup agrees with `is_valid_tag` for every entry.
+        let unique: std::collections::HashSet<&str> = VALID_TAGS.iter().copied().collect();
+        assert_eq!(unique.len(), VALID_TAGS.len());
+        for t in TAG_DEFINITIONS {
+            assert!(!t.id.is_empty());
+            assert!(!t.description.is_empty());
+            assert!(is_valid_tag(t.id));
+            assert_eq!(tag_definition(t.id), Some(t));
+            // Ids are lower-case ASCII (first char a letter), so `3d` is the
+            // only one that could not be a namespace id.
+            assert!(t.id.chars().next().is_some_and(|c| c.is_ascii_lowercase()) || t.id == "3d");
+        }
+        assert!(tag_definition("Color").is_none());
+        assert!(tag_definition("color ").is_none());
+        assert!(tag_definition("").is_none());
+        assert!(tag_definition("blur\0").is_none());
+        assert!(!is_valid_tag("blur\n"));
+        assert!(!is_valid_tag(" color"));
+        assert!(!is_valid_tag("3D"));
+    }
+
+    #[test]
+    fn tag_definitions_object_shape() {
+        let v = tag_definitions_value();
+        let Value::Object(o) = &v else {
+            panic!("expected object");
+        };
+        assert_eq!(o.len(), TAG_DEFINITIONS.len());
+        for t in TAG_DEFINITIONS {
+            let entry = v.get(t.id);
+            assert_eq!(entry.get("id").as_str(), Some(t.id));
+            assert_eq!(entry.get("description").as_str(), Some(t.description));
+        }
+        // Unknown keys read as undefined, never as an inherited member, while
+        // get_tag_definition() returns null for an unknown id.
+        assert!(v.get("hasOwnProperty").is_undefined());
+        assert!(v.get("").is_undefined());
+        assert!(get_tag_definition("__proto__").is_null());
+        assert!(get_tag_definition("").is_null());
+        assert!(!v.get("__proto__").is_truthy());
+    }
+
+    #[test]
+    fn validate_tags_boundaries() {
+        // Non-array inputs are invalid and report no invalid entries.
+        for non_array in [
+            Value::Null,
+            Value::from("color"),
+            Value::from(3.0),
+            Value::Bool(true),
+            Value::Object(Object::new()),
+        ] {
+            let r = validate_tags(&non_array);
+            assert!(!r.valid);
+            assert!(r.invalid_tags.is_empty());
+        }
+        // An empty array is vacuously valid.
+        let empty = validate_tags(&Value::Array(Vec::new()));
+        assert!(empty.valid);
+        assert!(empty.invalid_tags.is_empty());
+        // Exact-match only: case, padding and control chars are invalid and
+        // are reported verbatim, in input order, including duplicates.
+        let input = Value::Array(vec![
+            Value::from("color"),
+            Value::from("COLOR"),
+            Value::from(""),
+            Value::from(3.0),
+            Value::Null,
+            Value::Array(Vec::new()),
+            Value::from("blur\0"),
+            Value::from("COLOR"),
+        ]);
+        let r = validate_tags(&input);
+        assert!(!r.valid);
+        assert_eq!(r.invalid_tags.len(), 7);
+        // Reported verbatim, in input order, duplicates kept.
+        assert_eq!(r.invalid_tags[0].as_str(), Some("COLOR"));
+        assert_eq!(r.invalid_tags[1].as_str(), Some(""));
+        assert_eq!(r.invalid_tags[2], Value::from(3.0));
+        assert!(r.invalid_tags[3].is_null());
+        assert_eq!(r.invalid_tags[4], Value::Array(Vec::new()));
+        assert_eq!(r.invalid_tags[5].as_str(), Some("blur\0"));
+        assert_eq!(r.invalid_tags[0], r.invalid_tags[6]);
+        let obj = r.to_value();
+        assert_eq!(obj.get("valid"), &Value::Bool(false));
+        assert_eq!(obj.get("invalidTags").as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn is_io_function_is_exact() {
+        for f in IO_FUNCTIONS {
+            assert!(is_io_function(f));
+        }
+        for miss in [
+            "",
+            "read ",
+            "Read",
+            "READ",
+            "read3D",
+            "render3d ",
+            "write4d",
+        ] {
+            assert!(
+                !is_io_function(miss),
+                "{miss:?} must not be an I/O function"
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_id_pattern_boundaries() {
+        let mut reg = Registry::new();
+        // Rejected by `_ID_PATTERN`: must start with a lower-case ASCII
+        // letter, then ASCII alphanumerics only.
+        for bad in [
+            "3d", "My", "", "my-foo", "myFoo ", "my foo", "my_foo", "\u{e9}x", "a\u{660}", "a.b",
+            "a/b",
+        ] {
+            let err = reg.register_namespace(bad, "d").unwrap_err().to_string();
+            assert!(
+                err.contains("non-empty string")
+                    || err.contains("must match /^[a-z][a-zA-Z0-9]*$/"),
+                "{bad:?}: {err}"
+            );
+            assert!(!reg.is_valid_namespace(bad));
+        }
+        // Accepted shapes, including a single character and trailing digits.
+        for ok in ["a", "z9", "aB9", "a0", "abcDEF0123"] {
+            let d = reg.register_namespace(ok, "d").unwrap();
+            assert_eq!(d.id, ok);
+            assert!(reg.is_valid_namespace(ok));
+        }
+        // A surface-reference prefix is legal as part of a longer name
+        // (`o1x`) but a real reference (`o8`, `s1`, `vol0`, ...) is refused.
+        assert!(reg.register_namespace("o1x", "d").is_ok());
+        for refname in ["o8", "s1", "vol0", "geo0", "xyz0", "rgba0", "vel0"] {
+            let err = reg
+                .register_namespace(refname, "d")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("surface reference"), "{refname}: {err}");
+        }
+        // The refusal is about *how the lexer reads the name*, not a fixed
+        // list: a reference prefix followed by an identifier character is a
+        // plain name and is accepted (see `scan_reference`). This guards the
+        // rule itself, so a lexer change cannot silently widen the ban.
+        for name in ["a1x", "o1x", "vol1x", "geo1x", "xyz1x", "rgba1x", "vel1x"] {
+            assert!(
+                reg.register_namespace(name, "d").is_ok(),
+                "{name:?} must register as an ordinary name"
+            );
+            assert!(reg.is_valid_namespace(name));
+        }
+    }
+
+    #[test]
+    fn namespace_registration_rejections_are_ordered() {
+        let mut reg = Registry::new();
+        // The id checks run in a fixed order: id type/pattern, keyword,
+        // surface reference, I/O function, reserved name, built-in, then the
+        // descriptor checks last.
+        for (id, needle) in [
+            ("let", "reserved DSL keyword"),
+            ("search", "reserved DSL keyword"),
+            ("read", "reserved IO function name"),
+            ("render3d", "reserved IO function name"),
+            ("null", "reserved function name"),
+            ("undefined", "reserved function name"),
+            ("io", "built-in namespace"),
+            ("classicNoisedeck", "built-in namespace"),
+        ] {
+            let err = reg.register_namespace(id, "d").unwrap_err().to_string();
+            assert!(err.contains(needle), "{id}: {err}");
+        }
+        // Built-ins are rejected but remain valid/registered.
+        for id in ["io", "classicNoisedeck"] {
+            assert!(reg.is_valid_namespace(id));
+        }
+        // Descriptor validation: object without a usable description, and
+        // non-object descriptors, keep the namespace unregistered.
+        let err = reg
+            .register_namespace("okName", "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'description' must be a non-empty string"),
+            "{err}"
+        );
+        assert!(!reg.is_valid_namespace("okName"));
+        for bad_desc in [
+            Value::Null,
+            Value::from("str"),
+            Value::from(1.0),
+            Value::Bool(false),
+        ] {
+            let err = reg
+                .register_namespace_value(&Value::from("okName"), &bad_desc)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("must be an object"), "{bad_desc:?}: {err}");
+        }
+        // Arrays are objects in the reference; without a description they
+        // still fail the descriptor check (never a panic).
+        let err = reg
+            .register_namespace_value(&Value::from("okName"), &Value::Array(Vec::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'description' must be a non-empty string"),
+            "{err}"
+        );
+        // A non-string id fails before the pattern check.
+        let err = reg
+            .register_namespace_value(&Value::Null, &Value::Object(Object::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Invalid namespace id: must be a non-empty string"),
+            "{err}"
+        );
+        assert!(!reg.is_valid_namespace("okName"));
+    }
+
+    #[test]
+    fn namespace_order_and_removal_boundaries() {
+        let mut reg = Registry::new();
+        let builtin_ids: Vec<&str> = BUILTIN_NAMESPACES.iter().map(|(id, _)| *id).collect();
+        assert_eq!(reg.valid_namespaces(), builtin_ids);
+        for (id, description) in BUILTIN_NAMESPACES {
+            let d = reg.get_namespace_description(id).expect("built-in present");
+            assert_eq!(d.id, *id);
+            assert_eq!(d.description, *description);
+            // Built-ins cannot be removed, even when never re-registered.
+            assert!(reg.unregister_namespace(id).is_err());
+            assert!(reg.is_valid_namespace(id));
+        }
+        assert!(reg.get_namespace_description("nope").is_none());
+        assert!(reg.get_namespace_description("").is_none());
+        assert!(
+            reg.namespace_descriptions_value()
+                .get("nope")
+                .is_undefined()
+        );
+
+        reg.register_namespace("aaa", "A").unwrap();
+        reg.register_namespace("bbb", "B").unwrap();
+        assert_eq!(
+            reg.valid_namespaces(),
+            [builtin_ids.clone(), vec!["aaa", "bbb"]].concat()
+        );
+        // Re-registering with the identical description is a no-op that keeps
+        // position; unregistering then re-adding moves it to the end.
+        reg.register_namespace("aaa", "A").unwrap();
+        assert_eq!(reg.valid_namespaces().last(), Some(&"bbb"));
+        assert_eq!(reg.unregister_namespace("aaa"), Ok(true));
+        assert!(!reg.is_valid_namespace("aaa"));
+        assert!(reg.get_namespace_description("aaa").is_none());
+        assert_eq!(
+            reg.namespace_descriptions_value().get("aaa"),
+            &Value::Undefined,
+            "removed namespaces disappear from the object view"
+        );
+        reg.register_namespace("aaa", "A2").unwrap();
+        assert_eq!(reg.valid_namespaces().last(), Some(&"aaa"));
+        assert_eq!(
+            reg.get_namespace_description("aaa").map(|d| d.description),
+            Some("A2".to_owned())
+        );
+        // Unregistering an unknown id reports false rather than failing.
+        assert_eq!(reg.unregister_namespace("absent"), Ok(false));
+        assert_eq!(reg.unregister_namespace(""), Ok(false));
+    }
+
+    #[test]
     fn namespace_lifecycle() {
         let mut reg = Registry::new();
         assert_eq!(reg.valid_namespaces().len(), 10);

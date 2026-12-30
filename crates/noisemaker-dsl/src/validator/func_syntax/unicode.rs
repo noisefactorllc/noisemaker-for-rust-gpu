@@ -1537,6 +1537,55 @@ pub(crate) fn is_white_space(cp: u32) -> bool {
 mod tests {
     use super::*;
 
+    const MAX_CP: u32 = 0x10FFFF;
+
+    /// Independent linear-scan oracle for the range tables: what `in_ranges` must
+    /// compute. `in_ranges` binary-searches, so this catches any assumption about
+    /// ordering/overlap that the shortcut silently bakes in.
+    fn assert_sweep_matches_linear_scan(name: &str, ranges: &[(u32, u32)]) {
+        let mut idx = 0usize;
+        for cp in 0x80..=MAX_CP {
+            while idx < ranges.len() && ranges[idx].1 < cp {
+                idx += 1;
+            }
+            let expected = idx < ranges.len() && ranges[idx].0 <= cp && cp <= ranges[idx].1;
+            assert_eq!(
+                in_ranges(ranges, cp),
+                expected,
+                "{name} mismatch at U+{cp:04X}"
+            );
+            // The tables only describe code points above ASCII; the ASCII branch of
+            // the classifiers must never delegate to them.
+            if expected {
+                assert!(cp >= 0x80);
+            }
+        }
+    }
+
+    /// The shape `in_ranges` relies on: ascending, non-overlapping, in range, and
+    /// free of surrogate code points (a lone surrogate is not a character, and no
+    /// escape or scan may classify one as an identifier char).
+    fn assert_well_formed(name: &str, ranges: &[(u32, u32)]) {
+        assert!(!ranges.is_empty(), "{name} is empty");
+        let mut prev: Option<(u32, u32)> = None;
+        for &(lo, hi) in ranges {
+            assert!(lo <= hi, "{name}: inverted range U+{lo:04X}..U+{hi:04X}");
+            assert!(lo >= 0x80, "{name}: U+{lo:04X} overlaps the ASCII branch");
+            assert!(hi <= MAX_CP, "{name}: U+{hi:04X} is beyond Unicode");
+            assert!(
+                hi < 0xD800 || lo > 0xDFFF,
+                "{name}: surrogate range U+{lo:04X}..U+{hi:04X}"
+            );
+            if let Some((_, phi)) = prev {
+                assert!(
+                    phi < lo,
+                    "{name}: unsorted or overlapping at U+{lo:04X} (previous high U+{phi:04X})"
+                );
+            }
+            prev = Some((lo, hi));
+        }
+    }
+
     #[test]
     fn identifier_classes() {
         assert!(is_id_start(u32::from('é')));
@@ -1548,5 +1597,128 @@ mod tests {
         assert!(!is_id_part(0x85));
         assert!(is_white_space(0xFEFF));
         assert!(!is_white_space(0x85));
+    }
+
+    #[test]
+    fn tables_are_well_formed() {
+        assert_well_formed("ID_START", ID_START);
+        assert_well_formed("ID_CONTINUE", ID_CONTINUE);
+    }
+
+    #[test]
+    fn range_lookup_matches_linear_scan_for_whole_repertoire() {
+        assert_sweep_matches_linear_scan("ID_START", ID_START);
+        assert_sweep_matches_linear_scan("ID_CONTINUE", ID_CONTINUE);
+    }
+
+    #[test]
+    fn id_start_is_subset_of_id_continue() {
+        for cp in 0x80..=MAX_CP {
+            if is_id_start(cp) {
+                assert!(is_id_part(cp), "ID_Start but not ID_Continue at U+{cp:04X}");
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_boundaries() {
+        // Letters, `$` and `_` start identifiers; digits only continue them.
+        for b in b'a'..=b'z' {
+            assert!(is_id_start(u32::from(b)));
+            assert!(is_id_part(u32::from(b)));
+        }
+        for b in b'A'..=b'Z' {
+            assert!(is_id_start(u32::from(b)));
+            assert!(is_id_part(u32::from(b)));
+        }
+        for b in b'0'..=b'9' {
+            assert!(!is_id_start(u32::from(b)));
+            assert!(is_id_part(u32::from(b)));
+        }
+        assert!(is_id_start(u32::from(b'$')) && is_id_part(u32::from(b'$')));
+        assert!(is_id_start(u32::from(b'_')) && is_id_part(u32::from(b'_')));
+        // The bytes on either side of the identifier alphabet, including the last
+        // ASCII code point, which must not leak into the range tables.
+        for cp in [0x00, 0x40, 0x5B, 0x5E, 0x60, 0x7B, 0x7F] {
+            assert!(!is_id_start(cp), "U+{cp:04X} must not start an identifier");
+            assert!(
+                !is_id_part(cp),
+                "U+{cp:04X} must not continue an identifier"
+            );
+        }
+        // U+0080 is the first code point the tables govern; it is not a letter.
+        assert!(!is_id_start(0x80) && !is_id_part(0x80));
+        assert!(is_id_start(0xAA)); // ª, first ID_Start above ASCII
+    }
+
+    #[test]
+    fn id_continue_only_characters_are_not_starts() {
+        // U+00B7 MIDDLE DOT and U+0387 GREEK ANO TELEIA are Other_ID_Continue;
+        // U+0301 is a combining mark. All continue an identifier, none start one.
+        for cp in [0xB7, 0x387, 0x301] {
+            assert!(!is_id_start(cp), "U+{cp:04X} must not start an identifier");
+            assert!(is_id_part(cp), "U+{cp:04X} must continue an identifier");
+        }
+        // ZWNJ/ZWJ are handled outside the tables but must stay part-only.
+        for cp in [0x200C, 0x200D] {
+            assert!(!is_id_start(cp));
+            assert!(is_id_part(cp));
+        }
+    }
+
+    #[test]
+    fn escape_codepoint_boundaries_are_not_identifiers() {
+        // What `\uXXXX` / `\u{...}` can decode to at its edges. A surrogate cannot
+        // be a character, `char::from_u32` refuses it, so it must be rejected as an
+        // identifier escape before any encoding happens; the same holds past the
+        // last code point and for noncharacters.
+        for cp in [
+            0xD7FF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFFFD, 0xFFFE, 0xFFFF,
+        ] {
+            assert!(!is_id_start(cp), "U+{cp:04X} must not start an identifier");
+            assert!(
+                !is_id_part(cp),
+                "U+{cp:04X} must not continue an identifier"
+            );
+        }
+        assert!(!is_id_start(MAX_CP) && !is_id_part(MAX_CP));
+        assert!(!is_id_start(MAX_CP + 1) && !is_id_part(MAX_CP + 1));
+        assert!(!is_id_start(u32::MAX) && !is_id_part(u32::MAX));
+        // The BMP/astral seam: last BMP noncharacter is out, the first astral
+        // letter is in, and a full surrogate pair decodes to an ID_Start.
+        assert!(is_id_start(0x10000) && is_id_part(0x10000));
+        assert!(is_id_start(0x1D455 + 1)); // 𝐖, first letter after the U+1D455 hole
+        assert!(!is_id_start(0x1D455)); // unassigned gap inside the math alphabet
+                                        // A variation selector is ID_Continue but never ID_Start.
+        assert!(is_id_part(0xE0100) && !is_id_start(0xE0100));
+    }
+
+    #[test]
+    fn white_space_boundaries() {
+        // Every member V8's scanner skips (LF/CR/PS/LS are handled separately).
+        for cp in [
+            0x09, 0x0B, 0x0C, 0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000, 0xFEFF,
+        ] {
+            assert!(is_white_space(cp), "U+{cp:04X} must be white space");
+        }
+        for cp in 0x2000..=0x200A {
+            assert!(is_white_space(cp), "U+{cp:04X} must be white space");
+        }
+        // Near misses: line terminators, control characters that are not TAB/VT/FF,
+        // the old Zs U+180E, the ZWSP just below the Zs block, and the neighbours of
+        // every boundary in the list above.
+        for cp in [
+            0x00, 0x08, 0x0A, 0x0D, 0x1C, 0x1F, 0x85, 0x180E, 0x1FFF, 0x200B, 0x200C, 0x200D,
+            0x2028, 0x2029, 0x205E, 0x2060, 0x3001, 0xFEFE, 0xFFFE, 0x110000,
+        ] {
+            assert!(!is_white_space(cp), "U+{cp:04X} must not be white space");
+        }
+        // White space and identifier characters are disjoint, so skipping space can
+        // never consume part of a name and vice versa.
+        for cp in 0..=MAX_CP {
+            if is_white_space(cp) {
+                assert!(!is_id_start(cp) && !is_id_part(cp), "U+{cp:04X} is both");
+            }
+        }
     }
 }

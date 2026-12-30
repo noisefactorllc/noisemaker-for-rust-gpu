@@ -216,12 +216,15 @@ pub fn is_starter_effect(def: &Value) -> bool {
     if passes.is_empty() {
         return true;
     }
-    !passes.iter().any(|pass| match pass.get("inputs") {
-        Value::Object(inputs) => inputs.values().any(|v| {
-            v.as_str()
-                .is_some_and(|s| STARTER_PIPELINE_INPUTS.contains(&s))
-        }),
-        _ => false,
+    !passes.iter().any(|pass| {
+        // `Object.values(pass.inputs)`: an array's `inputs` enumerates its
+        // indices, so `inputs: ['inputTex']` is a pipeline read too.
+        let inputs = get_opt(pass, "inputs");
+        inputs.is_truthy()
+            && values(&inputs).iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| STARTER_PIPELINE_INPUTS.contains(&s))
+            })
     })
 }
 
@@ -247,10 +250,189 @@ mod tests {
         );
     }
 
+    fn starter(passes: &str) -> bool {
+        is_starter_effect(&Value::from_json(passes).unwrap())
+    }
+
+    #[test]
+    fn starter_boundaries() {
+        // No passes, or an empty/non-object `inputs`, reads as a starter.
+        assert!(starter("{}"));
+        assert!(starter(r#"{"passes": []}"#));
+        assert!(starter(r#"{"passes": [{}]}"#));
+        assert!(starter(r#"{"passes": [{"inputs": {}}]}"#));
+        // A non-array `passes`, a non-object `inputs`: no pipeline input seen.
+        assert!(starter(r#"{"passes": "o3"}"#));
+        assert!(starter(r#"{"passes": [{"inputs": "o3"}]}"#));
+        // Only an exact pipeline name marks a chain filter.
+        for p in ["inputTex", "inputTex3d", "o0", "o7"] {
+            assert!(!starter(&format!(
+                r#"{{"passes": [{{"inputs": {{"a": "{p}"}}}}]}}"#
+            )));
+        }
+        for p in ["o8", "o10", "O3", "o-1", "_tmp", "global_x", ""] {
+            assert!(
+                starter(&format!(r#"{{"passes": [{{"inputs": {{"a": "{p}"}}}}]}}"#)),
+                "{p:?} is not a pipeline input"
+            );
+        }
+        // Any single pass reading a pipeline input is enough.
+        assert!(!starter(
+            r#"{"passes": [{"inputs": {"a": "o3"}}, {"inputs": {"a": "_tmp"}}]}"#
+        ));
+        assert!(!starter(
+            r#"{"passes": [{"inputs": {"a": null}}, {"inputs": {"b": "o1"}}]}"#
+        ));
+        // Array `inputs` enumerate indices and are scanned too.
+        assert!(!starter(r#"{"passes": [{"inputs": ["inputTex"]}]}"#));
+        assert!(starter(r#"{"passes": [{"inputs": []}]}"#));
+    }
+
+    #[test]
+    fn known_3d_boundaries() {
+        let generator = |json: &str| is_3d_generator(&Value::from_json(json).unwrap());
+        let proc3d = |json: &str| is_3d_processor(&Value::from_json(json).unwrap());
+        // A zero-sized output object is still truthy: the guard is the output's
+        // presence, not its dimensions.
+        assert!(generator(
+            r#"{"func": "noise3d", "outputTex3d": {"width": 0, "height": 0}}"#
+        ));
+        // Any falsy output disables the classification.
+        for v in ["0", "false", "\"\"", "null"] {
+            assert!(!generator(&format!(
+                r#"{{"func": "noise3d", "outputTex3d": {v}}}"#
+            )));
+        }
+        assert!(!generator(r#"{"func": "noise3d"}"#));
+        // The function name is matched exactly, without trimming or folding.
+        assert!(!generator(r#"{"func": "Noise3D", "outputTex3d": 1}"#));
+        assert!(!generator(r#"{"func": " noise3d ", "outputTex3d": 1}"#));
+        // Generators and processors are disjoint lists.
+        assert!(generator(r#"{"func": "heightmap3d", "outputTex3d": 1}"#));
+        assert!(!generator(r#"{"func": "render3d", "outputTex3d": 1}"#));
+        assert!(proc3d(r#"{"func": "render3d", "outputTex3d": true}"#));
+        assert!(!proc3d(r#"{"func": "noise3d", "outputTex3d": true}"#));
+    }
+
+    #[test]
+    fn vol_geo_params_boundaries() {
+        let params = |json: &str| get_vol_geo_params(&Value::from_json(json).unwrap());
+        // Absent or non-object `globals` yields both members null.
+        assert_eq!(params("{}"), VolGeoParams::default());
+        assert_eq!(params(r#"{"globals": []}"#), VolGeoParams::default());
+        assert_eq!(
+            params(r#"{"globals": {"x": null}}"#),
+            VolGeoParams::default()
+        );
+        // First match wins, in property order (array-index keys first).
+        let p = params(
+            r#"{"globals": {"b": {"type": "geometry"}, "a": {"type": "volume"},
+                "c": {"type": "volume"}, "d": {"type": "geometry"}}}"#,
+        );
+        assert_eq!(p.vol_param.as_deref(), Some("a"));
+        assert_eq!(p.geo_param.as_deref(), Some("b"));
+        let p = params(r#"{"globals": {"2": {"type": "volume"}, "b": {"type": "geometry"}}}"#);
+        assert_eq!(p.vol_param.as_deref(), Some("2"));
+        assert_eq!(p.geo_param.as_deref(), Some("b"));
+        // Only one kind present leaves the other null.
+        let p = params(r#"{"globals": {"a": {"type": "volume"}}}"#);
+        assert_eq!(p.vol_param.as_deref(), Some("a"));
+        assert_eq!(p.geo_param, None);
+        // The `to_value` form spells absent members as null.
+        assert_eq!(
+            VolGeoParams::default().to_value().to_json().as_deref(),
+            Some(r#"{"volParam":null,"geoParam":null}"#)
+        );
+    }
+
+    #[test]
+    fn tex_param_boundaries() {
+        let explicit = |json: &str| has_explicit_tex_param(&Value::from_json(json).unwrap());
+        let has_any = |json: &str| has_tex_surface_param(&Value::from_json(json).unwrap());
+        // A surface with no `default` needs an explicit input.
+        assert!(explicit(r#"{"globals": {"tex": {"type": "surface"}}}"#));
+        // Only the `inputTex` default is implicit; `none` and outputs are not.
+        assert!(!explicit(
+            r#"{"globals": {"tex": {"type": "surface", "default": "inputTex"}}}"#
+        ));
+        assert!(explicit(
+            r#"{"globals": {"tex": {"type": "surface", "default": "none"}}}"#
+        ));
+        assert!(explicit(
+            r#"{"globals": {"tex": {"type": "surface", "default": "o1"}}}"#
+        ));
+        // A non-surface `tex` member does not shadow a later surface param.
+        assert!(has_any(
+            r#"{"globals": {"tex": {"type": "float"}, "s": {"type": "surface", "default": "inputTex"}}}"#
+        ));
+        assert!(!explicit(
+            r#"{"globals": {"tex": {"type": "float"}, "s": {"type": "surface", "default": "inputTex"}}}"#
+        ));
+        // A null `tex` spec is skipped, not a panic.
+        assert!(has_any(
+            r#"{"globals": {"tex": null, "s": {"type": "surface", "default": "inputTex"}}}"#
+        ));
+        assert!(!has_any(r#"{"globals": {"tex": {"type": "float"}}}"#));
+        assert!(!has_any("{}"));
+    }
+
+    #[test]
+    fn identifier_boundaries() {
+        // Empty, leading-digit and leading-punctuation names are not identifiers.
+        assert!(!is_valid_identifier(""));
+        assert!(is_valid_identifier("_"));
+        assert!(is_valid_identifier("a"));
+        assert!(is_valid_identifier("_9"));
+        assert!(!is_valid_identifier("9a"));
+        assert!(!is_valid_identifier("$a"));
+        // Interior characters must be alphanumeric or `_`, with no trimming.
+        assert!(is_valid_identifier("a_0"));
+        assert!(!is_valid_identifier("a-b"));
+        assert!(!is_valid_identifier("a b"));
+        assert!(!is_valid_identifier(" a"));
+        assert!(!is_valid_identifier("a "));
+        // Non-ASCII letters are outside `[a-zA-Z0-9_]`.
+        assert!(!is_valid_identifier("é"));
+        assert!(!is_valid_identifier("aé"));
+    }
+
+    #[test]
+    fn needs_input_tex3d_boundaries() {
+        let needs = |json: &str| needs_input_tex3d(&Value::from_json(json).unwrap());
+        // No passes, non-array passes, or absent/falsy `inputs`.
+        assert!(!needs("{}"));
+        assert!(!needs(r#"{"passes": {}}"#));
+        assert!(!needs(r#"{"passes": [{}]}"#));
+        assert!(!needs(r#"{"passes": [{"inputs": null}]}"#));
+        assert!(!needs(r#"{"passes": [{"inputs": 0}]}"#));
+        // Only the exact name counts; 2D `inputTex` and outputs do not.
+        for v in ["inputTex", "inputTex3D", "o0", ""] {
+            assert!(
+                !needs(&format!(r#"{{"passes": [{{"inputs": {{"a": "{v}"}}}}]}}"#)),
+                "{v:?} is not a 3D consumer"
+            );
+        }
+        assert!(needs(r#"{"passes": [{"inputs": {"a": "inputTex3d"}}]}"#));
+        // A later pass is enough; array `inputs` are enumerated like an object.
+        assert!(needs(
+            r#"{"passes": [{"inputs": {"a": "o1"}}, {"inputs": {"b": "inputTex3d"}}]}"#
+        ));
+        assert!(needs(r#"{"passes": [{"inputs": ["inputTex3d"]}]}"#));
+        assert!(!needs(r#"{"passes": [{"inputs": []}]}"#));
+    }
+
     #[test]
     fn clone_param() {
         let v = Value::from_json(r#"{"a": [1, 2], "b": {"c": "d"}}"#).unwrap();
         assert_eq!(clone_param_value(&v), v);
+        // Scalars and null pass through unchanged; arrays are copied.
+        for v in [Value::Null, Value::Bool(true), Value::Number(1.5)] {
+            assert_eq!(clone_param_value(&v), v);
+        }
+        assert_eq!(
+            clone_param_value(&Value::String("x".into())).as_str(),
+            Some("x")
+        );
         let mut o = crate::value::Object::new();
         o.insert("u", Value::Undefined);
         o.insert("n", Value::Number(f64::NAN));

@@ -106,4 +106,234 @@ mod tests {
             i64::from(i32::MAX)
         );
     }
+
+    /// Deterministic xorshift so the sweeps below need no extra dependency.
+    fn xs(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    #[test]
+    fn hash_vectors_cover_utf8_bytes() {
+        assert_eq!(fnv1a32("a"), 0xE40C_292C);
+        assert_eq!(fnv1a32("b"), 0xE70C_2DE5);
+        assert_eq!(fnv1a32("foobar"), 0xBF9C_F968);
+        assert_eq!(fnv1a32("\0"), 0x050C_5D1F);
+        // Hashing encoded bytes keeps distinct spellings of one glyph apart.
+        assert_eq!(fnv1a32("é"), 0x1E9D_E8C1);
+        assert_eq!(fnv1a32("e\u{301}"), 0xFA9B_C71F);
+        assert_ne!(fnv1a32("é"), fnv1a32("e\u{301}"));
+        assert_eq!(mix32(0), 0x6462_5032);
+        assert_eq!(mix32(1), 0x5E2D_1772);
+        assert_eq!(mix32(u32::MAX), 0xEB72_1C8A);
+    }
+
+    #[test]
+    fn mix32_is_injective_over_a_sampled_domain() {
+        let mut seen = std::collections::HashSet::with_capacity(8_192);
+        for x in 0..8_192u32 {
+            assert!(seen.insert(mix32(x)), "mix32 collapsed on {x}");
+        }
+    }
+
+    #[test]
+    fn draw_u32_depends_on_seed_and_key() {
+        assert_eq!(draw_u32(0, ""), 2_779_332_430);
+        assert_eq!(draw_u32(1, "seed"), 3_645_412_393);
+        assert_eq!(draw_u32(5, "synth.noise/seed/inherit"), 724_964_060);
+        assert_eq!(
+            draw_u32(5, "synth.noise@noise_1/seed/inherit"),
+            2_245_215_583
+        );
+        assert_ne!(draw_u32(5, "a"), draw_u32(6, "a"));
+        assert_ne!(draw_u32(5, "a"), draw_u32(5, "b"));
+    }
+
+    #[test]
+    fn rand_int_from_hits_both_endpoints() {
+        assert_eq!(rand_int_from(0, 1, 100), 1);
+        assert_eq!(rand_int_from(u32::MAX, 1, 100), 96);
+        assert_eq!(rand_int_from(1_000, 1, 100), 1);
+        assert_eq!(rand_int_from(0, 0, 4_294_967_295), 0);
+        assert_eq!(rand_int_from(u32::MAX, 0, 4_294_967_295), 4_294_967_295);
+        // A single-value span must not divide by zero or drift off that value.
+        assert_eq!(rand_int_from(0, 4, 4), 4);
+        assert_eq!(rand_int_from(u32::MAX, 4, 4), 4);
+        assert_eq!(rand_int_from(u32::MAX, -7, -7), -7);
+    }
+
+    #[test]
+    fn rand_int_from_swaps_bounds_without_moving_the_draw() {
+        let mut state = 0x2545_F491;
+        for _ in 0..512 {
+            let u = xs(&mut state);
+            let a = (u % 2_001) as i64 - 1_000;
+            let b = (u >> 16) as i64 % 2_001 - 1_000;
+            assert_eq!(
+                rand_int_from(u, a, b),
+                rand_int_from(u, b, a),
+                "for draw {u}"
+            );
+        }
+    }
+
+    #[test]
+    fn rand_int_from_covers_small_ranges_completely() {
+        let mut hits = std::collections::BTreeSet::new();
+        for u in 0..4_096u32 {
+            hits.insert(rand_int_from(u, 1, 100));
+        }
+        assert_eq!(hits.len(), 100);
+        assert_eq!(hits.first(), Some(&1));
+        assert_eq!(hits.last(), Some(&100));
+    }
+
+    #[test]
+    fn rand_int_from_survives_wide_i64_spans() {
+        // A 2^64-wide span needs range arithmetic wider than 32 bits.
+        assert_eq!(rand_int_from(0, i64::MIN, i64::MAX), i64::MIN);
+        assert_eq!(
+            rand_int_from(u32::MAX, i64::MIN, i64::MAX),
+            i64::MIN + i64::from(u32::MAX)
+        );
+        let mut state = 0x9E37_79B9;
+        for _ in 0..256 {
+            let u = xs(&mut state);
+            let lo = i64::from(u as i32);
+            let hi = i64::from((u >> 16) as u16) * 1_000_003;
+            let v = rand_int_from(u, lo, hi);
+            assert!(
+                (lo.min(hi)..=lo.max(hi)).contains(&v),
+                "{v} escaped {lo}..={hi}"
+            );
+        }
+    }
+
+    #[test]
+    fn rand_from_keeps_bounds_and_span() {
+        assert_eq!(rand_from(0, 1.5, 2.5), 1.5);
+        // Ordering is left to the caller, so a zero draw reports the first bound.
+        assert_eq!(rand_from(0, 2.5, 1.5), 2.5);
+        assert_eq!(rand_from(u32::MAX, 7.5, 7.5), 7.5);
+        // Only the top 24 bits are consumed, so the far bound stays unreached.
+        assert_eq!(rand_from(u32::MAX, 0.0, 1.0), 0.999_999_940_395_355_2);
+        assert_eq!(rand_from(u32::MAX, 1.0, 2.0), 1.999_999_940_395_355_2);
+        assert_eq!(
+            rand_from(0x1234_5600, 1.0, 2.0),
+            rand_from(0x1234_56FF, 1.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn rand_from_spans_adjacent_and_full_width_bounds() {
+        let next = 1.0f64.next_up();
+        assert_eq!(rand_from(u32::MAX, 1.0, next), next);
+        let wide = rand_from(u32::MAX, f64::MIN, f64::MAX);
+        assert!(wide.is_finite(), "full-width span produced {wide}");
+        let mut state = 0x1234_5678;
+        for _ in 0..2_000 {
+            let lo = f64::from(xs(&mut state) as i32) / 64.0;
+            let hi = lo + f64::from((xs(&mut state) >> 8) as u16);
+            let u = xs(&mut state);
+            let v = rand_from(u, lo, hi);
+            assert!(
+                (lo..=hi).contains(&v),
+                "{v} escaped {lo}..={hi} for draw {u}"
+            );
+        }
+    }
+
+    #[test]
+    fn chance_from_respects_probability_edges() {
+        assert!(!chance_from(u32::MAX, 0.0));
+        assert!(chance_from(0, 1.0));
+        assert!(chance_from(u32::MAX, 1.0));
+        // The cut lands on floor(p * 2^32).
+        assert!(chance_from(2_147_483_647, 0.5));
+        assert!(!chance_from(2_147_483_648, 0.5));
+        assert!(chance_from(1_073_741_823, 0.25));
+        assert!(!chance_from(1_073_741_824, 0.25));
+        // A probability below one draw step never fires.
+        assert!(!chance_from(u32::MAX, 1e-12));
+    }
+
+    #[test]
+    fn chance_from_is_monotone_in_the_draw() {
+        for p in [0.0, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let mut missed = false;
+            for u in 0..4_096u32 {
+                let hit = chance_from(u, p);
+                assert!(!(missed && hit), "p={p} fired again at draw {u}");
+                missed |= !hit;
+            }
+        }
+    }
+
+    #[test]
+    fn rand_color_from_lands_on_the_8_bit_grid() {
+        assert_eq!(
+            rand_color_from(1_234, Some(0.42), Some(0.6), Some(0.9)),
+            [
+                0.360_784_313_725_490_2,
+                0.901_960_784_313_725_5,
+                0.639_215_686_274_509_8,
+                1.0
+            ]
+        );
+        let mut state = 0xDEAD_BEEF;
+        for _ in 0..2_000 {
+            let rgba = rand_color_from(xs(&mut state), None, None, None);
+            assert_eq!(rgba[3], 1.0);
+            for channel in &rgba[..3] {
+                assert!(
+                    (0.0..=1.0).contains(channel),
+                    "{channel} outside the channel range"
+                );
+                let steps = channel * 255.0;
+                assert_eq!(
+                    steps.round() / 255.0,
+                    *channel,
+                    "{channel} is not on the grid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rand_color_from_honours_overrides_and_hue_wrap() {
+        // Zero saturation collapses to a grey at the requested value level.
+        assert_eq!(
+            rand_color_from(3, Some(0.5), Some(0.0), Some(1.0)),
+            [1.0; 4]
+        );
+        let grey = rand_color_from(9, Some(0.3), Some(0.0), Some(0.4));
+        assert_eq!(&grey[..3], &[0.4, 0.4, 0.4]);
+        // Hue is read modulo a full turn.
+        let base = rand_color_from(77, Some(0.2), Some(0.5), Some(0.8));
+        assert_eq!(base, rand_color_from(77, Some(1.2), Some(0.5), Some(0.8)));
+        assert_eq!(base, rand_color_from(77, Some(-2.8), Some(0.5), Some(0.8)));
+        // A supplied component wins over the derived one.
+        assert_ne!(
+            rand_color_from(7, None, None, None),
+            rand_color_from(7, Some(0.123), None, None)
+        );
+        assert_eq!(
+            rand_color_from(7, None, None, None),
+            rand_color_from(7, None, None, None)
+        );
+    }
+
+    #[test]
+    fn random_function_names_match_whole_identifiers() {
+        for name in ["rand", "randInt", "pick", "chance", "randColor", "choices"] {
+            assert!(is_random_function(name), "{name} must count as a draw");
+        }
+        for name in [
+            "", "Rand", "randint", "randInt2", "chance2", "pickOne", " rand", "rand ",
+        ] {
+            assert!(!is_random_function(name), "{name} must not count as a draw");
+        }
+    }
 }

@@ -1689,7 +1689,7 @@ mod tests {
         assert!(is_id_start(0x10000) && is_id_part(0x10000));
         assert!(is_id_start(0x1D455 + 1)); // 𝐖, first letter after the U+1D455 hole
         assert!(!is_id_start(0x1D455)); // unassigned gap inside the math alphabet
-                                        // A variation selector is ID_Continue but never ID_Start.
+        // A variation selector is ID_Continue but never ID_Start.
         assert!(is_id_part(0xE0100) && !is_id_start(0xE0100));
     }
 

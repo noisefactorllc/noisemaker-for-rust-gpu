@@ -575,6 +575,20 @@ pub fn js_sin(x: f64) -> f64 {
 mod tests {
     use super::*;
 
+    fn bits(x: f64) -> u64 {
+        x.to_bits()
+    }
+
+    fn at(high: u32, low: u32) -> f64 {
+        f64::from_bits((u64::from(high) << 32) | u64::from(low))
+    }
+
+    /// Distance in representable steps between two non-negative doubles.
+    fn ulps(a: f64, b: f64) -> u64 {
+        assert!(a >= 0.0 && b >= 0.0, "ulps() wants non-negative inputs");
+        a.to_bits().abs_diff(b.to_bits())
+    }
+
     // Values printed by Node 26 (V8 14.6): `Math.cos(1e10)` etc.
     #[test]
     fn trig_matches_v8() {
@@ -585,5 +599,255 @@ mod tests {
         assert!(js_sin(f64::INFINITY).is_nan());
         assert_eq!(js_cos(0.0), 1.0);
         assert!(js_sin(-0.0).is_sign_negative());
+    }
+
+    /// `Math.sin`/`Math.cos` of NaN and either infinity are NaN in V8; the
+    /// port must not panic or return a finite value on those paths.
+    #[test]
+    fn nan_and_infinity_are_nan() {
+        for &x in &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            at(0x7FF8_0000, 0),
+            at(0x7FF0_0000, 1), // smallest signalling-looking payload
+            at(0xFFF0_0000, 0), // negative infinity
+        ] {
+            assert!(js_sin(x).is_nan(), "js_sin({x:?}) should be NaN");
+            assert!(js_cos(x).is_nan(), "js_cos({x:?}) should be NaN");
+        }
+        // Every arithmetic op on a NaN stays NaN, and the sign of a NaN
+        // argument must not turn the result into a number.
+        assert!(!js_sin(f64::NAN).is_finite());
+        assert!(!js_cos(f64::NEG_INFINITY).is_finite());
+
+        // Large-but-finite arguments must stay finite (the `ix >= 0x7FF00000`
+        // guard must not fire one exponent too early).
+        assert_eq!(bits(js_sin(f64::MAX)), 0x3F74_52FC_98B3_4E97);
+        assert_eq!(bits(js_cos(f64::MAX)), 0xBFEF_FFE6_2ECF_AB75);
+    }
+
+    /// Zero is the one input where the sign of zero is observable in the
+    /// result: `sin(-0)` is `-0`, `cos(-0)` is `+1`.
+    #[test]
+    fn signed_zero() {
+        assert_eq!(bits(js_sin(0.0)), 0x0000_0000_0000_0000);
+        assert_eq!(bits(js_sin(-0.0)), 0x8000_0000_0000_0000);
+        assert_eq!(bits(js_cos(0.0)), 0x3FF0_0000_0000_0000);
+        assert_eq!(bits(js_cos(-0.0)), 0x3FF0_0000_0000_0000);
+        // The sign of a small negative argument survives the kernel.
+        assert!(js_sin(-1e-300).is_sign_negative());
+        assert_eq!(bits(js_sin(-1e-300)), 0x81A5_6E1F_C2F8_F359);
+        assert!(js_cos(-1e-300).is_sign_positive());
+    }
+
+    /// Subnormals and the `|x| < 2**-27` shortcut in both kernels: `sin` must
+    /// return the argument itself (exactly, sign preserved) and `cos` must
+    /// return exactly one until the correction term becomes representable.
+    #[test]
+    fn subnormal_and_tiny_arguments() {
+        assert_eq!(bits(js_sin(f64::from_bits(1))), 0x0000_0000_0000_0001);
+        assert_eq!(bits(js_sin(f64::from_bits(2))), 0x0000_0000_0000_0002);
+        assert_eq!(bits(js_sin(f64::MIN_POSITIVE)), 0x0010_0000_0000_0000);
+        assert_eq!(bits(js_sin(-f64::from_bits(1))), 0x8000_0000_0000_0001);
+
+        // 2**-27 is the first magnitude outside the `ix < 0x3E400000` guard
+        // and must still round-trip exactly in sin.
+        let p27 = f64::from_bits(0x3E40_0000_0000_0000);
+        assert_eq!(bits(js_sin(p27)), 0x3E40_0000_0000_0000);
+        assert_eq!(bits(js_sin(-p27)), 0xBE40_0000_0000_0000);
+        assert_eq!(
+            bits(js_sin(f64::from_bits(0x3E30_0000_0000_0000))),
+            0x3E30_0000_0000_0000
+        );
+
+        // cos(tiny) is exactly 1 through 2**-27; the first ulp drops off at
+        // 2**-26 and two at 2**-25 (Node 26 agrees on all three).
+        for &x in &[f64::from_bits(1), f64::MIN_POSITIVE, 1e-300, p27, -p27] {
+            assert_eq!(bits(js_cos(x)), 0x3FF0_0000_0000_0000, "cos({x:?})");
+        }
+        assert_eq!(
+            bits(js_cos(f64::from_bits(0x3E50_0000_0000_0000))),
+            0x3FEF_FFFF_FFFF_FFFF
+        );
+        assert_eq!(
+            bits(js_cos(f64::from_bits(0x3E60_0000_0000_0000))),
+            0x3FEF_FFFF_FFFF_FFFC
+        );
+        // No signed zero leaking out of the even kernel.
+        assert_eq!(bits(js_cos(-f64::from_bits(1))), 0x3FF0_0000_0000_0000);
+    }
+
+    /// Quadrant boundaries of `rem_pio2`: the `|x| <= pi/4` early return, the
+    /// `n = ±1` special case around `pi/2`, and the `3pi/4` split.
+    #[test]
+    fn quadrant_boundaries() {
+        // pi/4, both sides of the rounding.
+        let lo = at(0x3FE9_21FB, 0x5444_2D18);
+        let hi = at(0x3FE9_21FB, 0x5444_2D19);
+        assert_eq!(bits(js_sin(lo)), 0x3FE6_A09E_667F_3BCC);
+        assert_eq!(bits(js_cos(lo)), 0x3FE6_A09E_667F_3BCD);
+        assert_eq!(bits(js_sin(hi)), 0x3FE6_A09E_667F_3BCD);
+        assert_eq!(bits(js_cos(hi)), 0x3FE6_A09E_667F_3BCC);
+
+        // pi/2: hits the `ix == 0x3FF921FB` branch that subtracts PIO2_2.
+        let half_pi = at(0x3FF9_21FB, 0x5444_2D18);
+        assert_eq!(bits(js_sin(half_pi)), 0x3FF0_0000_0000_0000);
+        assert_eq!(bits(js_cos(half_pi)), 0x3C91_A626_3314_5C07);
+        let just_above = at(0x3FF9_21FB, 0x5444_2D19);
+        assert_eq!(bits(js_sin(just_above)), 0x3FF0_0000_0000_0000);
+        assert_eq!(bits(js_cos(just_above)), 0xBCA7_2CEC_E675_D1FD);
+
+        // 3pi/4: the `ix < 0x4002D97C` upper edge and its ulp successor.
+        assert_eq!(bits(js_sin(at(0x4002_D97C, 0))), 0x3FE6_A09F_CE45_A2D6);
+        assert_eq!(bits(js_cos(at(0x4002_D97C, 0))), 0xBFE6_A09C_FEB8_BE6A);
+        assert_eq!(bits(js_cos(at(0x3FE9_0000, 1))), 0x3FE6_B898_FA9E_FB5C);
+        assert_eq!(bits(js_cos(at(0x3FE9_0000, 0))), 0x3FE6_B898_FA9E_FB5D);
+
+        // pi and 2pi.
+        assert_eq!(
+            bits(js_sin(at(0x4009_21FB, 0x5444_2D18))),
+            0x3CA1_A626_3314_5C07
+        );
+        assert_eq!(
+            bits(js_cos(at(0x4009_21FB, 0x5444_2D18))),
+            0xBFF0_0000_0000_0000
+        );
+        assert_eq!(
+            bits(js_sin(at(0x4019_21FB, 0x5444_2D18))),
+            0xBCB1_A626_3314_5C07
+        );
+        assert_eq!(
+            bits(js_cos(at(0x4019_21FB, 0x5444_2D18))),
+            0x3FF0_0000_0000_0000
+        );
+    }
+
+    /// The medium-size reduction path (`|x| ~<= 2**19 * pi/2`), including
+    /// arguments that trigger the second and third Cody-Waite iterations.
+    #[test]
+    fn medium_range_reduction() {
+        // Left edge of the medium path plus the `NPIO2_HW` near-multiples.
+        assert_eq!(bits(js_sin(at(0x4139_21FB, 0))), 0xBFD4_B02E_5BE9_1E9E);
+        assert_eq!(bits(js_cos(at(0x4139_21FB, 0))), 0x3FEE_4831_257A_62DA);
+        assert_eq!(
+            bits(js_sin(at(0x4139_21FB, 0x7FFF_FFFF))),
+            0x3FC5_C2B9_10C4_0FE8
+        );
+        assert_eq!(
+            bits(js_cos(at(0x4139_21FB, 0x7FFF_FFFF))),
+            0x3FEF_88C0_3002_104D
+        );
+        // Exactly 2**19 * pi/2: sin is the reduction residual, cos is 1.
+        assert_eq!(
+            bits(js_sin(at(0x4139_21FB, 0x5444_2D18))),
+            0xBDD1_A626_3314_5C07
+        );
+        assert_eq!(
+            bits(js_cos(at(0x4139_21FB, 0x5444_2D18))),
+            0x3FF0_0000_0000_0000
+        );
+        assert_eq!(bits(js_sin(823_549.6)), 0xBFB0_858B_E515_492B);
+        assert_eq!(bits(js_cos(823_549.6)), 0x3FEF_EEEB_FEE4_7670);
+        // Both sides of the `0.3` / `0.78125` kernel_cos split.
+        assert_eq!(bits(js_sin(at(0x3FD3_3333, 0))), 0x3FD2_E9CD_64D0_F0DA);
+        assert_eq!(bits(js_cos(at(0x3FD3_3333, 0))), 0x3FEE_921D_DBBF_C253);
+        assert_eq!(bits(js_cos(at(0x3FD3_3334, 0))), 0x3FEE_921D_B5EC_2695);
+    }
+
+    /// Large arguments go through `kernel_rem_pio2`, including its
+    /// recomputation loop, and must still match V8 bit for bit.
+    #[test]
+    fn large_argument_reduction() {
+        let cases: &[(f64, u64, u64)] = &[
+            (1e10, 0xBFDF_334C_7896_A4E3, 0x3FEB_F098_901C_931A),
+            (1e19, 0xBFED_AA80_5F70_2A5C, 0xBFD7_FE72_4094_9636),
+            (
+                9.007_199_254_740_992e15,
+                0xBFEB_2A66_C8F3_5586,
+                0xBFE0_E991_8BB3_5AAC,
+            ),
+            (1e100, 0xBFD8_5C5E_5B92_9359, 0x3FED_9757_4968_41F5),
+            (1e300, 0xBFEA_2C16_B010_E385, 0xBFE2_6990_22AD_C4C1),
+            (-1e300, 0x3FEA_2C16_B010_E385, 0xBFE2_6990_22AD_C4C1),
+            (-1e10, 0x3FDF_334C_7896_A4E3, 0x3FEB_F098_901C_931A),
+        ];
+        for &(x, sin_bits, cos_bits) in cases {
+            assert_eq!(bits(js_sin(x)), sin_bits, "js_sin({x:e})");
+            assert_eq!(bits(js_cos(x)), cos_bits, "js_cos({x:e})");
+        }
+    }
+
+    /// `sin` is odd and `cos` is even bit for bit, over every reduction path.
+    #[test]
+    fn odd_and_even_symmetry() {
+        let xs = [
+            1e-300,
+            2f64.powi(-27),
+            0.3,
+            0.785_398_163_397_448_3,
+            1.570_796_326_794_896_6,
+            2.356_194_490_192_345,
+            3.141_592_653_589_793,
+            823_549.6,
+            1e10,
+            1e300,
+            f64::MAX,
+        ];
+        for &x in &xs {
+            assert_eq!(
+                bits(js_sin(-x)),
+                bits(js_sin(x)) ^ 0x8000_0000_0000_0000,
+                "sin parity at {x:e}"
+            );
+            assert_eq!(bits(js_cos(-x)), bits(js_cos(x)), "cos parity at {x:e}");
+        }
+    }
+
+    /// Precision parity with the platform libm: the fdlibm port must stay
+    /// within one ulp of a correctly rounded result over the whole finite
+    /// range, which is what the reference tolerates.
+    #[test]
+    fn within_one_ulp_of_libm() {
+        let mut worst: (u64, f64, f64, f64) = (0, 0.0, 0.0, 0.0);
+        let mut samples = 0u32;
+        let mut x = 1e-8_f64;
+        while x < 1e6 {
+            for (got, want) in [(js_sin(x), x.sin()), (js_cos(x), x.cos())] {
+                let d = ulps(got.abs(), want.abs());
+                if d > worst.0 {
+                    worst = (d, x, got, want);
+                }
+                samples += 1;
+            }
+            x *= 1.000_1;
+        }
+        for &x in &[
+            1e10,
+            1e19,
+            1e100,
+            1e300,
+            f64::MAX,
+            823_549.6,
+            1.647_099_329e6,
+        ] {
+            for (got, want) in [(js_sin(x), x.sin()), (js_cos(x), x.cos())] {
+                let d = ulps(got.abs(), want.abs());
+                if d > worst.0 {
+                    worst = (d, x, got, want);
+                }
+                samples += 1;
+            }
+        }
+        assert!(samples > 1000, "grid too small: {samples}");
+        assert!(
+            worst.0 <= 1,
+            "{} ulp at x={:e} (got {:e}, libm {:e}) over {} samples",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3,
+            samples
+        );
     }
 }

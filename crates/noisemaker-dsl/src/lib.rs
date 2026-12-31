@@ -287,6 +287,9 @@ mod control_flow_2x_tests;
 mod output_surface_range_2x_tests;
 
 #[cfg(test)]
+mod scene_scatter_2x_tests;
+
+#[cfg(test)]
 mod scene_transparency_nonsolid_2x_tests;
 
 #[cfg(test)]

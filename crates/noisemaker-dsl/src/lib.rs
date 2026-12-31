@@ -278,6 +278,9 @@ mod nested_delimiter_tests;
 mod subchain_argument_form_tests;
 
 #[cfg(test)]
+mod dsl_echo_call_form_tests;
+
+#[cfg(test)]
 mod control_flow_2x_tests;
 
 #[cfg(test)]

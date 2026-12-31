@@ -513,6 +513,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the argument list is at a trailing effect argument rather than a
+    /// plain positional value.
+    ///
+    /// The pinned `lang.mixedArguments` contract rejects a positional *value*
+    /// after a keyword (`noise(seed: 2, 1)`). An effect sub-call
+    /// (`echo(copies: 6, mesh("sphere"))`, `mesh("box").rotate(0.5)`) and an
+    /// arrow binder (`iterate(echo: 3, () => o0)`) are the call's own trailing
+    /// arguments, which the 2.x oracle writes after the keywords. Only those two
+    /// shapes qualify: a bare value - a number, string, array, or plain
+    /// identifier reference such as `noise(seed: 2, o0)` - keeps the mixing
+    /// error. Comments are not arguments, so they are looked through first.
+    fn at_trailing_effect_arg(&self) -> bool {
+        let mut index = self.current;
+        while self.type_at(index) == Some(TokenType::Comment) {
+            index += 1;
+        }
+        match self.type_at(index) {
+            // `name(` - a nested call argument, possibly chained further.
+            Some(TokenType::Ident) => self.type_at(index + 1) == Some(TokenType::LParen),
+            // `() => o0` - a binder, lexed to a single `Func` token.
+            Some(TokenType::Func) => true,
+            _ => false,
+        }
+    }
+
     fn collect_comments(&mut self) -> Vec<String> {
         let mut comments = Vec::new();
         while self.type_at(self.current) == Some(TokenType::Comment) {
@@ -2332,9 +2357,15 @@ impl<'a> Parser<'a> {
                     // EOF is not an argument, so it must not be blamed for
                     // mixing forms: an unclosed list has to report the missing
                     // argument (P001 `Unexpected token EOF`) at the EOF
-                    // position, exactly like the positional form does.
+                    // position, exactly like the positional form does. The
+                    // trailing effect argument of the 2.x oracle
+                    // (`echo(copies: 6, mesh("sphere"))`,
+                    // `iterate(echo: 3, () => o0)`) is likewise an argument of
+                    // this call, not a positional value that breaks the keyword
+                    // form.
                     if keyword
                         && !allow_mixed
+                        && !self.at_trailing_effect_arg()
                         && self.peek()?.kind != TokenType::Eof
                         && kwargs
                             .keys()

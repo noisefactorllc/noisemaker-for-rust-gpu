@@ -9,6 +9,12 @@ members = [
     "crates/noisemaker-tint",
     "crates/nm-render",
 ]
+# A bare `cargo test`/`cargo build`/`cargo clippy` at the root targets the
+# GPU-free DSL crate, so `cargo test --lib dsl` does not have to build the
+# wgpu/winit stack of `noisemaker-gpu`. Every gate that wants another member
+# names it with `-p` (scripts/test, both workflows), so the default only
+# affects commands that omit a target selection.
+default-members = ["crates/noisemaker-dsl"]
 
 [workspace.package]
 version = "0.1.0"

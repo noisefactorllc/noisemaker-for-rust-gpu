@@ -412,3 +412,288 @@ fn boxed_program_host_deserialize_matches_unboxed_on_structural_change() {
     assert_eq!(*boxed_recompile.borrow(), unboxed_events.borrow().len());
     assert_eq!(*boxed_recompile.borrow(), 1);
 }
+
+#[test]
+fn int_parameters_reject_the_f32_exactness_boundary() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    // loopOffset is an unbounded int whose default is 300.
+    assert_eq!(
+        state.get_value("step_0", "loopOffset"),
+        Value::Number(300.0)
+    );
+    // 2^24 is the first magnitude f32 no longer represents exactly: it is
+    // rejected and the default is restored, not clamped or rounded.
+    state
+        .set_value("step_0", "loopOffset", Value::from(16_777_216.0))
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_0", "loopOffset"),
+        Value::Number(300.0)
+    );
+    // 2^24 - 1 is still exact, so it is accepted unchanged.
+    state
+        .set_value("step_0", "loopOffset", Value::from(16_777_215.0))
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_0", "loopOffset"),
+        Value::Number(16_777_215.0)
+    );
+}
+
+#[test]
+fn int_parameters_round_halves_up_and_canonicalize_negative_zero() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    // Math.round ties toward +Infinity.
+    state.set_value("step_0", "seed", Value::from(2.5)).unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(3.0));
+    state.set_value("step_0", "seed", Value::from(2.4)).unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(2.0));
+    // -2.5 rounds to -2, which the [1, 100] bounds then lift to 1.
+    state
+        .set_value("step_0", "seed", Value::from(-2.5))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(1.0));
+    // A negative fraction rounds to -0.0 and is canonicalized to +0.0.
+    // loopOffset declares no bounds, so nothing rewrites the zero afterwards.
+    state
+        .set_value("step_0", "loopOffset", Value::from(-0.4))
+        .unwrap();
+    let value = state.get_value("step_0", "loopOffset");
+    let Value::Number(n) = value else {
+        panic!("expected a number, got {value:?}");
+    };
+    assert_eq!(n, 0.0);
+    assert!(n.is_sign_positive(), "expected +0.0, got {n}");
+}
+
+#[test]
+fn int_parameters_fall_back_to_default_and_clamp_to_declared_bounds() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    // Unparsable inputs are rejected, so the default survives.
+    state
+        .set_value("step_0", "seed", Value::from("not a number"))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(1.0));
+    state
+        .set_value("step_0", "seed", Value::Bool(true))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(1.0));
+    // Parsable but out-of-range integers clamp to [1, 100].
+    state
+        .set_value("step_0", "seed", Value::from(10_000.0))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(100.0));
+    state
+        .set_value("step_0", "seed", Value::from(-10_000.0))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(1.0));
+    // A negative zero input lands on +0.0 before clamping.
+    state
+        .set_value("step_0", "seed", Value::from(-0.0))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "seed"), Value::Number(1.0));
+}
+
+#[test]
+fn float_parameters_clamp_and_recover_from_non_finite_input() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    // scaleX declares min 1 / max 100, default 75.
+    state
+        .set_value("step_0", "scaleX", Value::from(-5.0))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "scaleX"), Value::Number(1.0));
+    state
+        .set_value("step_0", "scaleX", Value::from(1e6))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "scaleX"), Value::Number(100.0));
+    // NaN is not finite, so the declared default is restored, then clamped.
+    state
+        .set_value("step_0", "scaleX", Value::from("NaN"))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "scaleX"), Value::Number(75.0));
+    // Strings parse like numbers; an unparsable one also falls back.
+    state
+        .set_value("step_0", "scaleX", Value::from("42.5"))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "scaleX"), Value::Number(42.5));
+    state
+        .set_value("step_0", "scaleX", Value::from(""))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "scaleX"), Value::Number(75.0));
+}
+
+#[test]
+fn vector_and_color_parameters_pad_from_the_declared_default() {
+    let dsl = "search synth, filter\nnoise().grade().tint().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    // grade.shadowTint is a vec3 defaulting to [0.5, 0.5, 0.5]: missing
+    // components come from that default, not from zero.
+    state
+        .set_value("step_1", "shadowTint", Value::from_json("[0.25]").unwrap())
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_1", "shadowTint"),
+        Value::from_json("[0.25, 0.5, 0.5]").unwrap()
+    );
+    // A non-numeric component is padded individually.
+    state
+        .set_value(
+            "step_1",
+            "shadowTint",
+            Value::from_json(r#"[0.25, "x", 0.75]"#).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_1", "shadowTint"),
+        Value::from_json("[0.25, 0.5, 0.75]").unwrap()
+    );
+    // tint.color is a `color`: hex strings become RGB triples.
+    state
+        .set_value("step_2", "color", Value::from("#00ff00"))
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_2", "color"),
+        Value::from_json("[0, 1, 0]").unwrap()
+    );
+    // An array is padded from its default of [1, 1, 1].
+    state
+        .set_value("step_2", "color", Value::from_json("[0.2]").unwrap())
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_2", "color"),
+        Value::from_json("[0.2, 1, 1]").unwrap()
+    );
+    // A string that is not a hex color pads every component from the default.
+    state
+        .set_value("step_2", "color", Value::from("red"))
+        .unwrap();
+    assert_eq!(
+        state.get_value("step_2", "color"),
+        Value::from_json("[1, 1, 1]").unwrap()
+    );
+}
+
+#[test]
+fn boolean_parameters_use_truthiness_not_number_parsing() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    for (input, expected) in [
+        (Value::from(""), false),
+        (Value::from("false"), true),
+        (Value::from("0"), true),
+        (Value::Number(0.0), false),
+        (Value::Number(1.0), true),
+        (Value::Null, false),
+        (Value::Undefined, false),
+    ] {
+        state.set_value("step_0", "wrap", input.clone()).unwrap();
+        assert_eq!(
+            state.get_value("step_0", "wrap"),
+            Value::Bool(expected),
+            "input {input:?}"
+        );
+    }
+}
+
+#[test]
+fn batched_changes_are_grouped_per_step_before_the_single_recompile() {
+    let dsl = "search synth, filter\nnoise().grade().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    let log = events(&state, &["change", "stepchange", "recompileNeeded"]);
+    let mut inner_flushed = 0usize;
+    state
+        .batch(|s| {
+            s.set_value("step_0", "type", Value::from(1.0))?;
+            s.batch(|s| {
+                s.set_value("step_0", "octaves", Value::from(3.0))?;
+                Ok(())
+            })?;
+            // The inner batch ended, yet the outer batch has not flushed.
+            inner_flushed = s.batched_changes().len();
+            s.set_value("step_0", "seed", Value::from(9.0))
+        })
+        .unwrap();
+    assert_eq!(state.batch_depth(), 0);
+    assert_eq!(inner_flushed, 2, "the inner batch must not flush");
+    assert!(state.batched_changes().is_empty());
+    let log = log.borrow();
+    assert_eq!(log.len(), 2, "{log:?}");
+    // One stepchange carrying all three changes, then one recompileNeeded.
+    assert!(log[0].starts_with("stepchange:"), "{log:?}");
+    for param in ["\"type\":1", "\"octaves\":3", "\"seed\":9"] {
+        assert!(log[0].contains(param), "{param} missing from {log:?}");
+    }
+    assert_eq!(log[1], "recompileNeeded:");
+}
+
+#[test]
+fn unknown_parameters_and_unseen_steps_are_stored_without_a_spec() {
+    let dsl = "search synth\nnoise().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    let log = events(&state, &["change", "stepchange"]);
+    // No spec matches, so validate_value passes the value through untouched.
+    state
+        .set_value("step_0", "nope", Value::from("raw"))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "nope"), Value::from("raw"));
+    let mut nested = Object::new();
+    nested.insert("a", Value::Number(1.0));
+    state
+        .set_value("step_0", "nope", Value::Object(nested.clone()))
+        .unwrap();
+    assert_eq!(state.get_value("step_0", "nope"), Value::Object(nested));
+    // An unseen step key is created on demand with no globals, so the value
+    // is stored verbatim and the step is not part of the structure.
+    state
+        .set_value("step_99", "whatever", Value::from(1.5))
+        .unwrap();
+    assert_eq!(state.step_count(), 3);
+    assert_eq!(state.get_value("step_99", "whatever"), Value::Number(1.5));
+    assert_eq!(state.get_value("step_99", "scaleX"), Value::Undefined);
+    assert_eq!(state.get_value("step_42", "scaleX"), Value::Undefined);
+    assert!(state.get_step_keys().contains(&"step_99".to_owned()));
+    assert!(!state.structure().iter().any(|e| e.effect_key.is_empty()));
+    // The spurious step never reaches the structure, so no stepchange fired.
+    assert!(
+        log.borrow().iter().all(|line| line.starts_with("change:")),
+        "{:?}",
+        log.borrow()
+    );
+}
+
+#[test]
+fn deserialize_ignores_payloads_that_are_not_json_containers() {
+    let dsl = "search synth, filter\nnoise().invert().write(o0)\nrender(o0)";
+    let mut state = ProgramState::with_renderer(registry(), host_for(dsl, MockMethods::ALL));
+    state.from_dsl(dsl).unwrap();
+    let log = events(&state, &["load", "structurechange"]);
+    for payload in [
+        Value::Number(1.0),
+        Value::from("program"),
+        Value::Bool(true),
+        Value::Null,
+        Value::Undefined,
+    ] {
+        state.deserialize(&payload).unwrap();
+        assert_eq!(
+            state.get_step_keys(),
+            ["step_0", "step_1", "step_2"],
+            "payload {payload:?}"
+        );
+    }
+    // A non-container never loads nor restructures.
+    assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+    assert_eq!(state.batch_depth(), 0);
+}

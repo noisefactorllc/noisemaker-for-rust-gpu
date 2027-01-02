@@ -27,13 +27,6 @@ fn number_lexemes(src: &str) -> Vec<String> {
         .collect()
 }
 
-/// `(code, message)` of the lexer failure of `src`.
-fn lex_failure(src: &str) -> (String, String) {
-    let err = lex_with_diagnostics(src).expect_err("src is rejected by the lexer");
-    let diag = err.diagnostic.expect("rejection carries a diagnostic");
-    (diag.code.to_owned(), diag.message)
-}
-
 /// `(code, message)` per validator diagnostic, in emitted order.
 ///
 /// The `diagnostics` field must be present and an array: a missing field, a
@@ -138,19 +131,117 @@ fn lexparse_numbers_lexes_the_fixtures_literals_verbatim_and_parses() {
 // --------------------------------------------------- validate_func_values
 
 #[test]
-fn validate_func_values_empty_arrow_body_is_l001_at_the_body_start() {
+fn validate_func_values_empty_arrow_body_reaches_the_validator_as_an_empty_src() {
     // The fixture's fourth line spells an arrow whose body is empty once
-    // trimmed; the frontend rejects it in the lexer, at the body's own start
-    // (line 4, column 44), before any validator runs.
-    let (code, message) = lex_failure(VALIDATE_FUNC_VALUES);
-    assert_eq!(code, "L001");
-    assert_eq!(message, "Empty arrow function body");
-    let err = lex_with_diagnostics(VALIDATE_FUNC_VALUES).expect_err("rejected");
-    let location = err
-        .diagnostic
-        .and_then(|d| d.location)
-        .expect("the rejection carries a location");
-    assert_eq!((location.line, location.column), (4.0, 44.0));
+    // trimmed. The reference lexes that body as a FUNC token with empty text
+    // (no lexer error), carries `{"type":"Func","src":""}` into the AST, and
+    // leaves the body's validity to the validator.
+    let tokens = lex(VALIDATE_FUNC_VALUES).expect("the fixture lexes");
+    // The diagnostic-reporting entry point agrees: `lex` is its `Ok` arm.
+    let diagnosed =
+        lex_with_diagnostics(VALIDATE_FUNC_VALUES).expect("the fixture lexes without a diagnostic");
+    let line4: Vec<(TokenType, &str)> = tokens
+        .iter()
+        .filter(|t| t.line == Some(4.0))
+        .map(|t| (t.kind, t.lexeme.as_str()))
+        .collect();
+    assert!(
+        line4.contains(&(TokenType::Func, "")),
+        "the empty arrow body is a FUNC token with empty text: {line4:?}"
+    );
+    // Its body start is column 38, two characters past `=> `.
+    let empty = tokens
+        .iter()
+        .find(|t| t.kind == TokenType::Func && t.lexeme.is_empty())
+        .expect("an empty FUNC token");
+    assert_eq!((empty.line, empty.col), (Some(4.0), Some(38.0)));
+    // Nothing is dropped: 214 tokens, first line `time * 2`.
+    assert_eq!(tokens.len(), 214, "{:?}", tokens.len());
+    assert_eq!(diagnosed.len(), tokens.len(), "both entry points agree");
+
+    // The AST and validated stages both keep the empty source text.
+    let registry = Registry::with_catalog();
+    let ast = parse_with_options(&tokens, &registry, &ParseOptions::default())
+        .expect("the fixture parses");
+    let kwargs = ast.get("plans").as_array().expect("plans")[1]
+        .get("chain")
+        .as_array()
+        .expect("chain")[0]
+        .get("kwargs");
+    assert_eq!(kwargs.get("octaves").get("src").as_str(), Some("time +"));
+    assert_eq!(kwargs.get("scaleX").get("src").as_str(), Some(""));
+
+    let out = crate::validator::validate(&ast, &registry).expect("validate returns a result");
+    let args = out.get("plans").as_array().expect("plans")[1]
+        .get("chain")
+        .as_array()
+        .expect("chain")[0]
+        .get("args");
+    // The empty body is not clamped to the 1..=100 range: min stays 1, max 100,
+    // and the `_ast` keeps the empty Func source.
+    assert_eq!(
+        args.get("scaleX").get("min").to_json(),
+        Some("1".to_owned())
+    );
+    assert_eq!(
+        args.get("scaleX").get("max").to_json(),
+        Some("100".to_owned())
+    );
+    let scale_x_ast = args.get("scaleX").get("_ast");
+    assert_eq!(scale_x_ast.get("type").as_str(), Some("Func"));
+    assert_eq!(scale_x_ast.get("src").as_str(), Some(""));
+
+    // The diagnostics are the reference's ten, in source order. The dangling
+    // `time +` on octaves is the first error, and S007 for the deprecated
+    // `blendMode` tex is the only other non-error.
+    let found = diagnostics_of(&out);
+    let codes: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
+    // Spelled as one space-separated string so the assertion stays readable at
+    // any width: the ten codes, in emitted order.
+    let expected = "S001 S001 S007 S001 S001 S002 S001 S001 S001 S001";
+    assert_eq!(codes, expected.split(' ').collect::<Vec<_>>(), "{found:?}");
+    assert_eq!(found[0].1, "Invalid function for 'octaves': 'time +'");
+    let severities: Vec<&str> = out.get("diagnostics").as_array().expect("diagnostics")[..]
+        .iter()
+        .map(|d| d.get("severity").as_str().unwrap_or("?"))
+        .collect();
+    let expected = "error error warning error error warning error error error error";
+    assert_eq!(
+        severities,
+        expected.split(' ').collect::<Vec<_>>(),
+        "{severities:?}"
+    );
+}
+
+#[test]
+fn validate_func_values_compile_graph_throws_err_compilation_failed() {
+    // The stage after validate: `compileGraph` refuses the error diagnostics
+    // with `{code: 'ERR_COMPILATION_FAILED', diagnostics}`, carrying all ten.
+    let registry = Registry::with_catalog();
+    let err = crate::compiler::compile_graph(
+        VALIDATE_FUNC_VALUES,
+        &registry,
+        &crate::compiler::CompileOptions::default(),
+    )
+    .expect_err("the fixture has error diagnostics");
+    let crate::error::JsError::Thrown(thrown) = err else {
+        panic!("compile_graph throws the reference's diagnostics object: {err:?}");
+    };
+    assert_eq!(thrown.get("code").as_str(), Some("ERR_COMPILATION_FAILED"));
+    let codes: Vec<String> = thrown
+        .get("diagnostics")
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .map(|d| d.get("code").as_str().unwrap_or("?").to_owned())
+        .collect();
+    assert_eq!(codes.len(), 10, "{codes:?}");
+    let expected = "S001 S001 S007 S001 S001 S002 S001 S001 S001 S001";
+    assert_eq!(
+        codes,
+        expected.split(' ').map(str::to_owned).collect::<Vec<_>>(),
+        "{codes:?}"
+    );
 }
 
 // ------------------------------------------------------------- validate_osc

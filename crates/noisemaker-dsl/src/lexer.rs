@@ -979,18 +979,14 @@ impl<'a> Lexer<'a> {
                         }
                         j += 1;
                     }
-                    // A body must be a non-empty expression whose own brackets
-                    // all close inside it: `() => ` and `() => (time + 1` are
-                    // L001, not a FUNC token with an empty or open body.
+                    // A body is whatever text sits between `=>` and the body's
+                    // end, trimmed. An empty body is not a lexical error: the
+                    // reference lexes `() =>` as a FUNC token whose text is the
+                    // empty string and leaves its validity to the validator,
+                    // whose `new Function(...)` check rejects `return ;` with
+                    // S001. The lexer only rejects a body whose own brackets do
+                    // not all close inside it (`() => (time + 1`).
                     let body = js::trim(&utf16_string(&src[expr_start..j])).to_owned();
-                    if body.is_empty() {
-                        return Err(self.fail(
-                            "L001",
-                            "Empty arrow function body".to_owned(),
-                            expr_start,
-                            j,
-                        ));
-                    }
                     // An opener still on the stack never closed: `() => (time + 1`
                     // is L001, not a FUNC token with an open body.
                     if !delimiters.is_empty() {
@@ -3058,9 +3054,11 @@ mod numeric_literal_boundaries_2x_tests {
     }
 }
 
-// The 2.x arrow contract: a body is one `FUNC` token, non-empty, whose own
-// brackets all close inside it, and a string or block comment in it is skipped
-// whole so their separators stay body text.
+// The 2.x arrow contract: a body is one `FUNC` token whose own brackets all
+// close inside it, and a string or block comment in it is skipped whole so
+// their separators stay body text. The body may be empty: the reference emits
+// the `FUNC` token with empty text and leaves validity to the validator, so an
+// empty body is a diagnostic (`S001`), not a lexer rejection.
 #[cfg(test)]
 mod arrow_function_lexing_2x_tests {
     use super::*;
@@ -3166,12 +3164,30 @@ mod arrow_function_lexing_2x_tests {
     }
 
     #[test]
-    fn empty_body_is_l001() {
+    fn empty_body_is_a_func_token_with_an_empty_lexeme() {
+        // The reference does not reject an empty arrow body while lexing: it
+        // emits the FUNC token with empty text and leaves the validity to the
+        // validator's `new Function(...)` check, which reports S001 and makes
+        // `compileGraph` throw ERR_COMPILATION_FAILED.
         for src in ["() => ", "() => \nnext", "() =>,", "render(() => )"] {
-            let (code, message) = rejection(src);
-            assert_eq!(code, "L001", "{src:?}");
-            assert_eq!(message, "Empty arrow function body", "{src:?}");
+            let (kind, lexeme) = scanned(src)
+                .into_iter()
+                .find(|(kind, _)| *kind == TokenType::Func)
+                .unwrap_or_else(|| panic!("{src:?} has a FUNC token: {:?}", scanned(src)));
+            assert_eq!(kind, TokenType::Func, "{src:?}");
+            assert_eq!(lexeme, "", "{src:?}");
         }
+        // The body still ends at a top-level separator and a newline ends the
+        // body rather than being part of it.
+        assert_eq!(
+            scanned("() => , x"),
+            vec![
+                (TokenType::Func, String::new()),
+                (TokenType::Comma, ",".to_owned()),
+                (TokenType::Ident, "x".to_owned()),
+                (TokenType::Eof, String::new()),
+            ]
+        );
     }
 
     #[test]

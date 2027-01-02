@@ -1108,7 +1108,10 @@ impl<'a> RegexValidator<'a> {
             self.pos = start;
         }
         let ch = self.current();
-        if ch != 0x5D {
+        // Stop at the end of the pattern as well as at `]`: a class left open
+        // must reach `eat_character_class` and report "Unterminated character
+        // class" instead of consuming the same absent atom forever.
+        if ch != 0x5D && ch != -1 {
             self.last_int_value = ch as f64;
             self.advance();
             return Ok(true);
@@ -1462,5 +1465,232 @@ mod tests {
         assert!(check(&"()".repeat(32767), ""));
         assert!(!check(&"()".repeat(32768), ""));
         assert!(!check(&"(?:())".repeat(32768), "u"));
+    }
+
+    /// Every pattern here terminates within the default 60 s test timeout on
+    /// one CPU; the largest input is 32 characters.
+    #[test]
+    fn escapes_and_classes_terminate() {
+        // Escape boundaries: 0x10FFFF is the highest code point, 0x110000 the
+        // first out-of-range one; a lone `\0` is null, `\00` a legacy octal.
+        assert!(check(r"\u{10FFFF}", "u"));
+        assert!(!check(r"\u{110000}", "u"));
+        assert!(!check(r"\u12", "u"));
+        assert!(check(r"\u12", ""));
+        assert!(!check(r"\x1", "u"));
+        assert!(check(r"\x41", "u"));
+        assert!(!check(r"\x", "u"));
+        assert!(check(r"\x", ""));
+        assert!(!check(r"\01", "u"));
+        assert!(check(r"\01", ""));
+        assert!(check(r"\0", "u"));
+        assert!(!check(r"\00", "u"));
+        assert!(!check(r"\1", "u"));
+        assert!(check(r"\1", ""));
+        assert!(!check(r"\8", "u"));
+        assert!(check(r"\8", ""));
+        assert!(!check(r"\c", "u"));
+        assert!(check(r"\c", ""));
+        assert!(!check(r"\-", "u"));
+        assert!(check(r"\-", ""));
+        assert!(!check(r"[\c]", "u"));
+        assert!(check(r"[\] ]", ""));
+        assert!(!check(r"[\d-z]", "u"));
+        assert!(!check(r"[a-\d]", "u"));
+        // Classes: empty, negated, leading `]`, trailing `-`, a one-element
+        // range, and a reversed range.
+        assert!(check("[]", "u"));
+        assert!(check("[^]", "u"));
+        assert!(check("[]a]", ""));
+        assert!(check("[-a]", "u"));
+        assert!(check("[a-]", "u"));
+        assert!(check("[a-a]", "u"));
+        assert!(!check("[z-a]", "u"));
+        assert!(!check("[z-a]", ""));
+        // Flags: `u` and `v` are mutually exclusive, duplicates are rejected.
+        assert!(!check("a", "uv"));
+        assert!(!check("a", "uu"));
+        assert!(!check("a", "z"));
+        assert!(!check("a", "dgimsuvy"));
+        // Inline modifiers: only `-i` style removal, no duplicates.
+        assert!(check("(?i:a)", ""));
+        assert!(check("(?-i:a)", ""));
+        assert!(!check("(?ii:a)", ""));
+        assert!(!check("(?i)a", ""));
+        assert!(!check("(?-:a)", ""));
+        // Malformed groups and quantifiers.
+        assert!(!check("(", ""));
+        assert!(!check(")", ""));
+        assert!(!check("(?<a>x)(?<a>y)", ""));
+        assert!(!check("(?<1a>x)", ""));
+        assert!(!check("a**", ""));
+        assert!(!check("a++", ""));
+        assert!(!check("a{", "u"));
+        assert!(!check("{1}", ""));
+        assert!(!check("a{2,1}", ""));
+    }
+
+    /// A pattern that ends inside a class or right after a backslash must
+    /// report a verdict rather than spin in the class scanner.
+    #[test]
+    fn unterminated_class_terminates() {
+        assert!(!check("[a", ""));
+        assert!(!check("[a", "u"));
+        assert!(!check("[a", "v"));
+        assert!(!check("[", ""));
+        assert!(!check("[^a", "u"));
+        // `[` alone is rejected by V8 under `v` for a different reason: the
+        // class-set parser has no operand, so it never reaches the `]` check.
+        assert!(!check("[", "v"));
+        assert!(!check(r"[\", ""));
+        assert!(!check(r"[a-\", ""));
+    }
+
+    fn reason(pattern: &str, flags: &str) -> String {
+        let p: Vec<u16> = pattern.encode_utf16().collect();
+        let f: Vec<u16> = flags.encode_utf16().collect();
+        match validate_regexp_literal(&p, &f) {
+            RegexCheck::Invalid(m) => m,
+            other => panic!("expected a rejection for {pattern:?}/{flags:?}, got {other:?}"),
+        }
+    }
+
+    /// Malformed literals carry the offending source and V8's reason.
+    #[test]
+    fn diagnostics_name_the_source_and_reason() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("[a", "", "Unterminated character class"),
+            ("[a", "u", "Unterminated character class"),
+            ("[^a", "u", "Unterminated character class"),
+            (r"[a-\", "", "Unterminated character class"),
+            ("(", "", "Unterminated group"),
+            ("(?i:a", "", "Unterminated group"),
+            ("a{", "u", "Incomplete quantifier"),
+            ("{1}", "", "Nothing to repeat"),
+            ("a**", "", "Nothing to repeat"),
+            ("[z-a]", "", "Range out of order in character class"),
+            ("[z-a]", "u", "Range out of order in character class"),
+            (r"[a-\d]", "u", "Invalid character class"),
+            ("(?<1a>x)", "", "Invalid capture group name"),
+            ("(?<a>x)(?<a>y)", "", "Duplicate capture group name"),
+            ("(?i)a", "", "Invalid group"),
+        ];
+        for (pattern, flags, reason) in cases {
+            let message = self::reason(pattern, flags);
+            assert!(
+                message.ends_with(reason),
+                "{pattern:?}/{flags:?} gave {message:?}, want suffix {reason:?}"
+            );
+            // The message is addressed to a log, so it repeats the literal.
+            assert!(
+                message.starts_with("Invalid regular expression: /"),
+                "{pattern:?}/{flags:?} gave {message:?}"
+            );
+            assert!(
+                message.contains(&format!("/{pattern}/")),
+                "{pattern:?}/{flags:?} gave {message:?}"
+            );
+        }
+    }
+
+    /// Flags are checked before the pattern, and `u`/`v` cannot coexist.
+    #[test]
+    fn flag_verdicts() {
+        // A bad flag hides a bad pattern: the flag check runs first.
+        assert_eq!(
+            self::reason("(", "z"),
+            "Invalid regular expression: /(/: Invalid regular expression flag"
+        );
+        assert_eq!(
+            self::reason("(", "uu"),
+            "Invalid regular expression: /(/: Duplicate regular expression flag"
+        );
+        assert_eq!(
+            self::reason("(", "uv"),
+            "Invalid regular expression: /(/: Invalid regular expression flag"
+        );
+        // Every accepted flag, alone and all at once, is a valid literal.
+        for flag in ["d", "g", "i", "m", "s", "u", "y", "v"] {
+            assert!(check("a", flag), "flag {flag:?}");
+        }
+        assert!(check("a", "dgimsy"));
+        assert!(check("a", "dgimsvy"));
+        // Upper case and near misses are not flags.
+        assert!(!check("a", "U"));
+        assert!(!check("a", "w"));
+        assert!(!check("a", " "));
+    }
+
+    /// `\u` and `\x` take exact widths; the zero escape excludes more digits.
+    #[test]
+    fn escape_widths() {
+        // `\u{...}` stops at 0x10FFFF; a shorter `\u` pair needs `u` off.
+        assert!(check(r"\u{0}", "u"));
+        assert!(check(r"\u{FFFF}", "u"));
+        assert!(check(r"\u{10000}", "u"));
+        assert!(check(r"\u{100000}", "u"));
+        assert!(!check(r"\u{110000}", "u"));
+        assert!(!check(r"\u{}", "u"));
+        assert!(!check(r"\u{-1}", "u"));
+        assert!(check(r"\u{0}", "v"));
+        assert!(!check(r"\u{110000}", "v"));
+        // Surrogate pairs are one code point under `u`.
+        assert!(check(r"\uD83D\uDE00", "u"));
+        assert!(check(r"\uD83D\uDE00", ""));
+        // `\x` needs exactly two hex digits.
+        assert!(check(r"\x00", "u"));
+        assert!(check(r"\xFF", "u"));
+        // `\x` takes two digits and the third is a plain literal: V8 accepts
+        // `^\xFFF$` under `u` (it matches U+00FF then `F`).
+        assert!(check(r"\xFFF", "u"));
+        assert!(check(r"\xFFF", ""));
+        assert!(!check(r"\xG0", "u"));
+        // `\0` is only the escape when no decimal digit follows.
+        assert!(check(r"\0a", "u"));
+        assert!(!check(r"\09", "u"));
+        assert!(check(r"\09", ""));
+    }
+
+    /// Class ranges compare code points; membership escapes are unusable as
+    /// bounds and are only an error under `u`.
+    #[test]
+    fn class_range_bounds() {
+        assert!(check("[a-z]", ""));
+        assert!(check("[a-z]", "u"));
+        assert!(check(r"[\x00-\x7F]", "u"));
+        assert!(!check(r"[\x7F-\x00]", "u"));
+        assert!(check("[\\-a]", "u"));
+        // `\-` is a literal member, not a usable range bound, but a trailing
+        // `-` after a member is also just a literal.
+        assert!(check("[a\\-]", "u"));
+        assert!(check("[a-]", "u"));
+        // A range bound may not be a class escape under `u`, but may be
+        // without it (where the `-` is just a literal).
+        assert!(!check(r"[\s-\d]", "u"));
+        assert!(check(r"[\s-\d]", ""));
+        // Reversed ranges are rejected with and without `u`.
+        assert!(!check("[b-a]", ""));
+        assert!(!check("[b-a]", "u"));
+        assert!(!check(r"[\uFFFF-\u{0}]", "u"));
+    }
+
+    /// The `v` flag's set syntax: intersection, subtraction, nesting.
+    #[test]
+    fn class_set_operations() {
+        assert!(check("[a&&b]", "v"));
+        assert!(check("[a--b]", "v"));
+        assert!(check("[[a][b]]", "v"));
+        assert!(check(r"[\q{ab}]", "v"));
+        // Set operators are ordinary characters without `v`.
+        assert!(check("[a&&b]", ""));
+        // A missing operand is rejected.
+        assert!(!check("[a&&]", "v"));
+        assert!(!check("[a--]", "v"));
+        assert!(!check("[&&a]", "v"));
+        // An empty class string contains no characters, so it is accepted.
+        assert!(check(r"[\q{}]", "v"));
+        // A multi-character string cannot be negated.
+        assert!(!check(r"[^\q{ab}]", "v"));
+        assert!(check(r"[\q{ab}]", "v"));
     }
 }
